@@ -599,10 +599,22 @@
     try {
       await fn();
     } catch (e) {
+      // A progress window the failed action left open has no way to close: its
+      // Stop button only acts while steps are running.
+      if (ui && !ui.modal.hidden) {
+        closeModal = null;
+        ui.modal.hidden = true;
+        ui.dialog.innerHTML = '';
+        refocus();
+      }
       showBanner(e.message);
     } finally {
       S.busy = false;
-      if (ui) renderSelection();
+      if (ui) {
+        renderSelection();
+        // Disabling the clicked control while busy (Reload, the account list) drops focus out of the organizer.
+        if (ui.modal.hidden && !ui.app.getRootNode().activeElement) refocus();
+      }
     }
   }
 
