@@ -9,14 +9,10 @@ It runs inside the claude.ai page and uses the session you're already signed in 
 ## Install
 
 1. Install a userscript manager in your browser: [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/). In Chrome, Tampermonkey also needs **Allow User Scripts** turned on in its extension details ([Tampermonkey FAQ](https://www.tampermonkey.net/faq.php?q=Q209)).
-2. Open the [install link](https://gist.github.com/bibhubhatta/1063dd5ad04060daaacc1837b8940bd5/raw/claude-chat-tidy.user.js). The userscript manager shows the script and offers to install it.
+2. In the manager's dashboard, create a new script, replace its contents with [`claude-chat-tidy.user.js`](claude-chat-tidy.user.js), and save.
 3. Reload claude.ai. An **Organize chats** button appears in the bottom-right corner.
 
-The userscript manager checks that link for new versions. Publishing one means raising `@version` in the script, then replacing the gist's copy (secret gist [`1063dd5a…`](https://gist.github.com/bibhubhatta/1063dd5ad04060daaacc1837b8940bd5)):
-
-```sh
-gh gist edit 1063dd5ad04060daaacc1837b8940bd5 --filename claude-chat-tidy.user.js claude-chat-tidy.user.js
-```
+To update, paste the new version of the file over the old one.
 
 It's written for Chrome. Firefox hasn't been tried: userscripts there make requests differently, and claude.ai may refuse them.
 

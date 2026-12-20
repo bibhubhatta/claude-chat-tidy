@@ -3,8 +3,6 @@
 // @namespace    claude-chat-tidy
 // @version      0.2.0
 // @description  Organize claude.ai chats in bulk: move them into projects, rename, export and delete chats, and delete projects.
-// @downloadURL  https://gist.github.com/bibhubhatta/1063dd5ad04060daaacc1837b8940bd5/raw/claude-chat-tidy.user.js
-// @updateURL    https://gist.github.com/bibhubhatta/1063dd5ad04060daaacc1837b8940bd5/raw/claude-chat-tidy.user.js
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
