@@ -31,6 +31,7 @@ Open the organizer with the **Organize chats** button, **Alt+Shift+O**, or the u
   - **Export:** a .zip of Markdown (easy to read), JSON (everything claude.ai returns), or both.
   - **Delete:** lists every chat it will delete before you confirm, and downloads a backup first unless you untick it.
 - **Drag to move:** drag a chat onto a project in the sidebar to move it there, or onto **No project** to take it out of its project. Dragging a ticked chat moves every selected chat; dragging any other chat moves just that one. Archived projects don't take drops. Dropped outside the organizer, for example into a notes app, the chats arrive as links.
+- **Right-click** a chat for the same actions as the toolbar, plus **Open in new tab**. As with dragging, right-clicking a ticked chat acts on every selected chat, and right-clicking any other chat acts on just that one without changing the selection. Right-click a project in the sidebar to open it in claude.ai or delete it. The **↗** link keeps the browser's own menu, for copying a chat's address.
 - **Delete a project:** open it in the sidebar and use **Delete project** above the list. claude.ai deletes a project together with its chats, instructions and knowledge files, so you choose what happens to its chats:
   - **Keep them** (the default): they're moved to No project first.
   - **Delete them with the project**, with a backup downloaded first unless you untick it.

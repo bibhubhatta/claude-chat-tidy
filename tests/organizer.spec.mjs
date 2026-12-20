@@ -721,3 +721,96 @@ test('35. drops that would move nothing are refused', async ({ page }) => {
   }
   expect(mock.writes()).toEqual([]);
 });
+
+// ---------------------------------------------------------------- context menu
+
+const menu = page => page.locator('#menu');
+const menuItem = (page, name) => menu(page).getByRole('menuitem', { name });
+
+test('36. context menu on an unselected chat acts on that chat only', async ({ page }) => {
+  const [target, other] = projectless().slice(0, 2);
+  await check(page, other.uuid);
+  await row(page, target.uuid).click({ button: 'right' });
+  await expect(menu(page)).toBeVisible();
+  await expect(menu(page).locator('.mhead')).toHaveText(titleOf(target));
+  await expect(row(page, target.uuid)).toHaveClass(/\bctx\b/);
+  await expect(menuItem(page, 'Open in new tab')).toHaveAttribute('href', `/chat/${target.uuid}`);
+  await expect(menuItem(page, 'Rename…')).toBeEnabled();
+  await expect(menuItem(page, 'Remove from project')).toBeDisabled();
+  await menuItem(page, 'Move to project…').click();
+  await expect(menu(page)).toBeHidden();
+  await expect(row(page, target.uuid)).not.toHaveClass(/\bctx\b/);
+  await expect(dialog(page).locator('h2')).toHaveText('Move 1 chat to a project');
+  await pickProject(page, 'Field Management app');
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 chat moved to “Field Management app”.');
+  expect(moveManys().map(m => m.body)).toEqual([{ conversation_uuids: [target.uuid], project_uuid: PROJECT.private }]);
+  await finishDialog(page);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  await expect(row(page, other.uuid)).toHaveClass(/\bsel\b/);
+});
+
+test('37. context menu on a selected chat acts on the whole selection', async ({ page }) => {
+  const ids = projectless().slice(0, 3).map(c => c.uuid);
+  const hidden = ordered(c => c.project_uuid === PROJECT.shared)[0].uuid;
+  await selectChats(page, [...ids, hidden]);
+  await nav(page, 'none').click();
+  await row(page, ids[2]).click({ button: 'right' });
+  await expect(menu(page).locator('.mhead')).toHaveText('4 selected chats (1 not shown)');
+  await expect(menuItem(page, 'Open in new tab')).toHaveCount(0);
+  await expect(menuItem(page, 'Rename…')).toBeDisabled();
+  await expect(menuItem(page, 'Remove from project')).toBeEnabled();
+  await menuItem(page, 'Delete 4 chats…').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Delete 4 chats?');
+  await expect(dialog(page).locator('.titles li')).toHaveCount(4);
+  await page.locator('#modal [data-d=cancel]').click();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('38. closing the context menu', async ({ page }) => {
+  const id = projectless()[0].uuid;
+  await row(page, id).click({ button: 'right' });
+  await expect(menuItem(page, 'Open in new tab')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(menuItem(page, 'Move to project…')).toBeFocused();
+  await page.keyboard.press('ArrowDown'); // skips the disabled Remove from project
+  await expect(menuItem(page, 'Rename…')).toBeFocused();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowUp'); // wraps around
+  await expect(menuItem(page, 'Delete…')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu(page)).toBeHidden();
+  await expect(page.locator('#q')).toBeVisible(); // Esc closed the menu, not the organizer
+
+  await row(page, id).click({ button: 'right' });
+  await page.locator('#q').click();
+  await expect(menu(page)).toBeHidden();
+  await expect(page.locator('.ctx')).toHaveCount(0);
+
+  // the ↗ link keeps the browser's own menu
+  await row(page, id).locator('a.open').click({ button: 'right' });
+  await expect(menu(page)).toBeHidden();
+  // so does All chats, which isn't a project
+  await nav(page, 'all').click({ button: 'right' });
+  await expect(menu(page)).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('39. context menu on a project', async ({ page }) => {
+  await nav(page, PROJECT.shared).click({ button: 'right' });
+  await expect(menu(page).locator('.mhead')).toHaveText('Contracts');
+  await expect(menuItem(page, 'Delete project…')).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  await nav(page, PROJECT.private).click({ button: 'right' });
+  await expect(menuItem(page, 'Open in claude.ai')).toHaveAttribute('href', `/project/${PROJECT.private}`);
+  await menuItem(page, 'Delete project…').click();
+  await expect(dialog(page).locator('h2')).toHaveText(`Delete project “${PROJECT_NAME}”?`);
+  await confirm(page).click();
+  await expect(body(page)).toContainText(`Project “${PROJECT_NAME}” deleted.`);
+  expect(projectDeletes()).toHaveLength(1);
+  await finishDialog(page);
+  await expect(page.locator('#status')).toContainText('230 chats · 2 projects');
+  await expect(nav(page, 'all')).toHaveClass(/\bon\b/);
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+});
