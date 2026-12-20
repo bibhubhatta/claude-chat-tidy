@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
-  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, chatId,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, DELETE_DAYS, chatId,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -774,6 +774,8 @@ test('38. closing the context menu', async ({ page }) => {
   await page.keyboard.press('ArrowDown');
   await expect(menuItem(page, 'Move to project…')).toBeFocused();
   await page.keyboard.press('ArrowDown'); // skips the disabled Remove from project
+  await expect(menuItem(page, 'Import into Cowork project…')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
   await expect(menuItem(page, 'Rename…')).toBeFocused();
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowUp'); // wraps around
@@ -854,10 +856,6 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
   await expect(menu(page).locator('button')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
-  // Chats can't be dragged into a Cowork project yet.
-  await nav(page, 'all').click();
-  await row(page, projectless()[0].uuid).dragTo(nav(page, CHANNEL.research));
-  await expect(page.locator('#modal')).toBeHidden();
   expect(mock.writes()).toEqual([]);
 });
 
@@ -881,4 +879,174 @@ test('42. a Cowork project list failure leaves a note and the rest working', asy
   await page.locator('#reload').click();
   await expect(page.locator('#side .navnote')).toHaveCount(0);
   await expect(nav(page, CHANNEL.research)).toBeVisible();
+});
+
+// ---------------------------------------------------------------- importing into Cowork projects
+
+const checks = () => mock.log.filter(e => e.method === 'POST' && e.path === '/v1/code/channels/thread_import_check');
+const imports = () => mock.log.filter(e => e.method === 'POST' && e.path.endsWith('/threads:import'));
+const importButton = page => action(page, 'import');
+// Projectless chats whose import check raises nothing.
+const importable = () => projectless().filter(c => ![FILES_LEFT_OUT_CHAT, ROUTINES_CHAT].includes(c.n));
+const pickChannel = (page, name) => page.locator('label.pick', { hasText: name }).locator('input[type=radio]').check();
+const CODE_HEADERS = {
+  'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01',
+  'anthropic-client-feature': 'ccr', 'x-organization-uuid': TEAM_ORG,
+};
+
+test('43. import chats into a Cowork project from the toolbar', async ({ page }) => {
+  const plain = importable().slice(0, 2);
+  const files = teamChats().find(c => c.n === FILES_LEFT_OUT_CHAT);
+  const routines = teamChats().find(c => c.n === ROUTINES_CHAT);
+  const inProject = ordered(c => c.project_uuid === PROJECT.private)[0];
+  const picked = [...plain, files, routines, inProject];
+  await selectChats(page, picked.map(c => c.uuid));
+  await importButton(page).click();
+  await expect(dialog(page).locator('h2')).toHaveText('Import 2 chats into a Cowork project');
+  expect(checks().map(e => e.body.source.conversation_id).sort()).toEqual(picked.map(c => c.uuid).sort());
+  expect(checks().every(e => e.body.source.type === 'chat')).toBe(true);
+  expect(checks()[0].headers).toEqual(CODE_HEADERS);
+
+  await expect(dialog(page).locator('label.pick .pn')).toHaveText(['Research notes', 'Team launch']);
+  await expect(confirm(page)).toBeDisabled();
+  await expect(confirm(page)).toHaveText('Import 2 chats');
+  await expect(confirm(page)).toHaveClass(/\bdanger\b/);
+  await pickChannel(page, 'Team launch');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await pickChannel(page, 'Research notes');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeHidden();
+  await expect(body(page)).toContainText(`deletes it after ${DELETE_DAYS} days`);
+  await expect(body(page)).toContainText("The organizer can't undo this");
+  await expect(body(page).locator('.titles').first().locator('li')).toHaveText(plain.map(titleOf));
+  await expect(body(page)).toContainText("1 chat can't be imported:");
+  await expect(body(page)).toContainText(`${titleOf(inProject)} · in a project; remove it from the project first`);
+  await expect(body(page)).toContainText("2 chats need claude.ai's own import");
+  await expect(body(page)).toContainText(`${titleOf(files)} · 2 files would be left out`);
+  await expect(body(page)).toContainText(`${titleOf(routines)} · its routines would be turned off`);
+  expect(imports()).toEqual([]);
+
+  const downloaded = page.waitForEvent('download');
+  await confirm(page).click();
+  const zip = await readDownloadZip(await downloaded);
+  expect(zip.filter(e => e.name.startsWith('markdown/'))).toHaveLength(2);
+  await expect(body(page)).toContainText('2 chats imported into “Research notes”.');
+  await expect(body(page).getByRole('link', { name: 'Open it in claude.ai' })).toHaveAttribute('href', `/code/project/${CHANNEL.research}`);
+  await expect(body(page)).toContainText(`claude.ai deletes the original chats after ${DELETE_DAYS} days.`);
+  await expect(body(page)).toContainText('Backup of 2 chats downloaded.');
+  await expect(body(page)).toContainText('3 chats were left alone, as listed before you confirmed.');
+
+  expect(imports().map(e => e.path)).toEqual(plain.map(() => `/v1/code/channels/${CHANNEL.research}/threads:import`));
+  expect(imports().map(e => e.body)).toEqual(plain.map(c => ({
+    conversation_id: c.uuid, original_delete_days_shown: DELETE_DAYS, blocked_files: 'ask', waits_longer: true,
+  })));
+  expect(imports()[0].headers).toEqual(CODE_HEADERS);
+  const lastBackupRead = mock.log.findLastIndex(e => e.method === 'GET' && e.path.includes('/chat_conversations/'));
+  expect(mock.log.indexOf(imports()[0])).toBeGreaterThan(lastBackupRead);
+  expect(mock.log.some(e => e.path.includes('thread_import_report'))).toBe(false);
+  expect(mock.org(TEAM_ORG).channels.get(CHANNEL.research).threads.map(t => t.conversation_id)).toEqual(plain.map(c => c.uuid));
+
+  await finishDialog(page);
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT - 2} chats`);
+  for (const c of plain) await expect(row(page, c.uuid)).toHaveCount(0);
+  await expect(page.locator('#count')).toHaveText('3 selected');
+});
+
+test('44. dropping chats onto a Cowork project imports them after confirming', async ({ page }) => {
+  const id = importable()[0].uuid;
+  await row(page, id).dragTo(nav(page, CHANNEL.archived));
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+
+  await row(page, id).dragTo(nav(page, CHANNEL.team));
+  await expect(dialog(page).locator('h2')).toHaveText('Import 1 chat into “Team launch”?');
+  await expect(dialog(page).locator('input[name=channel]')).toHaveCount(0);
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await page.locator('#modal [data-d=cancel]').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(checks()).toHaveLength(1);
+  expect(imports()).toEqual([]);
+
+  await row(page, id).dragTo(nav(page, CHANNEL.research));
+  await expect(dialog(page).locator('h2')).toHaveText('Import 1 chat into “Research notes”?');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeHidden();
+  await dialog(page).locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 chat imported into “Research notes”.');
+  await expect(body(page)).toContainText(`claude.ai deletes the original chat after ${DELETE_DAYS} days.`);
+  expect(imports().map(e => e.path)).toEqual([`/v1/code/channels/${CHANNEL.research}/threads:import`]);
+  await finishDialog(page);
+  await expect(row(page, id)).toHaveCount(0);
+
+  await nav(page, CHANNEL.research).click();
+  await expect(page.locator('#list .empty')).toContainText('To import chats into it, drag them onto it');
+  await nav(page, CHANNEL.archived).click();
+  await expect(page.locator('#list .empty')).not.toContainText('To import chats');
+});
+
+test('45. the context menu imports one chat, and only where there are Cowork projects', async ({ page }) => {
+  const [target, other] = importable();
+  await check(page, other.uuid);
+  await row(page, target.uuid).click({ button: 'right' });
+  await menuItem(page, 'Import into Cowork project…').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Import 1 chat into a Cowork project');
+  expect(checks().map(e => e.body.source.conversation_id)).toEqual([target.uuid]);
+  await expect(dialog(page).locator('input[name=channel]').first()).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#modal')).toBeHidden();
+  await expect(page.locator('#q')).toBeVisible(); // Esc closed the dialog, not the organizer
+  expect(imports()).toEqual([]);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+
+  await page.locator('#org').selectOption(PERSONAL_ORG);
+  await expect(page.locator('#status')).toContainText('3 chats · 1 project');
+  await expect(importButton(page)).toBeHidden();
+  await page.locator('.row').first().click({ button: 'right' });
+  await expect(menuItem(page, 'Move to project…')).toBeVisible();
+  await expect(menuItem(page, 'Import into Cowork project…')).toHaveCount(0);
+});
+
+test('46. when no chat can be imported, nothing is offered', async ({ page }) => {
+  const files = teamChats().find(c => c.n === FILES_LEFT_OUT_CHAT);
+  const inProject = ordered(c => c.project_uuid === PROJECT.shared)[0];
+  // Imported earlier, but still in the chat list.
+  const moved = importable()[0];
+  mock.org(TEAM_ORG).chats.get(moved.uuid).moved_to = CHANNEL.research;
+  await selectChats(page, [files.uuid, inProject.uuid, moved.uuid]);
+  await importButton(page).click();
+  await expect(body(page)).toContainText('Nothing can be imported.');
+  await expect(dialog(page).locator('h2')).toHaveText('Checking 3 chats with claude.ai');
+  await expect(body(page)).toContainText("2 chats can't be imported:");
+  await expect(body(page)).toContainText(`${titleOf(moved)} · already imported into a Cowork project`);
+  await expect(body(page)).toContainText(`${titleOf(inProject)} · in a project; remove it from the project first`);
+  await expect(body(page)).toContainText(`${titleOf(files)} · 2 files would be left out`);
+  await expect(confirm(page)).toHaveCount(0);
+  await finishDialog(page);
+  expect(imports()).toEqual([]);
+  await expect(page.locator('#count')).toHaveText('3 selected');
+});
+
+test('47. import failures are reported, and the chat list is checked afterwards', async ({ page }) => {
+  const chats = importable().slice(0, 4);
+  await selectChats(page, chats.map(c => c.uuid));
+  mock.fail({ method: 'POST', path: 'thread_import_check', status: 500 });
+  mock.fail({ method: 'POST', path: 'threads:import', status: 500 });
+  // claude.ai accepts the next one, but the chat stays in the list.
+  mock.fail({ method: 'POST', path: 'threads:import', status: 200, body: {} });
+  await importButton(page).click();
+  await expect(dialog(page).locator('h2')).toHaveText('Import 3 chats into a Cowork project');
+  await expect(body(page)).toContainText("1 chat couldn't be checked:");
+  await expect(body(page)).toContainText(`${titleOf(chats[0])} · claude.ai answered 500: Injected 500.`);
+  await pickChannel(page, 'Research notes');
+  await dialog(page).locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 chat imported into “Research notes”.');
+  await expect(body(page)).toContainText('1 step failed:');
+  await expect(body(page)).toContainText(`${titleOf(chats[1])}: claude.ai answered 500: Injected 500.`);
+  await expect(body(page)).toContainText("1 chat still shows in claude.ai's chat list, so it may not have been imported:");
+  await expect(body(page).locator('.titles').last()).toHaveText(titleOf(chats[2]));
+  await expect(body(page)).toContainText('1 chat was left alone');
+  expect(imports()).toHaveLength(3);
+  await finishDialog(page);
+  await expect(row(page, chats[3].uuid)).toHaveCount(0);
+  for (const c of chats.slice(0, 3)) await expect(row(page, c.uuid)).toHaveCount(1);
 });

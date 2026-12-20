@@ -1,6 +1,6 @@
 # Claude Chat Tidy
 
-A userscript that adds a full-screen organizer to claude.ai for working with many chats at once: find them, move them into projects, rename, export and delete them in bulk, and delete projects you no longer need.
+A userscript that adds a full-screen organizer to claude.ai for working with many chats at once: find them, move them into projects or import them into Cowork projects, rename, export and delete them in bulk, and delete projects you no longer need.
 
 It runs inside the claude.ai page and uses the session you're already signed in with. No password or session key is copied anywhere, and nothing is sent anywhere except claude.ai itself. Exports and backups download straight to your computer.
 
@@ -27,11 +27,12 @@ Open the organizer with the **Organize chats** button, **Alt+Shift+O**, or the u
 - **Act on the selection:**
   - **Move to project:** pick a project, or create a new one (private by default).
   - **Remove from project:** the chats stay, under No project.
+  - **Import to Cowork** (shown when your account has Cowork projects): turns each chat into a thread in a Cowork project. claude.ai archives the original chat right away, so it leaves your chat list, and deletes it after the number of days it states (14 when this was written). There's no undo: claude.ai has no way to turn a thread back into a chat. The organizer first asks claude.ai about each chat and imports only chats claude.ai would import without warning about anything. The confirmation lists the rest with claude.ai's reason, for example chats in a project (remove them from the project first), chats already imported, and chats whose files wouldn't come along. Import those from the chat in claude.ai, which explains what changes. A backup downloads first unless you untick it.
   - **Rename:** one chat at a time.
   - **Export:** a .zip of Markdown (easy to read), JSON (everything claude.ai returns), or both.
   - **Delete:** lists every chat it will delete before you confirm, and downloads a backup first unless you untick it.
-- **Drag to move:** drag a chat onto a project in the sidebar to move it there, or onto **No project** to take it out of its project. Dragging a ticked chat moves every selected chat; dragging any other chat moves just that one. Archived projects don't take drops. Dropped outside the organizer, for example into a notes app, the chats arrive as links.
-- **Right-click** a chat for the same actions as the toolbar, plus **Open in new tab**. As with dragging, right-clicking a ticked chat acts on every selected chat, and right-clicking any other chat acts on just that one without changing the selection. Right-click a project in the sidebar to open it in claude.ai or delete it. The **↗** link keeps the browser's own menu, for copying a chat's address.
+- **Drag to move:** drag a chat onto a project in the sidebar to move it there, or onto **No project** to take it out of its project. Dragging a ticked chat moves every selected chat; dragging any other chat moves just that one. Archived projects don't take drops. Drop chats onto a Cowork project to import them; that always asks first, because it can't be undone. Dropped outside the organizer, for example into a notes app, the chats arrive as links.
+- **Right-click** a chat for the same actions as the toolbar, plus **Open in new tab**. As with dragging, right-clicking a ticked chat acts on every selected chat, and right-clicking any other chat acts on just that one without changing the selection. Right-click a project in the sidebar to open it in claude.ai or delete it, or a Cowork project to open it. The **↗** link keeps the browser's own menu, for copying a chat's address.
 - **Delete a project:** open it in the sidebar and use **Delete project** above the list. claude.ai deletes a project together with its chats, instructions and knowledge files, so you choose what happens to its chats:
   - **Keep them** (the default): they're moved to No project first.
   - **Delete them with the project**, with a backup downloaded first unless you untick it.
@@ -47,12 +48,13 @@ Open the organizer with the **Organize chats** button, **Alt+Shift+O**, or the u
 - After a move or delete, the organizer reads the chat list again. It reports any chat that didn't end up where it was sent, and any deleted chat that's still listed.
 - With **backup first** on, a chat whose backup fails is not deleted.
 - Moving chats into a shared project needs an extra confirmation, because people in that project may be able to see them.
+- An import into a Cowork project is never started by a drop or a click alone. claude.ai checks every chat first, and the confirmation lists what will be imported and what won't, says when claude.ai deletes the originals, and warns when the Cowork project has other members. With **backup first** on, a chat whose backup fails is not imported. Afterwards the organizer reads the chat list again and reports any imported chat that's still in it.
 - A project is deleted only after a fresh read of your chat list shows that every chat still in it is one you agreed to delete (and, with backup on, one in the backup). So a chat that was added from another tab, or that failed to move out, stops the delete instead of being lost with the project.
 - Deleting a shared project warns that it disappears for everyone, along with any chats other people started in it. The organizer can't see or keep those chats.
 
 ## First run on your account
 
-The calls for listing chats and projects, creating a project, moving chats into a project and deleting a chat were tried against claude.ai before this was written. Renaming and removing a chat from a project follow calls recorded by another open-source tool. Deleting a project follows the call other projects that reimplement claude.ai's server handle. None of those three has been tried here yet. Go through these once, in order:
+The calls for listing chats and projects, creating a project, moving chats into a project and deleting a chat were tried against claude.ai before this was written. Renaming and removing a chat from a project follow calls recorded by another open-source tool. Deleting a project follows the call other projects that reimplement claude.ai's server handle. None of those three has been tried here yet. Listing Cowork projects and the import check were tried against claude.ai. The import itself follows the request claude.ai's own import sends, but the organizer hasn't sent it to claude.ai yet. Go through these once, in order:
 
 1. Open the organizer. The chat count and project counts should match claude.ai.
 2. Preview a chat, then export it, and open the downloaded Markdown file.
@@ -61,10 +63,13 @@ The calls for listing chats and projects, creating a project, moving chats into 
 5. Start a throwaway chat in claude.ai, reload the organizer, and delete it with backup on.
 6. Delete the test project from step 3, now empty, and check in claude.ai that it's gone.
 7. Make another test project with one throwaway chat in it, and delete the project with **Keep them**. The chat should end up under No project.
+8. If you use Cowork: start a throwaway chat in claude.ai, reload the organizer, and import it into a Cowork project. Check in claude.ai that it's a thread there and that it's gone from your chat list.
 
 ## What it doesn't do (yet)
 
 Starring, archiving, claude.ai's sidebar groups, and renaming projects aren't included. Each needs one more internal call. To capture one: open DevTools on claude.ai (Network tab, filter `api`), do the action once by hand, and copy the request.
+
+For Cowork projects, the organizer imports chats but doesn't create, rename or delete Cowork projects, or show their threads. It lists up to 200 Cowork projects, as many as claude.ai's own list asks for. It can't turn a thread back into a chat, because claude.ai has no way to.
 
 ## Development
 

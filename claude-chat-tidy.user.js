@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.3.0
-// @description  Organize claude.ai chats in bulk: move them into projects, rename, export and delete chats, and delete projects.
+// @version      0.4.0
+// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats, and delete projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
@@ -30,6 +30,30 @@
   // Cowork projects live behind claude.ai's Claude Code API, which wants these
   // headers on top of the signed-in session, as the web app sends them.
   const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
+  // Why claude.ai won't import a chat into a Cowork project, by the refusal
+  // its import check answers with. Others show their code.
+  const IMPORT_REFUSALS = {
+    chat_already_moved: 'already imported into a Cowork project',
+    chat_in_classic_project: 'in a project; remove it from the project first',
+    chat_shared_with_people: 'shared with other people',
+    chat_busy: 'busy; try again when its reply has finished',
+    chat_empty: 'empty',
+    chat_too_large: 'too large',
+    chat_files_too_large: 'its files are too large',
+    chat_temporary: 'a temporary chat',
+    chat_not_found: 'claude.ai couldn’t find it',
+    chat_other_organization: 'from another organization',
+    chat_other_provider: 'from another provider',
+  };
+  // What the import check's warning flags mean. claude.ai's own import
+  // explains these and asks first, so the organizer leaves such chats to it.
+  const IMPORT_FLAGS = {
+    attaches: 'claude.ai would attach it rather than move it',
+    memory_off: 'memory would be off for it',
+    turns_off_routines: 'its routines would be turned off',
+    unpushed_work_left_behind: 'unpushed work would be left behind',
+    protected_project_required: 'it can only go into a protected Cowork project',
+  };
 
   const S = {
     orgs: [],
@@ -69,6 +93,12 @@
     // claude.ai deletes the project's chats, instructions and knowledge with it.
     deleteProject: (org, id) => request('DELETE', `/api/organizations/${org}/projects/${id}`),
     channels: org => code(org, 'GET', '/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200'),
+    importCheck: (org, id) => code(org, 'POST', '/v1/code/channels/thread_import_check', { source: { type: 'chat', conversation_id: id } }),
+    // claude.ai turns the chat into a thread, archives the original at once and
+    // deletes it after the days its import check gave, which go in the request.
+    // blocked_files and waits_longer are sent as claude.ai's own import sends them.
+    importChat: (org, channelId, id, days) => code(org, 'POST', `/v1/code/channels/${encodeURIComponent(channelId)}/threads:import`,
+      { conversation_id: id, original_delete_days_shown: days, blocked_files: 'ask', waits_longer: true }),
   };
 
   class ApiError extends Error {
@@ -368,6 +398,7 @@
             <span class="grow"></span>
             <button type="button" data-act="move">Move to project</button>
             <button type="button" data-act="unproject">Remove from project</button>
+            <button type="button" data-act="import" hidden>Import to Cowork</button>
             <button type="button" data-act="rename">Rename</button>
             <button type="button" data-act="export">Export</button>
             <button type="button" data-act="delete" class="danger-outline">Delete</button>
@@ -438,7 +469,7 @@
       endDrag();
       if (!drop) return;
       e.preventDefault();
-      guard(() => dropMove(drop.chats, drop.targetId));
+      guard(() => (drop.channelId ? importChats(drop.chats, drop.channelId) : dropMove(drop.chats, drop.targetId)));
     });
     refs.list.addEventListener('contextmenu', e => {
       const row = e.target.closest('.row');
@@ -546,17 +577,20 @@
     for (const r of ui.list.querySelectorAll('.row.dragging')) r.classList.remove('dragging');
   }
 
-  // The sidebar entry under a drag, if dropping there would move something:
+  // The sidebar entry under a drag, if dropping there would do something:
   // No project, or a project the move picker offers (one that isn't archived),
-  // as long as not every dragged chat is already there.
+  // as long as not every dragged chat is already there; or a Cowork project
+  // that isn't archived, which starts an import.
   function dropTarget(e) {
     if (!S.drag || S.busy) return null;
     const nav = e.target.closest('.nav[data-view]');
     if (!nav) return null;
     const view = nav.dataset.view;
+    const chats = S.drag.map(chatById).filter(Boolean);
+    const ch = S.channels.find(x => x.id === view);
+    if (ch) return closed(ch) || !chats.length ? null : { nav, channelId: ch.id, chats };
     const targetId = view === 'none' ? null : S.projects.find(p => p.uuid === view && !p.archived)?.uuid;
     if (targetId === undefined) return null; // All chats, Starred, an archived project
-    const chats = S.drag.map(chatById).filter(Boolean);
     if (!chats.some(c => (c.project_uuid || null) !== targetId)) return null;
     return { nav, targetId, chats };
   }
@@ -600,6 +634,7 @@
       one && { label: 'Open in new tab ↗', href: `/chat/${chats[0].uuid}` },
       { label: 'Move to project…', run: () => moveChats(chats) },
       { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
+      S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
       { label: 'Export…', run: () => exportChats(chats) },
       'sep',
@@ -755,6 +790,7 @@
     S.visible = rows.map(c => c.uuid);
     const empty = S.loading ? 'Loading…'
       : ch ? 'A Cowork project holds threads, not chats, so nothing from your chat list shows here. Open it in claude.ai to see its threads.'
+        + (closed(ch) ? '' : ' To import chats into it, drag them onto it in the sidebar, or right-click them.')
       : 'No chats match.';
     ui.list.innerHTML = rows.length ? rows.map(rowHtml).join('') : `<p class="empty">${esc(empty)}</p>`;
     renderSelection();
@@ -785,9 +821,10 @@
     ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
     const anyInProject = n > 0 && [...S.selected].some(id => chatById(id)?.project_uuid);
     const enabled = {
-      move: n > 0, unproject: anyInProject, rename: n === 1, export: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, export: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
+    ui.app.querySelector('.selbar [data-act=import]').hidden = !S.channels.some(ch => !closed(ch));
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
     ui.org.disabled = S.busy;
@@ -868,6 +905,7 @@
     switch (act) {
       case 'move': return guard(() => moveChats(chats));
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
+      case 'import': return guard(() => importChats(chats, null));
       case 'rename': return guard(() => renameOne(chats[0]));
       case 'export': return guard(() => exportChats(chats));
       case 'delete': return guard(() => deleteChats(chats));
@@ -987,6 +1025,125 @@
     const failed = Array.isArray(res?.failed) ? res.failed.map(x => (typeof x === 'string' ? x : x?.uuid)).filter(Boolean) : [];
     if (failed.length === batch.length) throw new Error(`claude.ai refused to move ${plural(failed.length, 'chat')}.`);
     return res;
+  }
+
+  // Importing a chat into a Cowork project turns it into a thread there.
+  // claude.ai archives the original at once, deletes it some days later, and
+  // has no call to undo the import. So every chat is checked with claude.ai
+  // first, and only chats it would import without warning about anything are
+  // offered; the confirmation lists the rest with claude.ai's reason.
+  async function importChats(chats, channelId) {
+    assert(chats.length > 0, 'import needs chats');
+    const open = S.channels.filter(ch => !closed(ch)).sort((a, b) => a.name.localeCompare(b.name));
+    assert(open.length > 0, 'import needs a Cowork project that takes chats');
+    const preset = channelId === null ? null : open.find(ch => ch.id === channelId);
+    assert(channelId === null || preset, 'import target must be a Cowork project that takes chats');
+    begin();
+    const check = await runSteps({
+      title: `Checking ${plural(chats.length, 'chat')} with claude.ai`,
+      steps: chats,
+      label: c => title(c),
+      gap: READ_GAP_MS,
+      work: checkImport,
+    });
+    if (check.cancelled || check.stopReason) {
+      await check.ui.finish(summaryHtml(['Nothing was imported.'], check));
+      return;
+    }
+    const ready = check.ok.filter(r => r.result.days).map(r => r.step);
+    const daysOf = new Map(check.ok.filter(r => r.result.days).map(r => [r.step.uuid, r.result.days]));
+    const refused = check.ok.filter(r => r.result.refused);
+    const ask = check.ok.filter(r => r.result.ask);
+    const it = list => (list.length === 1 ? 'it' : 'them');
+    const leftHtml = [
+      [refused, `${plural(refused.length, 'chat')} can't be imported:`, r => r.result.refused],
+      [ask, `${plural(ask.length, 'chat')} need claude.ai's own import, which explains what changes and asks first. Import ${it(ask)} from the chat in claude.ai:`, r => r.result.ask],
+      [check.failed, `${plural(check.failed.length, 'chat')} couldn't be checked:`, f => f.error.message],
+    ].filter(([list]) => list.length)
+      .map(([list, heading, why]) => `<p>${esc(heading)}</p><ul class="titles">${list.map(x => `<li>${esc(title(x.step))} <span class="muted">· ${esc(why(x))}</span></li>`).join('')}</ul>`)
+      .join('');
+    if (!ready.length) {
+      await check.ui.finish(`<p>Nothing can be imported.</p>${leftHtml}`);
+      return;
+    }
+
+    const n = ready.length;
+    const days = [...new Set(daysOf.values())].sort((a, b) => a - b);
+    const when = days.length === 1 ? plural(days[0], 'day') : `${days[0]} to ${days[days.length - 1]} days`;
+    const choice = await showDialog({
+      title: preset ? `Import ${plural(n, 'chat')} into “${preset.name}”?` : `Import ${plural(n, 'chat')} into a Cowork project`,
+      html: (preset ? '' : `<div class="plist">${open.map((ch, i) => `<label class="pick"><input type="radio" name="channel" value="${esc(ch.id)}"${open.length === 1 ? ' checked' : ''}${i ? '' : ' autofocus'}>`
+          + `<span class="pn">${esc(ch.name)}</span>${ch.shared ? '<span class="tag shared">Shared</span>' : ''}</label>`).join('')}</div>`)
+        + '<p class="warn" data-f="sharedwarn" hidden>This Cowork project has other members. They may be able to see the threads your chats become.</p>'
+        + `<p>Each chat becomes a new thread in the Cowork project. claude.ai archives the original chat right away, so it leaves your chat list, and deletes it after ${esc(when)}. The organizer can't undo this, and claude.ai has no way to turn a thread back into a chat.</p>`
+        + titleList(ready) + leftHtml
+        + '<label class="check"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON). Chats that can\'t be backed up aren\'t imported.</label>',
+      confirmLabel: `Import ${plural(n, 'chat')}`,
+      danger: true,
+      wire: (d, ok) => {
+        const picked = () => preset || open.find(ch => ch.id === d.querySelector('input[name=channel]:checked')?.value);
+        const update = () => {
+          ok.disabled = !picked();
+          d.querySelector('[data-f=sharedwarn]').hidden = !picked()?.shared;
+        };
+        d.addEventListener('change', update);
+        update();
+        return () => (picked() ? { target: picked(), backup: d.querySelector('[data-f=backup]').checked } : null);
+      },
+    });
+    if (!choice) return;
+    const { target } = choice;
+    let todo = ready;
+    const notes = [];
+    if (choice.backup) {
+      const backup = await fetchConversations(ready, `Backing up ${plural(n, 'chat')}`);
+      if (backup.cancelled || backup.stopReason) {
+        await backup.ui.finish(summaryHtml(['Nothing was imported.'], backup));
+        return;
+      }
+      if (backup.ok.length) download(buildZip(backup.ok, 'both', backup.failed), `claude-chats-backup-${fileStamp()}.zip`);
+      const saved = new Set(backup.ok.map(r => r.step.uuid));
+      todo = ready.filter(c => saved.has(c.uuid));
+      notes.push(`Backup of ${plural(todo.length, 'chat')} downloaded.`);
+      if (backup.failed.length) notes.push(`${plural(backup.failed.length, 'chat')} couldn't be backed up, so ${backup.failed.length === 1 ? 'it was' : 'they were'} left alone.`);
+    }
+    const run = await runSteps({
+      title: `Importing into ${target.name}`,
+      steps: todo,
+      label: c => title(c),
+      gap: WRITE_GAP_MS,
+      work: c => api.importChat(S.org, target.id, c.uuid, daysOf.get(c.uuid)),
+    });
+    run.ui.note('Checking the result with claude.ai…');
+    await loadChats();
+    renderAll();
+    const sent = run.ok.map(r => r.step);
+    const still = sent.filter(c => chatById(c.uuid));
+    const done = sent.length - still.length;
+    const left = chats.length - n;
+    await run.ui.finish(summaryHtml([
+      `${plural(done, 'chat')} imported into “${esc(target.name)}”. <a href="${esc(channelPath(target))}" target="_blank" rel="noopener">Open it in claude.ai ↗</a>`,
+      done ? `claude.ai deletes the original ${done === 1 ? 'chat' : 'chats'} after ${esc(when)}.` : '',
+      ...notes,
+      left ? `${plural(left, 'chat')} ${left === 1 ? 'was' : 'were'} left alone, as listed before you confirmed.` : '',
+    ], run, still.length ? `${plural(still.length, 'chat')} still ${still.length === 1 ? 'shows' : 'show'} in claude.ai's chat list, so ${it(still)} may not have been imported:` : '', still));
+  }
+
+  // What claude.ai's import check says about one chat: { days } until it
+  // deletes the original, when it would import the chat without warning
+  // about anything; { refused } with the reason it won't; or { ask } with what
+  // its own import would warn about first.
+  async function checkImport(c) {
+    const res = await api.importCheck(S.org, c.uuid);
+    if (!res || typeof res !== 'object') throw new Error('The import check came back in an unexpected shape.');
+    if (res.refusal) return { refused: IMPORT_REFUSALS[res.refusal] || `claude.ai refused (${res.refusal})` };
+    const warnings = Object.keys(res).filter(k => res[k] === true).map(k => IMPORT_FLAGS[k] || `claude.ai flagged “${k}”`);
+    const files = Number(res.files_left_out) || 0;
+    if (files > 0) warnings.unshift(`${plural(files, 'file')} would be left out`);
+    if (warnings.length) return { ask: warnings.join('; ') };
+    const days = res.original_delete_days;
+    if (!Number.isInteger(days) || days <= 0) return { ask: "claude.ai didn't say when it would delete the original" };
+    return { days };
   }
 
   async function renameOne(c) {
