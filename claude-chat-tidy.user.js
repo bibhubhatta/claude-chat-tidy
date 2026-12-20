@@ -177,7 +177,7 @@
     S.selected = new Set([...S.selected].filter(id => ids.has(id)));
     if (S.previewId && !ids.has(S.previewId)) closePreview();
     const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-    setStatus(`${S.chats.length} chats · ${S.projects.length} projects · loaded ${time}`);
+    setStatus(`${plural(S.chats.length, 'chat')} · ${plural(S.projects.length, 'project')} · loaded ${time}`);
   }
 
   // ---------------------------------------------------------------- claude.ai API
@@ -641,7 +641,9 @@
     for (const c of sent) if (!wrong.includes(c)) S.selected.delete(c.uuid);
     renderSelection();
     await run.ui.finish(summaryHtml([
-      `${plural(movedCount, 'chat')} ${target ? 'moved to' : 'now in'} ${esc(where)}.`,
+      target
+        ? `${plural(movedCount, 'chat')} moved to ${esc(where)}.`
+        : `${plural(movedCount, 'chat')} removed from ${movedCount === 1 ? 'its project' : 'their projects'}.`,
       alreadyThere ? `${plural(alreadyThere, 'chat')} ${alreadyThere === 1 ? 'was' : 'were'} already there.` : '',
     ], run, wrong.length ? `${plural(wrong.length, 'chat')} didn't move, according to claude.ai's list:` : '', wrong));
   }
