@@ -23,10 +23,17 @@ const TOPICS = [
 export const TEAM_ORG = '7e4a0000-0000-4000-8000-000000000001';
 export const PERSONAL_ORG = '7e4a0000-0000-4000-8000-000000000002';
 export const PROJECT = {
-  private: 'b0000000-0000-4000-8000-000000000001', // "Field Management app", private
-  shared: 'b0000000-0000-4000-8000-000000000002',  // "Contracts", shared with the org
+  private: 'b0000000-0000-4000-8000-000000000001', // "Field Management app", private, 2 docs and 1 file of knowledge
+  shared: 'b0000000-0000-4000-8000-000000000002',  // "Contracts", shared with the org by someone else: view-only
   archived: 'b0000000-0000-4000-8000-000000000003', // "Old archived project"
 };
+// What claude.ai lists in a project's `permissions` for its owner.
+const OWNER_PERMISSIONS = [
+  'chat_project:view', 'chat_project:chat:view', 'chat_project:chat:create', 'chat_project:knowledge:view',
+  'chat_project:knowledge:edit', 'chat_project:settings:edit', 'chat_project:members:manage',
+  'chat_project:owner:manage', 'chat_project:delete',
+];
+const VIEWER_PERMISSIONS = ['chat_project:view', 'chat_project:chat:view', 'chat_project:knowledge:view'];
 export const TEAM_CHAT_COUNT = 230;
 export const BRANCHED_CHAT = 2;   // chat number whose messages branch (an edited reply)
 export const UNTITLED_CHAT = 5;   // chat number with an empty name
@@ -80,6 +87,7 @@ export async function startMockServer({ port = 0 } = {}) {
       return res.end(await readFile(SCRIPT_FILE));
     }
     if (req.method === 'GET' && u.pathname.startsWith('/chat/')) return sendHtml(res, '<!doctype html><title>Mock chat</title><h1>Mock chat page</h1>');
+    if (req.method === 'GET' && u.pathname.startsWith('/project/')) return sendHtml(res, '<!doctype html><title>Mock project</title><h1>Mock project page</h1>');
 
     if (u.pathname === '/api/organizations' && req.method === 'GET') {
       return reply(200, [...orgs.values()].map(o => ({ uuid: o.uuid, name: o.name, capabilities: o.capabilities })));
@@ -107,6 +115,20 @@ export async function startMockServer({ port = 0 } = {}) {
       const project = makeProject(uuid, body.name, body.is_private !== false);
       org.projects.set(uuid, project);
       return reply(201, project);
+    }
+    const p = rest.match(/^projects\/([^/]+)$/);
+    if (p && req.method === 'DELETE') {
+      const project = org.projects.get(p[1]);
+      if (!project) return reply(404, notFound('Project not found'));
+      if (!project.permissions.includes('chat_project:delete')) {
+        return reply(403, { type: 'error', error: { type: 'permission_error', message: 'You do not have permission to delete this project' } });
+      }
+      // As on claude.ai, the project's chats go with it.
+      for (const chat of [...org.chats.values()]) if (chat.project_uuid === project.uuid) org.chats.delete(chat.uuid);
+      org.projects.delete(project.uuid);
+      entry.status = 204;
+      res.writeHead(204);
+      return res.end();
     }
     if (rest === 'chat_conversations/move_many' && req.method === 'POST') {
       if (!body || !Array.isArray(body.conversation_uuids)) return reply(400, badRequest('conversation_uuids must be a list'));
@@ -164,8 +186,8 @@ function createOrgs() {
   const team = {
     uuid: TEAM_ORG, name: 'Team workspace', capabilities: ['chat', 'claude_pro'],
     projects: new Map([
-      [PROJECT.private, makeProject(PROJECT.private, 'Field Management app', true)],
-      [PROJECT.shared, makeProject(PROJECT.shared, 'Contracts', false)],
+      [PROJECT.private, makeProject(PROJECT.private, 'Field Management app', true, { docs: 2, files: 1 })],
+      [PROJECT.shared, makeProject(PROJECT.shared, 'Contracts', false, { owner: false })],
       [PROJECT.archived, { ...makeProject(PROJECT.archived, 'Old archived project', true), archived_at: '2026-06-01T00:00:00Z' }],
     ]),
     chats: new Map(),
@@ -197,8 +219,13 @@ function addChat(org, n, project) {
   });
 }
 
-function makeProject(uuid, name, isPrivate) {
-  return { uuid, name, description: '', is_private: isPrivate, is_starred: false, archived_at: null, creator: { uuid: 'user-1', full_name: 'Test User' } };
+function makeProject(uuid, name, isPrivate, { owner = true, docs = 0, files = 0 } = {}) {
+  return {
+    uuid, name, description: '', is_private: isPrivate, is_starred: false, archived_at: null,
+    creator: owner ? { uuid: 'user-1', full_name: 'Test User' } : { uuid: 'user-2', full_name: 'Another Person' },
+    permissions: owner ? OWNER_PERMISSIONS : VIEWER_PERMISSIONS,
+    docs_count: docs, files_count: files,
+  };
 }
 
 function listItem(org, c) {
