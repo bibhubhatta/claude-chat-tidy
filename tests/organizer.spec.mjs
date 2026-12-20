@@ -1,0 +1,443 @@
+import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { crc32 } from 'node:zlib';
+import {
+  startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, TEAM_CHAT_COUNT,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, chatId,
+} from './mock-server.mjs';
+
+const DAY = 86_400_000;
+let mock;
+
+test.beforeEach(async ({ page }) => {
+  mock = await startMockServer();
+  await page.goto(mock.url);
+  await page.getByRole('button', { name: 'Organize chats' }).click();
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats`);
+});
+
+test.afterEach(async () => {
+  await mock.close();
+});
+
+// ---------------------------------------------------------------- helpers
+
+const teamChats = () => [...mock.org(TEAM_ORG).chats.values()];
+const titleOf = c => c.name || 'Untitled chat';
+// Chats matching pred, in the organizer's default order (newest updated first).
+const ordered = pred => teamChats().filter(pred).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+const projectless = () => ordered(c => !c.project_uuid);
+const row = (page, id) => page.locator(`.row[data-id="${id}"]`);
+const check = (page, id) => row(page, id).locator('input[type=checkbox]').click();
+const selectChats = async (page, ids) => { for (const id of ids) await check(page, id); };
+const action = (page, name) => page.locator(`.selbar button[data-act=${name}]`);
+const dialog = page => page.locator('#modal .dialog');
+const confirm = page => page.locator('#modal [data-d=ok]');
+const deletes = () => mock.log.filter(e => e.method === 'DELETE');
+const listGets = () => mock.log.filter(e => e.method === 'GET' && e.path.endsWith('/chat_conversations_v2'));
+const rowTitle = async loc => (await loc.locator('.t').innerText()).replace(/^★\s*/, '').trim();
+
+async function pickProject(page, name) {
+  await page.locator('label.pick', { hasText: name }).locator('input[type=radio]').check();
+}
+
+async function finishDialog(page) {
+  await page.locator('#modal [data-p=done]').click();
+  await expect(page.locator('#modal')).toBeHidden();
+}
+
+async function openDelete(page, ids) {
+  await selectChats(page, ids);
+  await action(page, 'delete').click();
+  await expect(dialog(page).locator('h2')).toHaveText(`Delete ${ids.length} chats?`);
+}
+
+function readZip(buf) {
+  const entries = [];
+  let pos = 0;
+  while (pos + 4 <= buf.length && buf.readUInt32LE(pos) === 0x04034b50) {
+    const method = buf.readUInt16LE(pos + 8);
+    const crc = buf.readUInt32LE(pos + 14);
+    const size = buf.readUInt32LE(pos + 18);
+    const nameLen = buf.readUInt16LE(pos + 26);
+    const extraLen = buf.readUInt16LE(pos + 28);
+    const name = buf.subarray(pos + 30, pos + 30 + nameLen).toString('utf8');
+    const start = pos + 30 + nameLen + extraLen;
+    const data = buf.subarray(start, start + size);
+    expect(method, `${name} must be stored`).toBe(0);
+    expect(crc32(data) >>> 0, `CRC of ${name}`).toBe(crc >>> 0);
+    entries.push({ name, text: data.toString('utf8') });
+    pos = start + size;
+  }
+  return entries;
+}
+
+async function readDownloadZip(download) {
+  return readZip(await readFile(await download.path()));
+}
+
+// ---------------------------------------------------------------- tests
+
+test('1. load', async ({ page }) => {
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats · 3 projects · loaded`);
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  await expect(page.locator('#org')).toBeVisible();
+  await expect(page.locator('#org')).toHaveValue(TEAM_ORG);
+  await expect(page.locator(`.nav[data-view="${PROJECT.shared}"] .tag.shared`)).toHaveText('Shared');
+  const gets = listGets();
+  expect(gets.every(g => g.query.limit === '100')).toBe(true);
+  expect(gets.map(g => Number(g.query.offset))).toEqual([0, 100, 200]);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('2. account switch', async ({ page }) => {
+  await page.locator('#org').selectOption(PERSONAL_ORG);
+  await expect(page.locator('#status')).toContainText('3 chats · 1 project');
+  await expect(page.locator('.row')).toHaveCount(3);
+});
+
+test('3. filters, sort and sidebar views', async ({ page }) => {
+  const vim = teamChats().filter(c => c.name.includes('Vim'));
+  await page.locator('#q').fill('vim');
+  await expect(page.locator('.row')).toHaveCount(vim.length);
+  for (const t of await page.locator('.row .t').allTextContents()) expect(t).toContain('Vim');
+
+  await page.locator('#q').fill('');
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+
+  const cutoff = Date.now() - 180 * DAY;
+  const old = teamChats().filter(c => Date.parse(c.updated_at) < cutoff);
+  expect(old.length).toBeGreaterThan(0);
+  expect(old.length).toBeLessThan(TEAM_CHAT_COUNT);
+  await page.locator('#age').selectOption('180');
+  await expect(page.locator('.row')).toHaveCount(old.length);
+  await page.locator('#age').selectOption('0');
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+
+  await page.locator('#sort').selectOption('title');
+  const firstTitle = teamChats().map(titleOf).sort((a, b) => a.localeCompare(b))[0];
+  await expect.poll(() => rowTitle(page.locator('.row').first())).toBe(firstTitle);
+  await page.locator('#sort').selectOption('updated');
+
+  const views = [
+    ['none', teamChats().filter(c => !c.project_uuid)],
+    [PROJECT.private, teamChats().filter(c => c.project_uuid === PROJECT.private)],
+    [PROJECT.shared, teamChats().filter(c => c.project_uuid === PROJECT.shared)],
+    ['starred', teamChats().filter(c => c.is_starred)],
+  ];
+  for (const [view, chats] of views) {
+    const nav = page.locator(`.nav[data-view="${view}"]`);
+    await nav.click();
+    await expect(page.locator('.row')).toHaveCount(chats.length);
+    await expect(nav.locator('.nc')).toHaveText(String(chats.length));
+    const shown = await page.locator('.row').evaluateAll(els => els.map(e => e.dataset.id));
+    expect(new Set(shown)).toEqual(new Set(chats.map(c => c.uuid)));
+  }
+  await page.locator('.nav[data-view="all"]').click();
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+});
+
+test('4. selection', async ({ page }) => {
+  const rows = page.locator('.row');
+  for (const a of ['move', 'unproject', 'rename', 'export', 'delete', 'clear']) await expect(action(page, a)).toBeDisabled();
+
+  await rows.nth(2).locator('input[type=checkbox]').click();
+  await rows.nth(7).locator('input[type=checkbox]').click({ modifiers: ['Shift'] });
+  await expect(page.locator('#count')).toHaveText('6 selected');
+
+  await rows.nth(11).locator('.t').click({ modifiers: ['Control'] });
+  await expect(page.locator('#count')).toHaveText('7 selected');
+  await rows.nth(11).locator('.t').click({ modifiers: ['Control'] });
+  await expect(page.locator('#count')).toHaveText('6 selected');
+  await expect(page.locator('#preview')).toBeHidden();
+
+  await action(page, 'clear').click();
+  await expect(page.locator('#count')).toHaveText('');
+  for (const a of ['move', 'rename', 'export', 'delete', 'clear']) await expect(action(page, a)).toBeDisabled();
+
+  // select-all only covers rows shown by the search
+  const vim = teamChats().filter(c => c.name.includes('Vim')).length;
+  await page.locator('#q').fill('vim');
+  await expect(page.locator('.row')).toHaveCount(vim);
+  await expect(page.locator('#allLabel')).toHaveText(`Select all ${vim} shown`);
+  await page.locator('#all').check();
+  await expect(page.locator('#count')).toHaveText(`${vim} selected`);
+  await page.locator('#q').fill('docker');
+  await expect(page.locator('#count')).toHaveText(`${vim} selected (${vim} not shown)`);
+  await page.locator('#q').fill('');
+  await expect(page.locator('#count')).toHaveText(`${vim} selected`);
+  await action(page, 'clear').click();
+  await expect(page.locator('#count')).toHaveText('');
+
+  // toolbar states
+  const free = projectless()[0];
+  const inProject = ordered(c => c.project_uuid)[0];
+  await check(page, free.uuid);
+  await expect(action(page, 'rename')).toBeEnabled();
+  await expect(action(page, 'unproject')).toBeDisabled();
+  await expect(action(page, 'move')).toBeEnabled();
+  await check(page, inProject.uuid);
+  await expect(action(page, 'rename')).toBeDisabled();
+  await expect(action(page, 'unproject')).toBeEnabled();
+  await check(page, free.uuid);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  await expect(action(page, 'rename')).toBeEnabled();
+  await expect(action(page, 'unproject')).toBeEnabled();
+});
+
+test('5. preview', async ({ page }) => {
+  await row(page, chatId(BRANCHED_CHAT)).locator('.t').click();
+  await expect(page.locator('#preview')).toContainText('CURRENT BRANCH reply.');
+  await expect(page.locator('#preview')).not.toContainText('OLD BRANCH');
+  await expect(page.locator('#preview .pmeta')).toContainText('4 messages');
+  const gets = mock.log.filter(e => e.method === 'GET' && e.path.endsWith(`/chat_conversations/${chatId(BRANCHED_CHAT)}`));
+  expect(gets.length).toBeGreaterThan(0);
+  expect(gets.every(g => g.query.tree === 'True')).toBe(true);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('6. move 3 chats to a private project', async ({ page }) => {
+  const ids = projectless().slice(0, 3).map(c => c.uuid);
+  await selectChats(page, ids);
+  await action(page, 'move').click();
+  await pickProject(page, 'Field Management app');
+  await expect(confirm(page)).toHaveText('Move');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeHidden();
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('3 chats moved to “Field Management app”.');
+  const moves = mock.writes().filter(w => w.path.endsWith('/chat_conversations/move_many'));
+  expect(moves).toHaveLength(1);
+  expect(moves[0].body.project_uuid).toBe(PROJECT.private);
+  expect([...moves[0].body.conversation_uuids].sort()).toEqual([...ids].sort());
+  expect(mock.writes()).toHaveLength(1);
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.get(id).project_uuid).toBe(PROJECT.private);
+  const moveIdx = mock.log.indexOf(moves[0]);
+  expect(mock.log.slice(moveIdx + 1).some(e => e.method === 'GET' && e.path.endsWith('/chat_conversations_v2'))).toBe(true);
+  await finishDialog(page);
+  await expect(page.locator('#count')).toHaveText('');
+});
+
+test('7. move 45 chats is batched by 20', async ({ page }) => {
+  const ids = projectless().slice(0, 45).map(c => c.uuid);
+  await selectChats(page, ids);
+  await expect(page.locator('#count')).toHaveText('45 selected');
+  await action(page, 'move').click();
+  await pickProject(page, 'Field Management app');
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('45 chats moved to “Field Management app”.', { timeout: 30_000 });
+  const moves = mock.writes().filter(w => w.path.endsWith('/chat_conversations/move_many'));
+  expect(moves.map(m => m.body.conversation_uuids.length)).toEqual([20, 20, 5]);
+  const sent = moves.flatMap(m => m.body.conversation_uuids);
+  expect(sent).toHaveLength(45);
+  expect(new Set(sent)).toEqual(new Set(ids));
+});
+
+test('8. shared project shows a warning', async ({ page }) => {
+  await check(page, projectless()[0].uuid);
+  await action(page, 'move').click();
+  await pickProject(page, 'Contracts');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await expect(confirm(page)).toHaveText('Move to shared project');
+  await page.locator('#modal [data-d=cancel]').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('9. new project', async ({ page }) => {
+  const id = projectless()[0].uuid;
+  await check(page, id);
+  await action(page, 'move').click();
+  await page.locator('input[type=radio][value="__new"]').check();
+  await page.locator('[data-f=newname]').fill('Test Project');
+  await expect(page.locator('[data-f=newprivate]')).toBeChecked();
+  await expect(page.locator('[data-f=sharedwarn]')).toBeHidden();
+  await page.locator('[data-f=newprivate]').uncheck();
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await expect(confirm(page)).toHaveText('Move to shared project');
+  await page.locator('[data-f=newprivate]').check();
+  await expect(page.locator('[data-f=sharedwarn]')).toBeHidden();
+  await expect(confirm(page)).toHaveText('Move');
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('1 chat moved to “Test Project”.');
+  const writes = mock.writes();
+  const post = writes.find(w => w.method === 'POST' && w.path.endsWith('/projects'));
+  expect(post.body).toMatchObject({ name: 'Test Project', is_private: true });
+  const created = [...mock.org(TEAM_ORG).projects.values()].find(p => p.name === 'Test Project');
+  expect(created).toBeTruthy();
+  const move = writes.find(w => w.path.endsWith('/chat_conversations/move_many'));
+  expect(move.body).toMatchObject({ project_uuid: created.uuid, conversation_uuids: [id] });
+  await finishDialog(page);
+  await expect(page.locator('#side .nl', { hasText: 'Test Project' })).toBeVisible();
+});
+
+test('10. remove from project', async ({ page }) => {
+  await page.locator(`.nav[data-view="${PROJECT.shared}"]`).click();
+  const ids = (await page.locator('.row').evaluateAll(els => els.map(e => e.dataset.id))).slice(0, 2);
+  expect(ids).toHaveLength(2);
+  await selectChats(page, ids);
+  await action(page, 'unproject').click();
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('2 chats removed from their projects.');
+  const moves = mock.writes().filter(w => w.path.endsWith('/chat_conversations/move_many'));
+  expect(moves).toHaveLength(1);
+  expect(moves[0].body.project_uuid).toBeNull();
+  expect([...moves[0].body.conversation_uuids].sort()).toEqual([...ids].sort());
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.get(id).project_uuid ?? null).toBeNull();
+});
+
+test('11. rename', async ({ page }) => {
+  const id = chatId(12);
+  await check(page, id);
+  await action(page, 'rename').click();
+  await page.locator('[data-f=name]').fill('Renamed chat');
+  await confirm(page).click();
+  await expect(row(page, id).locator('.t')).toContainText('Renamed chat');
+  const puts = mock.writes();
+  expect(puts).toHaveLength(1);
+  expect(puts[0].method).toBe('PUT');
+  expect(puts[0].path.endsWith(`/chat_conversations/${id}`)).toBe(true);
+  expect(puts[0].body).toEqual({ name: 'Renamed chat' });
+});
+
+test('12. export', async ({ page }) => {
+  const ns = [BRANCHED_CHAT, ...DUPLICATE_TITLE_CHATS];
+  await selectChats(page, ns.map(n => chatId(n)));
+  await action(page, 'export').click();
+  await expect(page.locator('input[name=fmt][value=both]')).toBeChecked();
+  const dl = page.waitForEvent('download');
+  await confirm(page).click();
+  const download = await dl;
+  expect(download.suggestedFilename()).toMatch(/^claude-chats-.*\.zip$/);
+  const entries = await readDownloadZip(download);
+  const md = entries.filter(e => e.name.startsWith('markdown/') && e.name.endsWith('.md'));
+  const js = entries.filter(e => e.name.startsWith('json/') && e.name.endsWith('.json'));
+  expect(md).toHaveLength(3);
+  expect(js).toHaveLength(3);
+  expect(new Set(entries.map(e => e.name)).size).toBe(entries.length);
+  const chat2 = mock.org(TEAM_ORG).chats.get(chatId(BRANCHED_CHAT));
+  const base = `${chat2.created_at.slice(0, 10)} ${titleOf(chat2)} ${chat2.uuid.slice(0, 8)}`;
+  const text = md.find(e => e.name === `markdown/${base}.md`)?.text;
+  expect(text, `markdown/${base}.md present`).toBeTruthy();
+  expect(text).toContain('CURRENT BRANCH reply.');
+  expect(text).toContain('notes.txt');
+  expect(text).toContain('Example artifact');
+  expect(text).toMatch(/`{4,}/);
+  expect(text).not.toContain('OLD BRANCH');
+  for (const e of js) expect(Array.isArray(JSON.parse(e.text).chat_messages)).toBe(true);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('13. delete with backup', async ({ page }) => {
+  const ids = [12, 13, 14, 15].map(n => chatId(n));
+  await openDelete(page, ids);
+  await expect(dialog(page).locator('.titles li')).toHaveCount(4);
+  await expect(page.locator('[data-f=backup]')).toBeChecked();
+  await expect(confirm(page)).toHaveText('Delete 4 chats');
+  const dl = page.waitForEvent('download');
+  await confirm(page).click();
+  const download = await dl;
+  expect(download.suggestedFilename()).toMatch(/^claude-chats-backup-.*\.zip$/);
+  const entries = await readDownloadZip(download);
+  expect(entries.filter(e => e.name.startsWith('markdown/'))).toHaveLength(4);
+  expect(entries.filter(e => e.name.startsWith('json/'))).toHaveLength(4);
+  await expect(page.locator('#modal .dbody')).toContainText('4 chats deleted.');
+  await expect(page.locator('#modal .dbody')).toContainText('Backup of 4 chats downloaded.');
+  const deleted = deletes().map(d => d.path.split('/').pop());
+  expect([...deleted].sort()).toEqual([...ids].sort());
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(false);
+  await finishDialog(page);
+  await expect(page.locator('#status')).toContainText('226 chats');
+});
+
+test('14. backup failure leaves the chat alone', async ({ page }) => {
+  const ids = [12, 13, 14].map(n => chatId(n));
+  mock.fail({ method: 'GET', path: ids[1], status: 500 });
+  await openDelete(page, ids);
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText("couldn't be backed up");
+  const deleted = deletes().map(d => d.path.split('/').pop());
+  expect([...deleted].sort()).toEqual([ids[0], ids[2]].sort());
+  expect(mock.org(TEAM_ORG).chats.has(ids[1])).toBe(true);
+  expect(mock.org(TEAM_ORG).chats.has(ids[0])).toBe(false);
+  expect(mock.org(TEAM_ORG).chats.has(ids[2])).toBe(false);
+});
+
+test('15. delete without backup', async ({ page }) => {
+  const ids = [12, 13, 14].map(n => chatId(n));
+  let downloads = 0;
+  page.on('download', () => { downloads++; });
+  await openDelete(page, ids);
+  await page.locator('[data-f=backup]').uncheck();
+  await expect(confirm(page)).toHaveText('Delete 3 chats');
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('3 chats deleted.');
+  const gets = mock.log.filter(e => e.method === 'GET' && ids.some(id => e.path.endsWith(`/chat_conversations/${id}`)));
+  expect(gets).toEqual([]);
+  expect(downloads).toBe(0);
+  const deleted = deletes().map(d => d.path.split('/').pop());
+  expect([...deleted].sort()).toEqual([...ids].sort());
+});
+
+test('16. rate limit is retried', async ({ page }) => {
+  const ids = [12, 13].map(n => chatId(n));
+  mock.fail({ method: 'DELETE', path: '/chat_conversations/', status: 429, retryAfter: 1 });
+  await openDelete(page, ids);
+  await page.locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('2 chats deleted.', { timeout: 15_000 });
+  expect(deletes()).toHaveLength(3);
+  expect(deletes().filter(d => d.status === 429)).toHaveLength(1);
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(false);
+});
+
+test('17. signed out stops the run', async ({ page }) => {
+  const ids = [12, 13, 14].map(n => chatId(n));
+  mock.fail({ method: 'DELETE', path: '/chat_conversations/', status: 401 });
+  await openDelete(page, ids);
+  await page.locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await expect(page.locator('#modal .dbody')).toContainText('refused the request (401');
+  expect(deletes()).toHaveLength(1);
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(true);
+});
+
+test('18. stop', async ({ page }) => {
+  const ids = [12, 13, 14, 15, 16, 17].map(n => chatId(n));
+  mock.delay({ method: 'DELETE', path: '/chat_conversations/', ms: 800 });
+  await openDelete(page, ids);
+  await page.locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  const stop = page.locator('#modal [data-p=stop]');
+  await stop.click();
+  await expect(stop).toHaveText('Stopping after this step…');
+  await expect(page.locator('#modal .dbody')).toContainText('Stopped before finishing.', { timeout: 15_000 });
+  const attempted = new Set(deletes().map(d => d.path.split('/').pop()));
+  expect(attempted.size).toBeLessThan(6);
+  for (const id of ids) {
+    if (!attempted.has(id)) expect(mock.org(TEAM_ORG).chats.has(id), `${id} was not attempted`).toBe(true);
+  }
+});
+
+test('19. moving chats already in the target', async ({ page }) => {
+  const ids = ordered(c => c.project_uuid === PROJECT.private).slice(0, 2).map(c => c.uuid);
+  await selectChats(page, ids);
+  await action(page, 'move').click();
+  await pickProject(page, 'Field Management app');
+  await confirm(page).click();
+  await expect(dialog(page).locator('h2')).toHaveText('Nothing to move');
+  await expect(page.locator('#modal .dbody')).toContainText('All selected chats are already in “Field Management app”.');
+  expect(mock.writes().filter(w => w.path.endsWith('/move_many'))).toEqual([]);
+});
+
+test('20. escape', async ({ page }) => {
+  const launcher = page.getByRole('button', { name: 'Organize chats' });
+  await expect(launcher).toBeHidden();
+  await openDelete(page, [chatId(12)].slice(0, 1).concat([chatId(13)]));
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+  await expect(page.locator('#q')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(launcher).toBeVisible();
+  await expect(page.locator('#q')).toBeHidden();
+});
