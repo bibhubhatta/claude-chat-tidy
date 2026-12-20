@@ -1,6 +1,6 @@
 # Claude Chat Tidy
 
-A userscript that adds a full-screen organizer to claude.ai for working with many chats at once: find them, move them into projects, rename, export and delete them in bulk.
+A userscript that adds a full-screen organizer to claude.ai for working with many chats at once: find them, move them into projects, rename, export and delete them in bulk, and delete projects you no longer need.
 
 It runs inside the claude.ai page and uses the session you're already signed in with. No password or session key is copied anywhere, and nothing is sent anywhere except claude.ai itself. Exports and backups download straight to your computer.
 
@@ -30,6 +30,11 @@ Open the organizer with the **Organize chats** button, **Alt+Shift+O**, or the u
   - **Rename:** one chat at a time.
   - **Export:** a .zip of Markdown (easy to read), JSON (everything claude.ai returns), or both.
   - **Delete:** lists every chat it will delete before you confirm, and downloads a backup first unless you untick it.
+- **Delete a project:** open it in the sidebar and use **Delete project** above the list. claude.ai deletes a project together with its chats, instructions and knowledge files, so you choose what happens to its chats:
+  - **Keep them** (the default): they're moved to No project first.
+  - **Delete them with the project**, with a backup downloaded first unless you untick it.
+
+  The button is off for projects someone else owns. **Open in claude.ai** takes you to the project page, where you can download knowledge files first.
 - **Esc** closes a dialog, then the preview, then the organizer.
 
 ## Safety
@@ -40,20 +45,24 @@ Open the organizer with the **Organize chats** button, **Alt+Shift+O**, or the u
 - After a move or delete, the organizer reads the chat list again. It reports any chat that didn't end up where it was sent, and any deleted chat that's still listed.
 - With **backup first** on, a chat whose backup fails is not deleted.
 - Moving chats into a shared project needs an extra confirmation, because people in that project may be able to see them.
+- A project is deleted only after a fresh read of your chat list shows that every chat still in it is one you agreed to delete (and, with backup on, one in the backup). So a chat that was added from another tab, or that failed to move out, stops the delete instead of being lost with the project.
+- Deleting a shared project warns that it disappears for everyone, along with any chats other people started in it. The organizer can't see or keep those chats.
 
 ## First run on your account
 
-The calls for listing chats and projects, creating a project, moving chats into a project and deleting a chat were tried against claude.ai before this was written. Renaming and removing a chat from a project follow calls recorded by another open-source tool, and haven't been tried here yet. Go through these once, in order:
+The calls for listing chats and projects, creating a project, moving chats into a project and deleting a chat were tried against claude.ai before this was written. Renaming and removing a chat from a project follow calls recorded by another open-source tool. Deleting a project follows the call other projects that reimplement claude.ai's server handle. None of those three has been tried here yet. Go through these once, in order:
 
 1. Open the organizer. The chat count and project counts should match claude.ai.
 2. Preview a chat, then export it, and open the downloaded Markdown file.
 3. Create a test project from the sidebar (**+ New**). Move one chat into it and check in claude.ai that it's there. Then **Remove from project** and check again.
 4. Rename a chat and check the new name in claude.ai.
 5. Start a throwaway chat in claude.ai, reload the organizer, and delete it with backup on.
+6. Delete the test project from step 3, now empty, and check in claude.ai that it's gone.
+7. Make another test project with one throwaway chat in it, and delete the project with **Keep them**. The chat should end up under No project.
 
 ## What it doesn't do (yet)
 
-Starring, archiving, claude.ai's sidebar groups, and renaming or deleting projects aren't included. Each needs one more internal call. To capture one: open DevTools on claude.ai (Network tab, filter `api`), do the action once by hand, and copy the request.
+Starring, archiving, claude.ai's sidebar groups, and renaming projects aren't included. Each needs one more internal call. To capture one: open DevTools on claude.ai (Network tab, filter `api`), do the action once by hand, and copy the request.
 
 ## Development
 

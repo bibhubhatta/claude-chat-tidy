@@ -441,3 +441,189 @@ test('20. escape', async ({ page }) => {
   await expect(launcher).toBeVisible();
   await expect(page.locator('#q')).toBeHidden();
 });
+
+// ---------------------------------------------------------------- delete project
+
+const PROJECT_NAME = 'Field Management app';
+const projectChats = () => teamChats().filter(c => c.project_uuid === PROJECT.private);
+const projectNav = (page, uuid) => page.locator(`.nav[data-view="${uuid}"]`);
+const body = page => page.locator('#modal .dbody');
+const moveManys = () => mock.writes().filter(w => w.path.endsWith('/chat_conversations/move_many'));
+const projectDeletes = () => deletes().filter(d => /\/projects\/[^/]+$/.test(d.path));
+
+async function openProjectDelete(page, uuid = PROJECT.private, name = PROJECT_NAME) {
+  await projectNav(page, uuid).click();
+  await page.locator('#pbar button[data-act=deleteproject]').click();
+  await expect(dialog(page).locator('h2')).toHaveText(`Delete project “${name}”?`);
+}
+
+test('21. project bar', async ({ page }) => {
+  await projectNav(page, PROJECT.private).click();
+  const bar = page.locator('#pbar');
+  await expect(bar).toBeVisible();
+  await expect(bar.locator('.pname')).toHaveText(PROJECT_NAME);
+  await expect(bar).toContainText('23 chats');
+  await expect(bar.locator('button[data-act=deleteproject]')).toBeEnabled();
+  await expect(bar.locator('button[data-act=deleteproject]')).toHaveText('Delete project');
+  await expect(bar.getByRole('link', { name: 'Open in claude.ai' })).toHaveAttribute('href', new RegExp(`/project/${PROJECT.private}$`));
+
+  await projectNav(page, PROJECT.shared).click();
+  await expect(bar).toBeVisible();
+  await expect(bar.locator('button[data-act=deleteproject]')).toBeDisabled();
+
+  await page.locator('.nav[data-view="all"]').click();
+  await expect(bar).toBeHidden();
+});
+
+test('22. delete project dialog and cancel', async ({ page }) => {
+  await openProjectDelete(page);
+  await expect(dialog(page)).toContainText('3 knowledge files');
+  await expect(dialog(page).locator('.titles li')).toHaveCount(23);
+  await expect(page.locator('input[name=chats][value=keep]')).toBeChecked();
+  await expect(page.locator('[data-f=backuprow]')).toBeHidden();
+  await expect(confirm(page)).toHaveText('Delete project');
+  await page.locator('input[name=chats][value=delete]').check();
+  await expect(page.locator('[data-f=backuprow]')).toBeVisible();
+  await expect(page.locator('[data-f=backup]')).toBeChecked();
+  await expect(confirm(page)).toHaveText('Delete project and 23 chats');
+  await page.locator('#modal [data-d=cancel]').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(true);
+});
+
+test('23. delete project, keep chats', async ({ page }) => {
+  const ids = projectChats().map(c => c.uuid);
+  expect(ids).toHaveLength(23);
+  await openProjectDelete(page);
+  await confirm(page).click();
+  await expect(body(page)).toContainText('Project “Field Management app” deleted.');
+  await expect(body(page)).toContainText('23 chats moved to “No project”.');
+  const moves = moveManys();
+  expect(moves.every(m => m.body.project_uuid === null)).toBe(true);
+  expect(moves.map(m => m.body.conversation_uuids.length)).toEqual([20, 3]);
+  const sent = moves.flatMap(m => m.body.conversation_uuids);
+  expect(sent).toHaveLength(23);
+  expect(new Set(sent)).toEqual(new Set(ids));
+  const dels = deletes();
+  expect(dels).toHaveLength(1);
+  expect(dels[0].path.endsWith(`/projects/${PROJECT.private}`)).toBe(true);
+  expect(mock.log.indexOf(dels[0])).toBeGreaterThan(mock.log.indexOf(moves[moves.length - 1]));
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(false);
+  for (const id of ids) {
+    const chat = mock.org(TEAM_ORG).chats.get(id);
+    expect(chat, `chat ${id} exists`).toBeTruthy();
+    expect(chat.project_uuid ?? null).toBeNull();
+  }
+  await finishDialog(page);
+  await expect(page.locator('#status')).toContainText('230 chats · 2 projects');
+  await expect(projectNav(page, PROJECT.private)).toHaveCount(0);
+  await expect(page.locator('.nav[data-view="all"]')).toHaveClass(/\bon\b/);
+  await expect(page.locator('#pbar')).toBeHidden();
+});
+
+test('24. delete project and chats with backup', async ({ page }) => {
+  const ids = projectChats().map(c => c.uuid);
+  await openProjectDelete(page);
+  await page.locator('input[name=chats][value=delete]').check();
+  await expect(page.locator('[data-f=backup]')).toBeChecked();
+  const dl = page.waitForEvent('download');
+  await confirm(page).click();
+  const download = await dl;
+  expect(download.suggestedFilename()).toMatch(/^claude-chats-backup-.*\.zip$/);
+  const entries = await readDownloadZip(download);
+  expect(entries.filter(e => e.name.startsWith('markdown/') && e.name.endsWith('.md'))).toHaveLength(23);
+  expect(entries.filter(e => e.name.startsWith('json/') && e.name.endsWith('.json'))).toHaveLength(23);
+  await expect(body(page)).toContainText('Backup of 23 chats downloaded.');
+  await expect(body(page)).toContainText('23 chats deleted with it.');
+  expect(deletes().filter(d => d.path.includes('/chat_conversations/'))).toEqual([]);
+  expect(projectDeletes()).toHaveLength(1);
+  expect(deletes()).toHaveLength(1);
+  expect(moveManys()).toEqual([]);
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(false);
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(false);
+  await finishDialog(page);
+  await expect(page.locator('#status')).toContainText('207 chats · 2 projects');
+});
+
+test('25. project backup failure blocks everything', async ({ page }) => {
+  const ids = projectChats().map(c => c.uuid);
+  mock.fail({ method: 'GET', path: ids[5], status: 500 });
+  await openProjectDelete(page);
+  await page.locator('input[name=chats][value=delete]').check();
+  await confirm(page).click();
+  await expect(body(page)).toContainText("The project wasn't deleted");
+  await expect(body(page)).toContainText("couldn't be backed up");
+  expect(deletes()).toEqual([]);
+  expect(moveManys()).toEqual([]);
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(true);
+  for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(true);
+});
+
+test('26. chat added since loading blocks the delete (keep mode)', async ({ page }) => {
+  mock.org(TEAM_ORG).chats.get(chatId(12)).project_uuid = PROJECT.private;
+  await openProjectDelete(page);
+  await expect(dialog(page).locator('.titles li')).toHaveCount(23);
+  await confirm(page).click();
+  await expect(body(page)).toContainText("The project wasn't deleted");
+  await expect(body(page)).toContainText('Rust sum types 012');
+  const sent = moveManys().flatMap(m => m.body.conversation_uuids);
+  expect(sent).toHaveLength(23);
+  expect(sent).not.toContain(chatId(12));
+  expect(deletes()).toEqual([]);
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(true);
+  expect(mock.org(TEAM_ORG).chats.has(chatId(12))).toBe(true);
+});
+
+test('27. chat added since loading blocks the delete (delete mode, no backup)', async ({ page }) => {
+  mock.org(TEAM_ORG).chats.get(chatId(12)).project_uuid = PROJECT.private;
+  await openProjectDelete(page);
+  await page.locator('input[name=chats][value=delete]').check();
+  await page.locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await expect(body(page)).toContainText("The project wasn't deleted");
+  expect(deletes()).toEqual([]);
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(true);
+  expect(projectChats()).toHaveLength(24);
+  expect(teamChats()).toHaveLength(230);
+});
+
+test('28. shared project with no chats', async ({ page }) => {
+  await page.locator('.navhead button[data-act=newproject]').click();
+  await page.locator('[data-f=name]').fill('Team space');
+  await page.locator('[data-f=private]').uncheck();
+  await confirm(page).click();
+  await expect(page.locator('#side .nl', { hasText: 'Team space' })).toBeVisible();
+  const created = [...mock.org(TEAM_ORG).projects.values()].find(p => p.name === 'Team space');
+  expect(created).toBeTruthy();
+  await projectNav(page, created.uuid).click();
+  const bar = page.locator('#pbar');
+  await expect(bar).toContainText('Shared');
+  await expect(bar).toContainText('0 chats');
+  await bar.locator('button[data-act=deleteproject]').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Delete project “Team space”?');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await expect(page.locator('input[name=chats]')).toHaveCount(0);
+  await expect(confirm(page)).toHaveText('Delete project');
+  await confirm(page).click();
+  await expect(body(page)).toContainText('Project “Team space” deleted.');
+  expect(deletes()).toHaveLength(1);
+  expect(deletes()[0].path.endsWith(`/projects/${created.uuid}`)).toBe(true);
+  expect(moveManys()).toEqual([]);
+  expect(mock.org(TEAM_ORG).projects.has(created.uuid)).toBe(false);
+});
+
+test('29. server refuses the project delete', async ({ page }) => {
+  const ids = projectChats().map(c => c.uuid);
+  mock.fail({ method: 'DELETE', path: '/projects/', status: 403 });
+  await openProjectDelete(page);
+  await confirm(page).click();
+  await expect(body(page)).toContainText('refused the request (403');
+  await expect(body(page)).toContainText("The project wasn't deleted");
+  expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(true);
+  for (const id of ids) {
+    const chat = mock.org(TEAM_ORG).chats.get(id);
+    expect(chat, `chat ${id} exists`).toBeTruthy();
+    expect(chat.project_uuid ?? null).toBeNull();
+  }
+});

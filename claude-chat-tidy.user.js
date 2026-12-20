@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.1.0
-// @description  Organize claude.ai chats in bulk: move them into projects, rename, export and delete.
+// @version      0.2.0
+// @description  Organize claude.ai chats in bulk: move them into projects, rename, export and delete chats, and delete projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
@@ -60,6 +60,8 @@
     remove: (org, id) => request('DELETE', `/api/organizations/${org}/chat_conversations/${id}`),
     move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
     createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
+    // claude.ai deletes the project's chats, instructions and knowledge with it.
+    deleteProject: (org, id) => request('DELETE', `/api/organizations/${org}/projects/${id}`),
   };
 
   class ApiError extends Error {
@@ -161,6 +163,7 @@
     try {
       setStatus('Loading projects…');
       S.projects = await fetchProjects(S.org);
+      if (!['all', 'none', 'starred'].includes(S.view) && !S.projects.some(p => p.uuid === S.view)) S.view = 'all';
       await loadChats();
     } catch (e) {
       setStatus('');
@@ -200,11 +203,24 @@
     for (let offset = 0; offset < 20000;) {
       const page = await request('GET', `/api/organizations/${org}/projects?limit=${PAGE_SIZE}&offset=${offset}`);
       if (!Array.isArray(page)) throw new ApiError(200, 'The project list came back in an unexpected shape.');
-      for (const p of page) out.push({ uuid: p.uuid, name: p.name || 'Untitled project', is_private: p.is_private, archived: !!p.archived_at });
+      for (const p of page) out.push(normalizeProject(p));
       if (page.length < PAGE_SIZE) break;
       offset += page.length;
     }
     return dedupe(out);
+  }
+
+  function normalizeProject(p) {
+    return {
+      uuid: p.uuid,
+      name: p.name || 'Untitled project',
+      is_private: p.is_private,
+      archived: !!p.archived_at,
+      // claude.ai lists what the signed-in person may do with each project. If
+      // an answer leaves the list out, the button stays on and claude.ai decides.
+      can_delete: !Array.isArray(p.permissions) || p.permissions.includes('chat_project:delete'),
+      knowledge: typeof p.docs_count === 'number' ? p.docs_count + (Number(p.files_count) || 0) : null,
+    };
   }
 
   async function request(method, path, body) {
@@ -280,6 +296,7 @@
       <div class="body">
         <nav id="side" aria-label="Projects"></nav>
         <section class="main">
+          <div id="pbar" class="pbar" hidden></div>
           <div class="tools">
             <input id="q" type="search" placeholder="Search titles   ( / )" aria-label="Search titles">
             <select id="age" aria-label="Last used">
@@ -315,7 +332,7 @@
     root.appendChild(app);
     const $ = id => app.querySelector('#' + id);
     const refs = {
-      app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), q: $('q'), age: $('age'),
+      app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), pbar: $('pbar'), q: $('q'), age: $('age'),
       sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
       preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'),
     };
@@ -345,10 +362,12 @@
       renderSide();
       renderList();
     });
-    app.querySelector('.selbar').addEventListener('click', e => {
-      const btn = e.target.closest('button[data-act]');
-      if (btn && !btn.disabled) action(btn.dataset.act);
-    });
+    for (const bar of [app.querySelector('.selbar'), refs.pbar]) {
+      bar.addEventListener('click', e => {
+        const btn = e.target.closest('button[data-act]');
+        if (btn && !btn.disabled) action(btn.dataset.act);
+      });
+    }
     refs.list.addEventListener('click', onListClick);
     refs.preview.addEventListener('click', e => {
       const btn = e.target.closest('[data-act]');
@@ -417,6 +436,18 @@
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('starred', 'Starred', starred)
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
       + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('');
+    renderProjectBar(counts.get(S.view) || 0);
+  }
+
+  // Shown above the list while a project is open.
+  function renderProjectBar(chatCount) {
+    const p = S.projects.find(x => x.uuid === S.view);
+    ui.pbar.hidden = !p;
+    if (!p) return void (ui.pbar.innerHTML = '');
+    ui.pbar.innerHTML = `<strong class="pname">${esc(p.name)}</strong>${projectTags(p)}`
+      + `<span class="muted">${plural(chatCount, 'chat')}</span><span class="grow"></span>`
+      + `<a href="/project/${esc(p.uuid)}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`
+      + `<button type="button" data-act="deleteproject" class="danger-outline"${p.can_delete ? '' : ' disabled title="Only the project’s owner can delete it."'}>Delete project</button>`;
   }
 
   function projectTags(p) {
@@ -557,6 +588,7 @@
       case 'delete': return guard(() => deleteChats(chats));
       case 'clear': S.selected.clear(); return renderSelection();
       case 'newproject': return guard(() => newProject());
+      case 'deleteproject': return guard(() => deleteProject(S.projects.find(p => p.uuid === S.view)));
       default: assert(false, `unknown action ${act}`);
     }
   }
@@ -593,7 +625,7 @@
     if (choice.target === '__new') {
       const created = await api.createProject(S.org, choice.name, choice.isPrivate);
       if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
-      target = { uuid: created.uuid, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate, archived: false };
+      target = normalizeProject({ ...created, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate });
       S.projects.push(target);
       renderSide();
     }
@@ -630,12 +662,7 @@
       size: s => s.length,
       label: s => plural(s.length, 'chat'),
       gap: WRITE_GAP_MS,
-      work: async batch => {
-        const res = await api.move(S.org, batch.map(c => c.uuid), targetId);
-        const failed = Array.isArray(res?.failed) ? res.failed.map(x => (typeof x === 'string' ? x : x?.uuid)).filter(Boolean) : [];
-        if (failed.length === batch.length) throw new Error(`claude.ai refused to move ${plural(failed.length, 'chat')}.`);
-        return res;
-      },
+      work: batch => moveBatch(batch, targetId),
     });
     run.ui.note('Checking the result with claude.ai…');
     await loadChats();
@@ -654,6 +681,15 @@
         : `${plural(movedCount, 'chat')} removed from ${movedCount === 1 ? 'its project' : 'their projects'}.`,
       alreadyThere ? `${plural(alreadyThere, 'chat')} ${alreadyThere === 1 ? 'was' : 'were'} already there.` : '',
     ], run, wrong.length ? `${plural(wrong.length, 'chat')} didn't move, according to claude.ai's list:` : '', wrong));
+  }
+
+  // One move_many call. Chats it reports as failed are caught by the re-read
+  // that follows every move; only a batch that failed entirely counts as failed.
+  async function moveBatch(batch, targetId) {
+    const res = await api.move(S.org, batch.map(c => c.uuid), targetId);
+    const failed = Array.isArray(res?.failed) ? res.failed.map(x => (typeof x === 'string' ? x : x?.uuid)).filter(Boolean) : [];
+    if (failed.length === batch.length) throw new Error(`claude.ai refused to move ${plural(failed.length, 'chat')}.`);
+    return res;
   }
 
   async function renameOne(c) {
@@ -698,7 +734,7 @@
     begin();
     const created = await api.createProject(S.org, choice.name, choice.isPrivate);
     if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
-    S.projects.push({ uuid: created.uuid, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate, archived: false });
+    S.projects.push(normalizeProject({ ...created, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate }));
     renderSide();
   }
 
@@ -772,6 +808,125 @@
       `${plural(attempted.length - still.length, 'chat')} deleted.`,
       ...notes,
     ], run, still.length ? `${plural(still.length, 'chat')} still show in claude.ai's list:` : '', still));
+  }
+
+  // claude.ai deletes a project together with every chat in it at that moment.
+  // So the project is deleted only after a fresh read of the chat list shows
+  // that every chat still in it is one the person agreed to delete (and, with
+  // backup on, one that is in the backup). Chats they chose to keep are moved
+  // out first.
+  async function deleteProject(p) {
+    assert(p, 'delete-project needs an open project');
+    const chats = S.chats.filter(c => c.project_uuid === p.uuid);
+    const n = chats.length;
+    const knowledge = p.knowledge === null ? 'Its instructions and knowledge files are deleted with it.'
+      : p.knowledge ? `Its instructions and its ${plural(p.knowledge, 'knowledge file')} are deleted with it. Download any you need from the project page in claude.ai first.`
+      : 'Its instructions, if it has any, are deleted with it.';
+    const choice = await showDialog({
+      title: `Delete project “${p.name}”?`,
+      html: `<p>Deleted projects can't be recovered from claude.ai. ${knowledge}</p>`
+        + (p.is_private === false ? '<p class="warn" data-f="sharedwarn">This project is shared with your organization. Deleting it deletes it for everyone, including any chats other people started in it.</p>' : '')
+        + (n ? `<p>It has ${plural(n, 'chat')}:</p>${titleList(chats, false)}
+          <label class="check"><input type="radio" name="chats" value="keep" checked> Keep ${n === 1 ? 'it' : 'them'}: move ${n === 1 ? 'it' : 'them'} to “No project” first</label>
+          <label class="check"><input type="radio" name="chats" value="delete"> Delete ${n === 1 ? 'it' : 'them'} with the project</label>
+          <label class="check sub" data-f="backuprow"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON). If any chat can't be backed up, nothing is deleted.</label>`
+          : '<p>It has no chats.</p>'),
+      confirmLabel: 'Delete project',
+      danger: true,
+      wire: (d, ok) => {
+        const mode = () => d.querySelector('input[name=chats]:checked')?.value || 'keep';
+        const update = () => {
+          const del = mode() === 'delete';
+          const row = d.querySelector('[data-f=backuprow]');
+          if (row) row.hidden = !del;
+          ok.textContent = del ? `Delete project and ${plural(n, 'chat')}` : 'Delete project';
+        };
+        d.addEventListener('change', update);
+        update();
+        return () => ({ keep: mode() === 'keep', backup: !!d.querySelector('[data-f=backup]')?.checked });
+      },
+    });
+    if (!choice) return;
+    begin();
+    const notes = [];
+    let saved = null; // uuids in the downloaded backup
+
+    if (choice.keep && n) {
+      const move = await runSteps({
+        title: `Moving ${plural(n, 'chat')} out of ${p.name}`,
+        steps: chunk(chats, MOVE_BATCH),
+        size: s => s.length,
+        label: s => plural(s.length, 'chat'),
+        gap: WRITE_GAP_MS,
+        work: batch => moveBatch(batch, null),
+      });
+      if (move.cancelled || move.stopReason || move.failed.length) {
+        await loadChats();
+        renderAll();
+        await move.ui.finish(summaryHtml(["The project wasn't deleted."], move));
+        return;
+      }
+      notes.push(`${plural(n, 'chat')} moved to “No project”.`);
+    } else if (!choice.keep && choice.backup) {
+      const backup = await fetchConversations(chats, `Backing up ${plural(n, 'chat')}`);
+      if (backup.cancelled || backup.stopReason || backup.failed.length) {
+        const why = backup.failed.length ? `, because ${plural(backup.failed.length, 'chat')} couldn't be backed up` : '';
+        await backup.ui.finish(summaryHtml([`The project wasn't deleted${why}. Nothing was deleted.`], backup));
+        return;
+      }
+      download(buildZip(backup.ok, 'both'), `claude-chats-backup-${fileStamp()}.zip`);
+      saved = new Set(backup.ok.map(r => r.step.uuid));
+      notes.push(`Backup of ${plural(saved.size, 'chat')} downloaded.`);
+    }
+
+    const allowed = choice.keep ? new Set() : saved || new Set(chats.map(c => c.uuid));
+    let blocked = [];
+    const run = await runSteps({
+      title: `Deleting ${p.name}`,
+      steps: [p],
+      label: x => x.name,
+      work: async () => {
+        await loadChats();
+        blocked = S.chats.filter(c => c.project_uuid === p.uuid && !allowed.has(c.uuid));
+        if (blocked.length) {
+          const are = blocked.length === 1 ? 'is' : 'are';
+          throw new Error(choice.keep
+            ? `${plural(blocked.length, 'chat')} ${are} still in the project, so it wasn't deleted.`
+            : `${plural(blocked.length, 'chat')} in the project ${are} not ${saved ? 'in the backup' : 'among the ones you confirmed'}, so it wasn't deleted.`);
+        }
+        try {
+          await api.deleteProject(S.org, p.uuid);
+        } catch (e) {
+          if (e.status !== 404) throw e; // already gone counts as deleted
+        }
+      },
+    });
+
+    run.ui.note('Checking the result with claude.ai…');
+    S.projects = await fetchProjects(S.org);
+    await loadChats();
+    const gone = !S.projects.some(x => x.uuid === p.uuid);
+    if (gone && S.view === p.uuid) S.view = 'all';
+    renderAll();
+    let problem = '';
+    let problemChats = [];
+    if (!run.ok.length) {
+      notes.unshift("The project wasn't deleted.");
+      if (blocked.length) [problem, problemChats] = ['Chats still in the project:', blocked];
+    } else if (!gone) {
+      notes.unshift(`claude.ai accepted the delete, but “${esc(p.name)}” is still in its project list.`);
+    } else {
+      notes.unshift(`Project “${esc(p.name)}” deleted.`);
+      if (choice.keep) {
+        const lost = chats.filter(c => !chatById(c.uuid) || chatById(c.uuid).project_uuid);
+        if (lost.length) [problem, problemChats] = [`${plural(lost.length, 'chat')} you kept ${lost.length === 1 ? "isn't" : "aren't"} under “No project” in claude.ai's list:`, lost];
+      } else {
+        const left = chats.filter(c => chatById(c.uuid));
+        notes.push(`${plural(n - left.length, 'chat')} deleted with it.`);
+        if (left.length) [problem, problemChats] = [`${plural(left.length, 'chat')} from the project still show in claude.ai's list:`, left];
+      }
+    }
+    await run.ui.finish(summaryHtml(notes, run, problem, problemChats));
   }
 
   // Reads full conversations one at a time for export or backup.
@@ -966,8 +1121,8 @@
     };
   }
 
-  function titleList(chats) {
-    return `<ul class="titles">${chats.map(c => `<li>${esc(title(c))}${c.project_uuid ? ` <span class="muted">· ${esc(projectName(c))}</span>` : ''}</li>`).join('')}</ul>`;
+  function titleList(chats, showProject = true) {
+    return `<ul class="titles">${chats.map(c => `<li>${esc(title(c))}${showProject && c.project_uuid ? ` <span class="muted">· ${esc(projectName(c))}</span>` : ''}</li>`).join('')}</ul>`;
   }
 
   // ---------------------------------------------------------------- export
@@ -1289,7 +1444,13 @@
     }
     .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; color: var(--muted); white-space: nowrap; }
     .tag.shared { border-color: var(--acc); color: var(--acc); }
-    .main { display: grid; grid-template-rows: auto auto minmax(0, 1fr); min-width: 0; min-height: 0; }
+    .main { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); min-width: 0; min-height: 0; }
+    .pbar {
+      display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 16px 0;
+    }
+    .pbar .pname { font-size: 16px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pbar a { color: var(--acc); text-decoration: none; }
+    .check.sub { margin-left: 25px; }
     .tools { display: flex; gap: 8px; padding: 10px 16px; flex-wrap: wrap; }
     .tools input[type=search] { flex: 1 1 260px; }
     .selbar {
@@ -1298,7 +1459,7 @@
     }
     .all { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; margin-right: 8px; }
     input[type=checkbox], input[type=radio] { width: 17px; height: 17px; accent-color: var(--acc); margin: 0; flex: none; }
-    #list { overflow: auto; overscroll-behavior: contain; }
+    #list { grid-row: 4; overflow: auto; overscroll-behavior: contain; }
     .row { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
     .row:hover { background: var(--cur); }
     .row.sel { background: var(--sel); }
