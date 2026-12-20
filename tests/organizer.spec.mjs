@@ -627,3 +627,19 @@ test('29. server refuses the project delete', async ({ page }) => {
     expect(chat.project_uuid ?? null).toBeNull();
   }
 });
+
+test('30. a failed re-read after a move leaves the organizer usable', async ({ page }) => {
+  const id = projectless()[0].uuid;
+  await selectChats(page, [id]);
+  await action(page, 'move').click();
+  await pickProject(page, 'Field Management app');
+  mock.fail({ method: 'GET', path: '/chat_conversations_v2', status: 500 });
+  await confirm(page).click();
+  await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.org(TEAM_ORG).chats.get(id).project_uuid).toBe(PROJECT.private);
+  await page.locator('#reload').click();
+  await expect(page.locator('#status')).toContainText('230 chats');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'Organize chats' })).toBeVisible();
+});
