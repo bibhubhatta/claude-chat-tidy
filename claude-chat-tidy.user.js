@@ -1330,7 +1330,7 @@
     await run.ui.finish(summaryHtml([
       `${plural(attempted.length - still.length, 'chat')} deleted.`,
       ...notes,
-    ], run, still.length ? `${plural(still.length, 'chat')} still show in claude.ai's list:` : '', still));
+    ], run, still.length ? `${plural(still.length, 'chat')} still ${still.length === 1 ? 'shows' : 'show'} in claude.ai's list:` : '', still));
   }
 
   // claude.ai deletes a project together with every chat in it at that moment.
@@ -1446,7 +1446,7 @@
       } else {
         const left = chats.filter(c => chatById(c.uuid));
         notes.push(`${plural(n - left.length, 'chat')} deleted with it.`);
-        if (left.length) [problem, problemChats] = [`${plural(left.length, 'chat')} from the project still show in claude.ai's list:`, left];
+        if (left.length) [problem, problemChats] = [`${plural(left.length, 'chat')} from the project still ${left.length === 1 ? 'shows' : 'show'} in claude.ai's list:`, left];
       }
     }
     await run.ui.finish(summaryHtml(notes, run, problem, problemChats));
