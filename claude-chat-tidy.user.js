@@ -76,6 +76,8 @@
   let ui = null;          // element references, built on first open
   let onWait = null;      // set while a bulk run is showing progress
   let closeModal = null;  // set while a closable dialog is open
+  let menuRuns = [];      // what each item of the open context menu does
+  let menuMark = null;    // the row or sidebar entry the open context menu is for
 
   function main() {
     const host = document.createElement('div');
@@ -106,6 +108,7 @@
     }
     function close() {
       if (!ui || S.busy) return;
+      closeMenu();
       ui.app.hidden = true;
       launch.hidden = false;
     }
@@ -330,6 +333,7 @@
         <aside id="preview" hidden></aside>
       </div>
       <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>
+      <div id="menu" class="menu" role="menu" hidden></div>
       <div id="ghost" class="ghost" aria-hidden="true"></div>`;
     root.appendChild(app);
     const $ = id => app.querySelector('#' + id);
@@ -337,6 +341,7 @@
       app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), pbar: $('pbar'), q: $('q'), age: $('age'),
       sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
       preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'), ghost: $('ghost'),
+      menu: $('menu'),
     };
 
     $('close').addEventListener('click', () => S.close());
@@ -390,6 +395,30 @@
       e.preventDefault();
       guard(() => dropMove(drop.chats, drop.targetId));
     });
+    refs.list.addEventListener('contextmenu', e => {
+      const row = e.target.closest('.row');
+      if (!row || e.target.closest('a') || S.busy) return; // the ↗ link keeps the browser's own menu
+      openMenu(e, chatMenu(gestureChats(row.dataset.id)), row);
+    });
+    refs.side.addEventListener('contextmenu', e => {
+      const nav = e.target.closest('.nav[data-view]');
+      const p = nav && S.projects.find(x => x.uuid === nav.dataset.view);
+      if (!p || S.busy) return;
+      openMenu(e, projectMenu(p), nav);
+    });
+    refs.menu.addEventListener('click', e => {
+      if (e.target.closest('a')) return void closeMenu(); // the browser opens the link
+      const btn = e.target.closest('button[data-i]');
+      if (!btn || btn.disabled) return;
+      const run = menuRuns[Number(btn.dataset.i)];
+      assert(run, 'menu item must have an action');
+      closeMenu();
+      guard(run);
+    });
+    refs.menu.addEventListener('keydown', onMenuKey);
+    app.addEventListener('pointerdown', e => { if (!refs.menu.contains(e.target)) closeMenu(); }, true);
+    app.addEventListener('scroll', e => { if (!refs.menu.contains(e.target)) closeMenu(); }, true);
+    for (const type of ['blur', 'resize']) window.addEventListener(type, closeMenu);
     refs.preview.addEventListener('click', e => {
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
@@ -400,7 +429,8 @@
       e.stopPropagation(); // keep claude.ai's own shortcuts from reacting while the organizer is open
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (!refs.modal.hidden) closeModal?.();
+        if (!refs.menu.hidden) { closeMenu(); refocus(); }
+        else if (!refs.modal.hidden) closeModal?.();
         else if (!refs.preview.hidden) closePreview();
         else S.close();
       } else if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
@@ -507,6 +537,89 @@
     }
     begin();
     await runMove(todo, target, chats.length - todo.length);
+  }
+
+  // ---------------------------------------------------------------- context menu
+
+  // Menu items: { label, run, disabled?, danger?, why? } runs an action,
+  // { label, href } opens a link in a new tab, { head } is a heading and
+  // 'sep' a divider. Falsy entries are skipped.
+  function chatMenu(chats) {
+    const one = chats.length === 1;
+    const inProject = chats.filter(c => c.project_uuid);
+    const hidden = chats.filter(c => !S.visible.includes(c.uuid)).length;
+    return [
+      { head: one ? title(chats[0]) : `${plural(chats.length, 'selected chat')}${hidden ? ` (${hidden} not shown)` : ''}` },
+      one && { label: 'Open in new tab ↗', href: `/chat/${chats[0].uuid}` },
+      { label: 'Move to project…', run: () => moveChats(chats) },
+      { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
+      { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
+      { label: 'Export…', run: () => exportChats(chats) },
+      'sep',
+      { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteChats(chats), danger: true },
+    ];
+  }
+
+  function projectMenu(p) {
+    return [
+      { head: p.name },
+      { label: 'Open in claude.ai ↗', href: `/project/${p.uuid}` },
+      'sep',
+      { label: 'Delete project…', run: () => deleteProject(p), danger: true, disabled: !p.can_delete, why: 'Only the project’s owner can delete it.' },
+    ];
+  }
+
+  function openMenu(e, items, mark) {
+    e.preventDefault();
+    closeMenu();
+    const m = ui.menu;
+    menuRuns = [];
+    m.innerHTML = items.filter(Boolean).map(it => {
+      if (it === 'sep') return '<hr>';
+      if (it.head) return `<div class="mhead" title="${esc(it.head)}">${esc(it.head)}</div>`;
+      if (it.href) return `<a role="menuitem" href="${esc(it.href)}" target="_blank" rel="noopener">${esc(it.label)}</a>`;
+      assert(typeof it.run === 'function', `menu item ${it.label} needs an action`);
+      menuRuns.push(it.run);
+      return `<button type="button" role="menuitem" data-i="${menuRuns.length - 1}"${it.danger ? ' class="danger-text"' : ''}`
+        + `${it.disabled ? ` disabled${it.why ? ` title="${esc(it.why)}"` : ''}` : ''}>${esc(it.label)}</button>`;
+    }).join('');
+    menuMark = mark;
+    mark.classList.add('ctx');
+    // Measured at the corner first, so the right edge doesn't squeeze it. Near
+    // an edge it opens up or to the left of the pointer, as the browser's own
+    // menu does, so the pointer never lands on an item.
+    m.style.left = m.style.top = '0px';
+    m.hidden = false;
+    const { width, height } = m.getBoundingClientRect();
+    const x = e.clientX + width + 4 <= innerWidth ? e.clientX : e.clientX - width;
+    const y = e.clientY + height + 4 <= innerHeight ? e.clientY : e.clientY - height;
+    m.style.left = `${Math.max(4, x)}px`;
+    m.style.top = `${Math.max(4, y)}px`;
+    menuItems()[0]?.focus({ preventScroll: true });
+  }
+
+  // Hides the menu but keeps its items, so a link that was just clicked
+  // still opens.
+  function closeMenu() {
+    if (!ui || ui.menu.hidden) return;
+    ui.menu.hidden = true;
+    menuMark?.classList.remove('ctx');
+    menuMark = null;
+  }
+
+  function menuItems() {
+    return [...ui.menu.querySelectorAll('[role=menuitem]:not(:disabled)')];
+  }
+
+  function onMenuKey(e) {
+    const items = menuItems();
+    const i = items.indexOf(ui.menu.getRootNode().activeElement);
+    const go = n => { e.preventDefault(); items[(n + items.length) % items.length]?.focus(); };
+    if (e.key === 'ArrowDown') go(i + 1);
+    else if (e.key === 'ArrowUp') go(i < 0 ? -1 : i - 1);
+    else if (e.key === 'Home') go(0);
+    else if (e.key === 'End') go(-1);
+    else if (e.key === 'Tab') { e.preventDefault(); closeMenu(); refocus(); }
   }
 
   // ---------------------------------------------------------------- rendering
@@ -1573,6 +1686,20 @@
     .row.cur { box-shadow: inset 3px 0 0 var(--acc); }
     .row.dragging { opacity: .5; }
     .nav.drop { background: var(--sel); box-shadow: inset 0 0 0 2px var(--acc); }
+    .row.ctx, .nav.ctx { box-shadow: inset 0 0 0 2px var(--acc); }
+    .menu {
+      position: fixed; z-index: 20; min-width: 200px; max-width: 320px; padding: 4px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.22);
+    }
+    .menu button, .menu a {
+      display: flex; width: 100%; border: 0; background: none; border-radius: 6px; padding: 6px 10px; min-height: 30px;
+      align-items: center; text-align: left; color: inherit; text-decoration: none; cursor: pointer;
+    }
+    .menu button:disabled { cursor: default; }
+    .menu button:hover:not(:disabled), .menu a:hover, .menu :focus-visible { background: var(--cur); outline: none; }
+    .menu .danger-text { color: var(--danger); }
+    .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+    .mhead { padding: 6px 10px 4px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ghost {
       position: fixed; top: -200px; left: 0; max-width: 320px; padding: 6px 12px; border-radius: 8px;
       background: var(--acc); color: var(--acc-ink); font-weight: 600; pointer-events: none;
