@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.4.0
-// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats, and delete projects.
+// @version      0.5.0
+// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats, and convert or delete projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
@@ -54,6 +54,51 @@
     unpushed_work_left_behind: 'unpushed work would be left behind',
     protected_project_required: 'it can only go into a protected Cowork project',
   };
+  // Why claude.ai won't convert a project into a Cowork project, or stopped
+  // converting it, by the reason it names. Others show their code.
+  const CONVERT_REFUSALS = {
+    shared_project_unsupported: 'it’s shared, and claude.ai converts only private projects',
+    project_archived: 'it’s archived',
+    starter_project: 'it’s a starter project',
+    project_too_large: 'it’s too large',
+    tool_only_files_too_large: 'its files are too large',
+    project_type_unsupported: 'claude.ai can’t convert this kind of project',
+    upgrade_refused: 'claude.ai can’t convert this kind of project',
+    bound_folder_project_unsupported: 'it’s linked to a folder on a computer',
+    scheduled_task_on_computer: 'a scheduled task on a computer uses it',
+    local_move_in_progress: 'it’s already being moved',
+    not_project_owner: 'only its owner can convert it',
+    project_read_only: 'it’s read-only',
+    project_not_found: 'claude.ai couldn’t find it',
+    project_unreadable: 'claude.ai couldn’t read it',
+    feature_disabled: 'converting projects isn’t turned on for this account',
+    project_conversion_disabled: 'converting projects isn’t turned on for this account',
+    channel_disabled_by_plan: 'this plan doesn’t include Cowork projects',
+    project_files_storage_limit: 'Cowork’s file storage is full',
+    compliance_restricted: 'your organization’s compliance settings don’t allow it',
+    account_migration_in_progress: 'your account is being migrated; try again later',
+    sync_sources_unavailable: 'claude.ai couldn’t read its synced sources',
+    retries_exhausted: 'claude.ai gave up after several tries',
+    archive_unavailable: 'claude.ai couldn’t archive the original project',
+    archive_not_permitted: 'claude.ai isn’t allowed to archive the original project',
+    awaiting_next_release: 'claude.ai will finish it in a later release',
+  };
+  const NO_SHARED_CONVERT = 'claude.ai converts only private projects.';
+  // The parts of a conversion claude.ai reports on, as the summary names them.
+  const CONVERT_STEPS = {
+    PROJECT_CONVERSION_STEP_NAME_PREFLIGHT: 'checking the project',
+    PROJECT_CONVERSION_STEP_NAME_CREATE_CHANNEL: 'making the Cowork project',
+    PROJECT_CONVERSION_STEP_NAME_COPY_CONFIG: 'instructions and settings',
+    PROJECT_CONVERSION_STEP_NAME_COPY_FILES: 'knowledge files',
+    PROJECT_CONVERSION_STEP_NAME_COPY_MEMORY: 'memory',
+    PROJECT_CONVERSION_STEP_NAME_ATTACH_SESSIONS: 'sessions',
+    PROJECT_CONVERSION_STEP_NAME_ATTACH_CHATS: 'chats',
+    PROJECT_CONVERSION_STEP_NAME_COPY_OUTPUTS: 'outputs',
+    PROJECT_CONVERSION_STEP_NAME_FINALIZE: 'archiving the original project',
+  };
+  // States in which a conversion is still going, so the organizer keeps asking.
+  const CONVERT_RUNNING = new Set(['PROJECT_CONVERSION_STATE_VALIDATING', 'PROJECT_CONVERSION_STATE_RUNNING']);
+  const CONVERT_WAIT_MS = 300000; // how long to follow a conversion before leaving it to claude.ai
 
   const S = {
     orgs: [],
@@ -99,13 +144,24 @@
     // blocked_files and waits_longer are sent as claude.ai's own import sends them.
     importChat: (org, channelId, id, days) => code(org, 'POST', `/v1/code/channels/${encodeURIComponent(channelId)}/threads:import`,
       { conversation_id: id, original_delete_days_shown: days, blocked_files: 'ask', waits_longer: true }),
+    // A dry run: what converting the project would carry over, or why claude.ai won't.
+    convertCheck: (org, projectId) => code(org, 'POST', '/v1/code/project-conversions', {
+      source: { chat_project_id: taggedId('claude_proj', projectId) }, validate_only: true, include_availability: true, options: { shows_paused_tasks: true },
+    }),
+    // claude.ai makes a Cowork project from the project, attaches its chats and
+    // archives it. The answer is the conversion, often already finished.
+    convertProject: (org, projectId) => code(org, 'POST', '/v1/code/project-conversions', {
+      source: { chat_project_id: taggedId('claude_proj', projectId) }, validate_only: false, options: { shows_paused_tasks: true },
+    }),
+    conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
   };
 
   class ApiError extends Error {
-    constructor(status, message) {
+    constructor(status, message, reason = '') {
       super(message);
       this.status = status;
       this.auth = status === 401 || status === 403;
+      this.reason = reason; // the code claude.ai gave for refusing, when it gave one
     }
   }
 
@@ -275,6 +331,8 @@
       // an answer leaves the list out, the button stays on and claude.ai decides.
       can_delete: !Array.isArray(p.permissions) || p.permissions.includes('chat_project:delete'),
       knowledge: typeof p.docs_count === 'number' ? p.docs_count + (Number(p.files_count) || 0) : null,
+      // The Cowork project it was converted into, if it was.
+      moved_to: typeof p.moved_to?.channel_tagged_id === 'string' && p.moved_to.channel_tagged_id || null,
     };
   }
 
@@ -319,7 +377,7 @@
         await sleep(ms);
         continue;
       }
-      if (!res.ok) throw new ApiError(res.status, await failureText(res));
+      if (!res.ok) throw await failure(res);
       const text = await res.text();
       if (!text) return null;
       try {
@@ -330,16 +388,21 @@
     }
   }
 
-  async function failureText(res) {
+  // The error for a failed answer, with claude.ai's message and, when the
+  // Claude Code API names one, the reason, read where the web app reads it.
+  async function failure(res) {
     let detail = res.statusText || '';
+    let reason = '';
     try {
       const j = JSON.parse(await res.text());
       detail = j?.error?.message || j?.message || detail;
+      const named = j?.error?.details?.error_code || j?.error?.reason;
+      if (typeof named === 'string') reason = named;
     } catch { /* not JSON: keep the status text */ }
-    if (res.status === 401 || res.status === 403) {
-      return `claude.ai refused the request (${res.status}${detail ? ': ' + detail : ''}). Reload claude.ai and make sure you're signed in.`;
-    }
-    return `claude.ai answered ${res.status}${detail ? ': ' + detail : ''}.`;
+    const message = res.status === 401 || res.status === 403
+      ? `claude.ai refused the request (${res.status}${detail ? ': ' + detail : ''}). Reload claude.ai and make sure you're signed in.`
+      : `claude.ai answered ${res.status}${detail ? ': ' + detail : ''}.`;
+    return new ApiError(res.status, message, reason);
   }
 
   function normalizeChat(c) {
@@ -646,6 +709,8 @@
     return [
       { head: p.name },
       { label: 'Open in claude.ai ↗', href: `/project/${p.uuid}` },
+      p.moved_to && { label: 'Open its Cowork project ↗', href: channelPath(p.moved_to) },
+      convertible(p) && { label: 'Convert to Cowork project…', run: () => convertProject(p), disabled: p.is_private === false, why: NO_SHARED_CONVERT },
       'sep',
       { label: 'Delete project…', run: () => deleteProject(p), danger: true, disabled: !p.can_delete, why: 'Only the project’s owner can delete it.' },
     ];
@@ -654,7 +719,7 @@
   function channelMenu(ch) {
     return [
       { head: ch.name },
-      { label: 'Open in claude.ai ↗', href: channelPath(ch) },
+      { label: 'Open in claude.ai ↗', href: channelPath(ch.id) },
     ];
   }
 
@@ -750,7 +815,7 @@
     if (ch) {
       ui.pbar.hidden = false;
       ui.pbar.innerHTML = `<strong class="pname">${esc(ch.name)}</strong><span class="tag">Cowork</span>${channelTags(ch)}<span class="grow"></span>`
-        + `<a href="${esc(channelPath(ch))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`;
+        + `<a href="${esc(channelPath(ch.id))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`;
       return;
     }
     const p = S.projects.find(x => x.uuid === S.view);
@@ -759,11 +824,14 @@
     ui.pbar.innerHTML = `<strong class="pname">${esc(p.name)}</strong>${projectTags(p)}`
       + `<span class="muted">${plural(chatCount, 'chat')}</span><span class="grow"></span>`
       + `<a href="/project/${esc(p.uuid)}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`
+      + (p.moved_to ? `<a href="${esc(channelPath(p.moved_to))}" target="_blank" rel="noopener">Open its Cowork project ↗</a>` : '')
+      + (convertible(p) ? `<button type="button" data-act="convertproject"${p.is_private === false ? ` disabled title="${esc(NO_SHARED_CONVERT)}"` : ''}>Convert to Cowork</button>` : '')
       + `<button type="button" data-act="deleteproject" class="danger-outline"${p.can_delete ? '' : ' disabled title="Only the project’s owner can delete it."'}>Delete project</button>`;
   }
 
   function projectTags(p) {
-    return (p.is_private === false ? '<span class="tag shared">Shared</span>' : '') + (p.archived ? '<span class="tag">Archived</span>' : '');
+    return (p.is_private === false ? '<span class="tag shared">Shared</span>' : '')
+      + (p.moved_to ? '<span class="tag">Moved to Cowork</span>' : p.archived ? '<span class="tag">Archived</span>' : '');
   }
 
   function channelTags(ch) {
@@ -912,6 +980,7 @@
       case 'clear': S.selected.clear(); return renderSelection();
       case 'newproject': return guard(() => newProject());
       case 'deleteproject': return guard(() => deleteProject(S.projects.find(p => p.uuid === S.view)));
+      case 'convertproject': return guard(() => convertProject(S.projects.find(p => p.uuid === S.view)));
       default: assert(false, `unknown action ${act}`);
     }
   }
@@ -1122,7 +1191,7 @@
     const done = sent.length - still.length;
     const left = chats.length - n;
     await run.ui.finish(summaryHtml([
-      `${plural(done, 'chat')} imported into “${esc(target.name)}”. <a href="${esc(channelPath(target))}" target="_blank" rel="noopener">Open it in claude.ai ↗</a>`,
+      `${plural(done, 'chat')} imported into “${esc(target.name)}”. <a href="${esc(channelPath(target.id))}" target="_blank" rel="noopener">Open it in claude.ai ↗</a>`,
       done ? `claude.ai deletes the original ${done === 1 ? 'chat' : 'chats'} after ${esc(when)}.` : '',
       ...notes,
       left ? `${plural(left, 'chat')} ${left === 1 ? 'was' : 'were'} left alone, as listed before you confirmed.` : '',
@@ -1381,6 +1450,162 @@
       }
     }
     await run.ui.finish(summaryHtml(notes, run, problem, problemChats));
+  }
+
+  // Converts a classic project into a Cowork project with claude.ai's own
+  // conversion: a dry run, the person's go-ahead, then the conversion,
+  // followed until claude.ai says it has finished.
+  async function convertProject(p) {
+    assert(p && convertible(p) && p.is_private !== false, 'convert needs an open, private project and the Cowork API');
+    begin();
+    const check = await runSteps({ title: `Checking “${p.name}” with claude.ai`, steps: [p], label: x => x.name, work: checkConvert });
+    if (check.cancelled || check.stopReason || check.failed.length) {
+      await check.ui.finish(summaryHtml(['Nothing was converted.'], check));
+      return;
+    }
+    const r = check.ok[0].result;
+    const name = esc(p.name);
+    const openProject = `<a href="/project/${esc(p.uuid)}" target="_blank" rel="noopener">Open “${name}” in claude.ai ↗</a>`;
+    if (r.refused) {
+      await check.ui.finish(`<p>claude.ai won't convert “${name}”: ${esc(r.refused)}.</p>`);
+      return;
+    }
+    if (r.exists !== undefined) {
+      const link = r.exists ? ` <a href="${esc(channelPath(r.exists))}" target="_blank" rel="noopener">Open the Cowork project ↗</a>` : '';
+      await check.ui.finish(`<p>claude.ai says “${name}” was converted already.${link}</p>`);
+      return;
+    }
+    if (r.ask) {
+      await check.ui.finish(`<p>“${name}” needs claude.ai's own conversion, which explains what changes and asks first. ${openProject}</p>`
+        + `<ul class="titles">${r.ask.map(a => `<li>${esc(a)}</li>`).join('')}</ul>`);
+      return;
+    }
+
+    const n = S.chats.filter(c => c.project_uuid === p.uuid).length;
+    const copies = r.carries.length > 1 ? `${r.carries.slice(0, -1).join(', ')} and ${r.carries.at(-1)}` : r.carries[0];
+    const ok = await showDialog({
+      title: `Convert “${p.name}” into a Cowork project?`,
+      html: `<p>claude.ai makes a new Cowork project from it${copies ? `, copies over ${esc(copies)}` : ''}`
+        + `${n ? `, attaches its ${plural(n, 'chat')}` : ''} and archives “${name}”.</p>`
+        + `<p>Its chats aren't moved or deleted: they stay in your chat list, under the archived project. To undo, restore “${name}” from its page in claude.ai; the new Cowork project stays until you delete it there.</p>`,
+      confirmLabel: 'Convert project',
+    });
+    if (!ok) return;
+
+    const prog = progressDialog(`Converting “${p.name}”`, 1);
+    prog.set(0, p.name);
+    onWait = ms => prog.note(`claude.ai asked to slow down. Waiting ${Math.ceil(ms / 1000)} s…`);
+    let outcome;
+    try {
+      outcome = await followConversion(p, prog);
+    } catch (e) {
+      outcome = { error: e.reason ? convertReason(e.reason) : e.message };
+    } finally {
+      onWait = null;
+    }
+    prog.set(1, '');
+    prog.note('Checking the result with claude.ai…');
+    S.projects = await fetchProjects(S.org);
+    await loadChannels();
+    renderAll();
+    await prog.finish(conversionSummary(p, outcome, S.projects.find(x => x.uuid === p.uuid)));
+  }
+
+  // What claude.ai's dry run says about a project: { carries }, the parts it
+  // would copy, when it would convert it without warning about anything;
+  // { refused } with the reason it won't; { exists } when it was converted
+  // already; or { ask } with what its own conversion would warn about first.
+  async function checkConvert(p) {
+    let res;
+    try {
+      res = await api.convertCheck(S.org, p.uuid);
+    } catch (e) {
+      if (e.reason) return { refused: convertReason(e.reason) };
+      throw e;
+    }
+    if (!res || typeof res !== 'object') throw new Error('The conversion check came back in an unexpected shape.');
+    if (res.already_exists === true) return { exists: res.conversion?.channel_id || '' };
+    const f = res.preflight_summary;
+    if (!f || typeof f !== 'object') return { ask: ["claude.ai didn't say what the conversion would carry over"] };
+    const count = v => (Array.isArray(v) ? v.length : Number(v) || 0);
+    const ask = [];
+    if (f.instructions_locked) ask.push("its instructions are locked, so they wouldn't be copied");
+    else if (f.instructions_truncated) ask.push('its instructions would be cut short');
+    if (count(f.oversize_file_count)) ask.push(`${plural(count(f.oversize_file_count), 'file')} would be left out as too large`);
+    if (count(f.paused_tasks)) ask.push(`${plural(count(f.paused_tasks), 'scheduled task')} would be paused`);
+    if (count(f.github_repos)) ask.push(`it has ${count(f.github_repos)} GitHub ${count(f.github_repos) === 1 ? 'repository' : 'repositories'}`);
+    if (count(f.other_source_count)) ask.push(`it has ${plural(count(f.other_source_count), 'other synced source')}`);
+    if (ask.length) return { ask };
+    const files = count(f.knowledge_file_count);
+    return {
+      carries: [
+        count(f.instructions_bytes) && 'its instructions',
+        files && plural(files, 'knowledge file'),
+        f.memory_present === true && 'its memory',
+      ].filter(Boolean),
+    };
+  }
+
+  // Starts the conversion and follows it, at the pace claude.ai's own page
+  // asks, until it settles, the person stops waiting, or CONVERT_WAIT_MS passes.
+  async function followConversion(p, prog) {
+    const started = Date.now();
+    let conv = conversionOf(await api.convertProject(S.org, p.uuid));
+    for (let polls = 1; CONVERT_RUNNING.has(conv.state); polls++) {
+      if (prog.cancelled()) return { conv, waiting: 'stopped' };
+      if (Date.now() - started > CONVERT_WAIT_MS) return { conv, waiting: 'timeout' };
+      if (!/^pcnv_[A-Za-z0-9_]{1,120}$/.test(conv.id)) throw new Error("claude.ai didn't say which conversion to follow.");
+      const step = CONVERT_STEPS[conv.steps.find(s => s?.state === 'PROJECT_CONVERSION_STEP_STATE_RUNNING')?.name];
+      prog.note(`claude.ai is converting it${step ? `: ${step}` : ''}…`);
+      await sleep(polls <= 3 ? 1000 : Math.min(2000 * Math.ceil(polls / 3), 10000));
+      conv = conversionOf(await api.conversion(S.org, conv.id));
+    }
+    return { conv };
+  }
+
+  function conversionOf(res) {
+    const conv = res?.conversion;
+    if (!conv || typeof conv.state !== 'string' || !Array.isArray(conv.steps)) throw new Error('The conversion came back in an unexpected shape.');
+    return conv;
+  }
+
+  function conversionSummary(p, { conv, waiting, error }, now) {
+    const name = esc(p.name);
+    const openProject = `<a href="/project/${esc(p.uuid)}" target="_blank" rel="noopener">Open “${name}” in claude.ai ↗</a>`;
+    const channel = conv?.channel_id || now?.moved_to;
+    const openChannel = channel ? ` <a href="${esc(channelPath(channel))}" target="_blank" rel="noopener">Open the Cowork project ↗</a>` : '';
+    if (error) {
+      return `<p class="err">claude.ai didn't convert “${name}”: ${esc(error)}.</p>`
+        + (now?.moved_to ? `<p class="warn">Its project list shows “${name}” as moved to Cowork all the same.${openChannel}</p>` : '');
+    }
+    if (waiting) {
+      return `<p class="warn">claude.ai is still converting “${name}”${waiting === 'stopped' ? '. The organizer stopped waiting' : ''}. Check on it in claude.ai. ${openProject}</p>`;
+    }
+    const why = conv.error_code ? `: ${esc(convertReason(conv.error_code))}` : '';
+    switch (conv.state) {
+      case 'PROJECT_CONVERSION_STATE_DONE':
+      case 'PROJECT_CONVERSION_STATE_DONE_WITH_WARNINGS': {
+        const failed = conv.steps.filter(s => s?.state === 'PROJECT_CONVERSION_STEP_STATE_FAILED')
+          .map(s => `${CONVERT_STEPS[s.name] || s.name}${s.error_code ? ` (${s.error_code})` : ''}`);
+        const warned = failed.length || conv.state === 'PROJECT_CONVERSION_STATE_DONE_WITH_WARNINGS';
+        return `<p>“${name}” is now a Cowork project.${openChannel}</p>`
+          + (warned ? `<p class="warn">claude.ai finished with warnings${failed.length ? `. These parts failed: ${esc(failed.join(', '))}` : ''}. Check the Cowork project in claude.ai.</p>` : '')
+          + (now?.archived ? '<p>claude.ai archived the original project. Its chats stay in your chat list.</p>'
+            : `<p class="warn">claude.ai says it has finished, but its project list doesn't show “${name}” as archived yet.</p>`);
+      }
+      case 'PROJECT_CONVERSION_STATE_PAUSED':
+        return `<p class="warn">claude.ai paused converting “${name}”${why}. ${openProject}</p>`;
+      case 'PROJECT_CONVERSION_STATE_FAILED':
+      case 'PROJECT_CONVERSION_STATE_CANCELLED':
+        return `<p class="err">claude.ai ${conv.state.endsWith('CANCELLED') ? 'cancelled' : "couldn't finish"} converting “${name}”${why}.</p>`
+          + (channel ? `<p>It may have made the Cowork project already.${openChannel}</p>` : '');
+      default:
+        return `<p class="warn">claude.ai reported an unexpected state for the conversion (${esc(conv.state)}). ${openProject}</p>`;
+    }
+  }
+
+  function convertReason(code) {
+    return CONVERT_REFUSALS[code] || (code.startsWith('routines_unsupported') ? 'one of its routines can’t move to Cowork' : `claude.ai refused (${code})`);
   }
 
   // Reads full conversations one at a time for export or backup.
@@ -1768,13 +1993,33 @@
     return S.channels.find(ch => ch.id === S.view);
   }
 
-  function channelPath(ch) {
-    return `/code/project/${encodeURIComponent(ch.id)}`;
+  function channelPath(id) {
+    return `/code/project/${encodeURIComponent(id)}`;
   }
 
   // Archived and unavailable Cowork projects are listed, but take no chats.
   function closed(ch) {
     return ch.archived || ch.disabled;
+  }
+
+  // Projects the organizer offers to convert: open ones not converted already,
+  // while the Cowork API answers. Shared ones are offered but disabled, as
+  // claude.ai refuses them.
+  function convertible(p) {
+    return !p.archived && !p.moved_to && !S.channelsError;
+  }
+
+  // The id claude.ai's Claude Code API uses for a classic project or account:
+  // the prefix, "_01", and the uuid in base58 padded to 22 characters, as the
+  // web app builds it.
+  function taggedId(prefix, uuid) {
+    const hex = String(uuid).replace(/-/g, '');
+    assert(/^[0-9a-f]{32}$/i.test(hex), 'tagged ids are built from uuids');
+    const digits = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    let n = BigInt(`0x${hex}`);
+    let s = '';
+    for (; n > 0n; n /= 58n) s = digits[Number(n % 58n)] + s;
+    return `${prefix}_01${s.padStart(22, '1')}`;
   }
 
   function plural(n, word) {

@@ -23,7 +23,10 @@ const TOPICS = [
 export const TEAM_ORG = '7e4a0000-0000-4000-8000-000000000001';
 export const PERSONAL_ORG = '7e4a0000-0000-4000-8000-000000000002';
 export const PROJECT = {
-  private: 'b0000000-0000-4000-8000-000000000001', // "Field Management app", private, 2 docs and 1 file of knowledge
+  // "Field Management app", private, 2 docs and 1 file of knowledge. A
+  // time-ordered uuid, like claude.ai's newer projects, whose base58 form is
+  // short enough to need padding.
+  private: '01a2b000-0000-7000-8000-000000000001',
   shared: 'b0000000-0000-4000-8000-000000000002',  // "Contracts", shared with the org by someone else: view-only
   archived: 'b0000000-0000-4000-8000-000000000003', // "Old archived project"
 };
@@ -42,6 +45,11 @@ export const CHANNEL = {
 };
 // Headers the Claude Code API needs, beyond the session cookie.
 const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
+const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+// The parts of a project conversion, in the order claude.ai reports them.
+const CONVERSION_STEPS = [
+  'PREFLIGHT', 'CREATE_CHANNEL', 'COPY_CONFIG', 'COPY_FILES', 'COPY_MEMORY', 'ATTACH_SESSIONS', 'ATTACH_CHATS', 'COPY_OUTPUTS', 'FINALIZE',
+].map(s => `PROJECT_CONVERSION_STEP_NAME_${s}`);
 export const TEAM_CHAT_COUNT = 230;
 export const BRANCHED_CHAT = 2;   // chat number whose messages branch (an edited reply)
 export const UNTITLED_CHAT = 5;   // chat number with an empty name
@@ -67,6 +75,7 @@ export async function startMockServer({ port = 0 } = {}) {
   const faults = [];
   const delays = [];
   let projectCounter = 100;
+  let conversionCounter = 0;
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch(err => send(res, 500, { error: { message: String(err?.stack || err) } }));
@@ -133,6 +142,38 @@ export async function startMockServer({ port = 0 } = {}) {
         const thread = { id: `cmsg_test${String(channel.threads.length + 1).padStart(4, '0')}`, conversation_id: chat.uuid };
         channel.threads.push(thread);
         return reply(200, { thread_id: thread.id, channel_id: channel.id });
+      }
+      if (u.pathname === '/v1/code/project-conversions' && req.method === 'POST') {
+        if (typeof body?.validate_only !== 'boolean') return reply(400, badRequest('validate_only must be a boolean'));
+        const project = org.projects.get(fromTaggedId('claude_proj', body.source?.chat_project_id));
+        if (!project) return reply(404, refusal('project_not_found'));
+        const plan = org.conversion.get(project.uuid) || {};
+        const refused = project.moved_to ? null
+          : project.archived_at ? 'project_archived' : !project.is_private ? 'shared_project_unsupported' : plan.refuse;
+        if (refused) return reply(409, refusal(refused));
+        if (body.validate_only) {
+          return reply(200, {
+            already_exists: !!project.moved_to,
+            availability: { browser_use_available: false, computer_use_available: true },
+            conversion: { id: '', state: 'PROJECT_CONVERSION_STATE_VALIDATING', channel_id: project.moved_to?.channel_tagged_id || '', steps: [] },
+            preflight_summary: project.moved_to ? null : preflight(project, plan),
+          });
+        }
+        if (plan.reject) return reply(409, refusal(plan.reject));
+        const conv = {
+          id: `pcnv_01Test${String(++conversionCounter).padStart(6, '0')}`, project: project.uuid, plan: { ...plan },
+          pollsLeft: plan.polls || 0, state: 'PROJECT_CONVERSION_STATE_RUNNING', channel_id: '', error_code: undefined,
+        };
+        org.conversions.set(conv.id, conv);
+        if (!conv.pollsLeft) settle(org, conv);
+        return reply(200, { already_exists: false, availability: null, conversion: conversionView(conv), preflight_summary: null });
+      }
+      const pc = u.pathname.match(/^\/v1\/code\/project-conversions\/([^/]+)$/);
+      if (pc && req.method === 'GET') {
+        const conv = org.conversions.get(pc[1]);
+        if (!conv) return reply(404, notFound('Conversion not found'));
+        if (conv.pollsLeft > 0 && --conv.pollsLeft === 0) settle(org, conv);
+        return reply(200, { conversion: conversionView(conv) });
       }
       return reply(404, notFound('Not found'));
     }
@@ -246,6 +287,14 @@ function createOrgs() {
       [CHANNEL.team, makeChannel(CHANNEL.team, 'Team launch', { members: 3 })],
       [CHANNEL.archived, makeChannel(CHANNEL.archived, 'Old Cowork project', { archived: true })],
     ]),
+    // How converting each project goes; tests change these. All optional:
+    //   preflight  fields laid over the dry run's preflight_summary
+    //   refuse     a reason the dry run and the conversion refuse with
+    //   reject     a reason only the conversion refuses with
+    //   polls      how many reads report it running before it settles
+    //   state, error_code, failedStep ([name, error_code])  how it settles
+    conversion: new Map([[PROJECT.private, { preflight: { instructions_bytes: 1200, memory_present: true } }]]),
+    conversions: new Map(),
   };
   for (let n = 1; n <= TEAM_CHAT_COUNT; n++) {
     const project = n % 10 === 0 ? PROJECT.private : n % 10 === 1 ? PROJECT.shared : n % 37 === 3 ? PROJECT.archived : null;
@@ -256,6 +305,8 @@ function createOrgs() {
     projects: new Map([['b1000000-0000-4000-8000-000000000001', makeProject('b1000000-0000-4000-8000-000000000001', 'Home projects', true)]]),
     chats: new Map(),
     channels: new Map(),
+    conversion: new Map(),
+    conversions: new Map(),
   };
   for (let n = 1; n <= 3; n++) addChat(personal, n, null);
   return new Map([[team.uuid, team], [personal.uuid, personal]]);
@@ -280,8 +331,65 @@ function makeProject(uuid, name, isPrivate, { owner = true, docs = 0, files = 0 
     uuid, name, description: '', is_private: isPrivate, is_starred: false, archived_at: null,
     creator: owner ? { uuid: 'user-1', full_name: 'Test User' } : { uuid: 'user-2', full_name: 'Another Person' },
     permissions: owner ? OWNER_PERMISSIONS : VIEWER_PERMISSIONS,
-    docs_count: docs, files_count: files,
+    docs_count: docs, files_count: files, moved_to: null,
   };
+}
+
+// What claude.ai's conversion dry run says it would carry over.
+function preflight(project, plan) {
+  return {
+    github_repos: [], instructions_bytes: 0, instructions_locked: false, instructions_truncated: false,
+    knowledge_file_count: project.docs_count + project.files_count, memory_present: false,
+    other_source_count: 0, oversize_file_count: 0, paused_tasks: [], ...plan.preflight,
+  };
+}
+
+// Finishes a conversion the way its plan says. One that finishes makes the
+// Cowork project and archives the classic one, pointing it at the new one, as
+// claude.ai does; the project's chats stay where they are.
+function settle(org, conv) {
+  const { state = 'PROJECT_CONVERSION_STATE_DONE', error_code } = conv.plan;
+  conv.state = state;
+  conv.error_code = error_code;
+  if (!state.startsWith('PROJECT_CONVERSION_STATE_DONE')) return;
+  const project = org.projects.get(conv.project);
+  const channel = makeChannel(`chan_01TestConverted${String(org.channels.size).padStart(8, '0')}`, project.name);
+  org.channels.set(channel.id, channel);
+  conv.channel_id = channel.id;
+  const now = new Date().toISOString();
+  Object.assign(project, { archived_at: now, moved_to: { channel_tagged_id: channel.id, moved_at: now } });
+}
+
+function conversionView(conv) {
+  const settled = conv.state !== 'PROJECT_CONVERSION_STATE_RUNNING';
+  const [failedName, failedCode] = conv.plan.failedStep || [];
+  const steps = CONVERSION_STEPS.map((name, i) => {
+    if (!settled) return { name, state: `PROJECT_CONVERSION_STEP_STATE_${i < 3 ? 'DONE' : i === 3 ? 'RUNNING' : 'PENDING'}` };
+    if (name === failedName) return { name, state: 'PROJECT_CONVERSION_STEP_STATE_FAILED', error_code: failedCode };
+    if (name.endsWith('COPY_OUTPUTS')) return { name, state: 'PROJECT_CONVERSION_STEP_STATE_SKIPPED', error_code: 'outputs_not_selected' };
+    return { name, state: 'PROJECT_CONVERSION_STEP_STATE_DONE' };
+  });
+  return {
+    id: conv.id, state: conv.state, channel_id: conv.channel_id, source: { chat_project_id: taggedId('claude_proj', conv.project) },
+    options: { defer_session: false, include_outputs: false, shows_paused_tasks: true }, paused_tasks: [], steps,
+    ...(conv.error_code && { error_code: conv.error_code }),
+  };
+}
+
+// claude.ai's Claude Code API names classic projects "claude_proj_01" plus the
+// uuid in base58, always 22 characters.
+function taggedId(prefix, uuid) {
+  let n = BigInt(`0x${uuid.replace(/-/g, '')}`);
+  let s = '';
+  for (; n > 0n; n /= 58n) s = BASE58[Number(n % 58n)] + s;
+  return `${prefix}_01${s.padStart(22, '1')}`;
+}
+
+function fromTaggedId(prefix, id) {
+  const digits = typeof id === 'string' && id.startsWith(`${prefix}_01`) ? id.slice(prefix.length + 3) : '';
+  if (digits.length !== 22 || [...digits].some(d => !BASE58.includes(d))) return null;
+  const hex = [...digits].reduce((n, d) => n * 58n + BigInt(BASE58.indexOf(d)), 0n).toString(16).padStart(32, '0');
+  return hex.length === 32 ? `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}` : null;
 }
 
 function makeChannel(id, name, { members = 1, archived = false } = {}) {
@@ -413,6 +521,11 @@ function notFound(message) {
 
 function badRequest(message) {
   return { type: 'error', error: { type: 'invalid_request_error', message } };
+}
+
+// A Claude Code API refusal, with its reason where claude.ai puts it.
+function refusal(reason) {
+  return { type: 'error', error: { type: 'invalid_request_error', message: `Refused: ${reason}`, details: { error_code: reason } } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
