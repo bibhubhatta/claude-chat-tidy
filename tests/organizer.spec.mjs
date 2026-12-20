@@ -1050,3 +1050,165 @@ test('47. import failures are reported, and the chat list is checked afterwards'
   await expect(row(page, chats[3].uuid)).toHaveCount(0);
   for (const c of chats.slice(0, 3)) await expect(row(page, c.uuid)).toHaveCount(1);
 });
+
+// ---------------------------------------------------------------- converting projects into Cowork projects
+
+const conversionPosts = () => mock.log.filter(e => e.method === 'POST' && e.path === '/v1/code/project-conversions');
+const conversionReads = () => mock.log.filter(e => e.method === 'GET' && e.path.startsWith('/v1/code/project-conversions/'));
+const conversionPlan = () => mock.org(TEAM_ORG).conversion.get(PROJECT.private);
+// claude.ai's id for PROJECT.private, worked out the way its web app does.
+const PRIVATE_PROJECT_TAGGED = 'claude_proj_011CiPUyF1BYRpETdDyFaQHW';
+
+async function startConvert(page) {
+  await nav(page, PROJECT.private).click({ button: 'right' });
+  await menuItem(page, 'Convert to Cowork project…').click();
+}
+
+async function convertNow(page) {
+  await startConvert(page);
+  await expect(dialog(page).locator('h2')).toHaveText(`Convert “${PROJECT_NAME}” into a Cowork project?`);
+  await confirm(page).click();
+}
+
+test('48. convert a project into a Cowork project', async ({ page }) => {
+  const chats = projectChats();
+  conversionPlan().polls = 2; // claude.ai answers while it's still converting
+  await projectNav(page, PROJECT.private).click();
+  const bar = page.locator('#pbar');
+  await bar.locator('button[data-act=convertproject]').click();
+  await expect(dialog(page).locator('h2')).toHaveText(`Convert “${PROJECT_NAME}” into a Cowork project?`);
+  expect(conversionPosts().map(e => e.body)).toEqual([{
+    source: { chat_project_id: PRIVATE_PROJECT_TAGGED }, validate_only: true, include_availability: true, options: { shows_paused_tasks: true },
+  }]);
+  expect(conversionPosts()[0].headers).toEqual(CODE_HEADERS);
+  await expect(body(page)).toContainText(`copies over its instructions, 3 knowledge files and its memory, attaches its ${chats.length} chats and archives “${PROJECT_NAME}”.`);
+  await expect(body(page)).toContainText(`To undo, restore “${PROJECT_NAME}” from its page in claude.ai`);
+  await expect(confirm(page)).toHaveText('Convert project');
+  await expect(confirm(page)).toHaveClass(/\bprimary\b/);
+
+  await confirm(page).click();
+  await expect(page.locator('#modal .pnote')).toContainText('claude.ai is converting it: knowledge files…');
+  await expect(body(page)).toContainText(`“${PROJECT_NAME}” is now a Cowork project.`);
+  const posts = conversionPosts();
+  expect(posts.map(e => e.body)).toEqual([posts[0].body, {
+    source: { chat_project_id: PRIVATE_PROJECT_TAGGED }, validate_only: false, options: { shows_paused_tasks: true },
+  }]);
+  expect(posts[1].headers).toEqual(CODE_HEADERS);
+  const [conv] = mock.org(TEAM_ORG).conversions.values();
+  expect(conversionReads().map(e => e.path)).toEqual([`/v1/code/project-conversions/${conv.id}`, `/v1/code/project-conversions/${conv.id}`]);
+  expect(conversionReads()[0].headers).toEqual(CODE_HEADERS);
+  const channel = mock.org(TEAM_ORG).channels.get(conv.channel_id);
+  expect(channel.name).toBe(PROJECT_NAME);
+  await expect(body(page).getByRole('link', { name: 'Open the Cowork project' })).toHaveAttribute('href', `/code/project/${channel.id}`);
+  await expect(body(page)).toContainText('claude.ai archived the original project. Its chats stay in your chat list.');
+  await expect(body(page).locator('.warn, .err')).toHaveCount(0);
+  await finishDialog(page);
+
+  // The project shows as moved, with a link to the Cowork project the sidebar now lists.
+  await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveText('Moved to Cowork');
+  await expect(bar.locator('button[data-act=convertproject]')).toHaveCount(0);
+  await expect(bar.getByRole('link', { name: 'Open its Cowork project' })).toHaveAttribute('href', `/code/project/${channel.id}`);
+  await expect(nav(page, channel.id)).toBeVisible();
+  await expect(page.locator('.row')).toHaveCount(chats.length);
+  await projectNav(page, PROJECT.private).click({ button: 'right' });
+  await expect(menuItem(page, 'Open its Cowork project')).toHaveAttribute('href', `/code/project/${channel.id}`);
+  await expect(menuItem(page, 'Convert to Cowork project…')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  expect(mock.writes().map(w => w.path)).toEqual(['/v1/code/project-conversions', '/v1/code/project-conversions']);
+});
+
+test('49. projects claude.ai would refuse or warn about are left alone', async ({ page }) => {
+  // Shared projects are offered but disabled; archived ones aren't offered.
+  await nav(page, PROJECT.shared).click({ button: 'right' });
+  await expect(menuItem(page, 'Convert to Cowork project…')).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await nav(page, PROJECT.shared).click();
+  await expect(page.locator('#pbar button[data-act=convertproject]')).toBeDisabled();
+  await nav(page, PROJECT.archived).click();
+  await expect(page.locator('#pbar button[data-act=convertproject]')).toHaveCount(0);
+  await nav(page, PROJECT.archived).click({ button: 'right' });
+  await expect(menuItem(page, 'Convert to Cowork project…')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // The dry run refuses.
+  conversionPlan().refuse = 'project_too_large';
+  await startConvert(page);
+  await expect(dialog(page).locator('h2')).toHaveText(`Checking “${PROJECT_NAME}” with claude.ai`);
+  await expect(body(page)).toHaveText(`claude.ai won't convert “${PROJECT_NAME}”: it’s too large.`);
+  await finishDialog(page);
+
+  // The dry run raises what claude.ai's own conversion explains and asks about.
+  delete conversionPlan().refuse;
+  const plain = conversionPlan().preflight;
+  conversionPlan().preflight = { ...plain, instructions_locked: true, oversize_file_count: 1, paused_tasks: [{ routine_id: 'trig_1' }, { routine_id: 'trig_2' }] };
+  await startConvert(page);
+  await expect(body(page)).toContainText(`“${PROJECT_NAME}” needs claude.ai's own conversion, which explains what changes and asks first.`);
+  await expect(body(page).locator('li')).toHaveText([
+    "its instructions are locked, so they wouldn't be copied", '1 file would be left out as too large', '2 scheduled tasks would be paused',
+  ]);
+  await expect(body(page).getByRole('link', { name: `Open “${PROJECT_NAME}” in claude.ai` })).toHaveAttribute('href', `/project/${PROJECT.private}`);
+  await finishDialog(page);
+
+  // A dry run that fails converts nothing.
+  conversionPlan().preflight = plain;
+  mock.fail({ method: 'POST', path: '/v1/code/project-conversions', status: 500 });
+  await startConvert(page);
+  await expect(body(page)).toContainText('Nothing was converted.');
+  await expect(body(page)).toContainText(`${PROJECT_NAME}: claude.ai answered 500: Injected 500.`);
+  await finishDialog(page);
+
+  // Cancelling the confirmation converts nothing.
+  await startConvert(page);
+  await page.locator('#modal [data-d=cancel]').click();
+  await expect(page.locator('#modal')).toBeHidden();
+
+  expect(conversionPosts().every(e => e.body.validate_only)).toBe(true);
+  expect(mock.org(TEAM_ORG).projects.get(PROJECT.private).archived_at).toBeNull();
+
+  // Without the Cowork API, nothing is offered.
+  mock.fail({ method: 'GET', path: '/v1/code/channels', status: 500 });
+  await page.locator('#reload').click();
+  await expect(page.locator('#side .navnote')).toBeVisible();
+  await nav(page, PROJECT.private).click({ button: 'right' });
+  await expect(menuItem(page, 'Delete project…')).toBeVisible();
+  await expect(menuItem(page, 'Convert to Cowork project…')).toHaveCount(0);
+});
+
+test('50. conversion problems are reported', async ({ page }) => {
+  // claude.ai refuses when asked to convert, after a clean dry run.
+  conversionPlan().reject = 'archive_not_permitted';
+  await convertNow(page);
+  await expect(body(page).locator('.err')).toHaveText(`claude.ai didn't convert “${PROJECT_NAME}”: claude.ai isn’t allowed to archive the original project.`);
+  await finishDialog(page);
+  delete conversionPlan().reject;
+
+  // It pauses.
+  Object.assign(conversionPlan(), { state: 'PROJECT_CONVERSION_STATE_PAUSED', error_code: 'awaiting_next_release' });
+  await convertNow(page);
+  await expect(body(page)).toContainText(`claude.ai paused converting “${PROJECT_NAME}”: claude.ai will finish it in a later release.`);
+  await expect(body(page).getByRole('link', { name: `Open “${PROJECT_NAME}” in claude.ai` })).toHaveAttribute('href', `/project/${PROJECT.private}`);
+  await finishDialog(page);
+
+  // It fails.
+  Object.assign(conversionPlan(), { state: 'PROJECT_CONVERSION_STATE_FAILED', error_code: 'retries_exhausted' });
+  await convertNow(page);
+  await expect(body(page).locator('.err')).toHaveText(`claude.ai couldn't finish converting “${PROJECT_NAME}”: claude.ai gave up after several tries.`);
+  await finishDialog(page);
+  await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveCount(0);
+
+  // The person stops waiting while it runs.
+  Object.assign(conversionPlan(), { state: undefined, error_code: undefined, polls: 50 });
+  await convertNow(page);
+  await expect(page.locator('#modal .pnote')).toContainText('claude.ai is converting it');
+  await page.locator('#modal [data-p=stop]').click();
+  await expect(body(page)).toContainText(`claude.ai is still converting “${PROJECT_NAME}”. The organizer stopped waiting. Check on it in claude.ai.`);
+  await finishDialog(page);
+
+  // It finishes with a warning.
+  Object.assign(conversionPlan(), { polls: 0, state: 'PROJECT_CONVERSION_STATE_DONE_WITH_WARNINGS', failedStep: ['PROJECT_CONVERSION_STEP_NAME_COPY_MEMORY', 'memory_copy_failed'] });
+  await convertNow(page);
+  await expect(body(page)).toContainText(`“${PROJECT_NAME}” is now a Cowork project.`);
+  await expect(body(page).locator('.warn')).toHaveText('claude.ai finished with warnings. These parts failed: memory (memory_copy_failed). Check the Cowork project in claude.ai.');
+  await finishDialog(page);
+  await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveText('Moved to Cowork');
+});
