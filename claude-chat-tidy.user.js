@@ -27,15 +27,20 @@
   const PREVIEW_CHARS = 1500;
   const TOOL_RESULT_CHARS = 2000;
   const CHAT_URL = 'https://claude.ai/chat/';
+  // Cowork projects live behind claude.ai's Claude Code API, which wants these
+  // headers on top of the signed-in session, as the web app sends them.
+  const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
 
   const S = {
     orgs: [],
     org: null,
     chats: [],
     projects: [],
+    channels: [],         // Cowork projects; claude.ai's API calls them channels
+    channelsError: '',    // why the Cowork projects didn't load, if they didn't
     loading: false,
     busy: false,
-    view: 'all',          // 'all' | 'none' | 'starred' | a project uuid
+    view: 'all',          // 'all' | 'none' | 'starred' | a project uuid | a Cowork project id
     query: '',
     ageDays: 0,
     sort: 'updated',
@@ -63,6 +68,7 @@
     createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
     // claude.ai deletes the project's chats, instructions and knowledge with it.
     deleteProject: (org, id) => request('DELETE', `/api/organizations/${org}/projects/${id}`),
+    channels: org => code(org, 'GET', '/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200'),
   };
 
   class ApiError extends Error {
@@ -167,7 +173,9 @@
     try {
       setStatus('Loading projects…');
       S.projects = await fetchProjects(S.org);
-      if (!['all', 'none', 'starred'].includes(S.view) && !S.projects.some(p => p.uuid === S.view)) S.view = 'all';
+      await loadChannels();
+      const known = ['all', 'none', 'starred'].includes(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
+      if (!known) S.view = 'all';
       await loadChats();
     } catch (e) {
       setStatus('');
@@ -185,6 +193,19 @@
     if (S.previewId && !ids.has(S.previewId)) closePreview();
     const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
     setStatus(`${plural(S.chats.length, 'chat')} · ${plural(S.projects.length, 'project')} · loaded ${time}`);
+  }
+
+  // Cowork projects come from a separate, beta API. If it fails, the sidebar
+  // says so and the rest of the organizer works as before.
+  async function loadChannels() {
+    setStatus('Loading Cowork projects…');
+    try {
+      S.channels = await fetchChannels(S.org);
+      S.channelsError = '';
+    } catch (e) {
+      S.channels = [];
+      S.channelsError = e.message;
+    }
   }
 
   // ---------------------------------------------------------------- claude.ai API
@@ -227,11 +248,35 @@
     };
   }
 
-  async function request(method, path, body) {
+  // One page of up to 200 is all the web app asks for, and the answer carries
+  // no paging fields.
+  async function fetchChannels(org) {
+    const page = await api.channels(org);
+    if (!page || !Array.isArray(page.data)) throw new ApiError(200, 'The Cowork project list came back in an unexpected shape.');
+    return page.data.filter(ch => ch && typeof ch.id === 'string' && ch.id).map(normalizeChannel);
+  }
+
+  function normalizeChannel(ch) {
+    return {
+      id: ch.id,
+      name: ch.name || 'Untitled Cowork project',
+      archived: !!ch.archived_at,
+      disabled: !!ch.disabled_at,
+      // Other people can see it if it's open beyond its members or has more than one.
+      shared: (!!ch.visibility && ch.visibility !== 'private') || (Array.isArray(ch.members) && ch.members.length > 1),
+    };
+  }
+
+  // A call to claude.ai's Claude Code API, which serves Cowork projects.
+  function code(org, method, path, body) {
+    return request(method, path, body, { ...CODE_HEADERS, 'x-organization-uuid': org });
+  }
+
+  async function request(method, path, body, extraHeaders = {}) {
     for (let attempt = 0; ; attempt++) {
       let res;
       try {
-        const headers = { accept: 'application/json', 'anthropic-client-platform': 'web_claude_ai' };
+        const headers = { accept: 'application/json', 'anthropic-client-platform': 'web_claude_ai', ...extraHeaders };
         if (body !== undefined) headers['content-type'] = 'application/json';
         res = await fetch(new URL(path, location.origin), { method, credentials: 'include', headers, body: body === undefined ? undefined : JSON.stringify(body) });
       } catch (e) {
@@ -402,9 +447,11 @@
     });
     refs.side.addEventListener('contextmenu', e => {
       const nav = e.target.closest('.nav[data-view]');
-      const p = nav && S.projects.find(x => x.uuid === nav.dataset.view);
-      if (!p || S.busy) return;
-      openMenu(e, projectMenu(p), nav);
+      if (!nav || S.busy) return;
+      const p = S.projects.find(x => x.uuid === nav.dataset.view);
+      const ch = S.channels.find(x => x.id === nav.dataset.view);
+      if (p) openMenu(e, projectMenu(p), nav);
+      else if (ch) openMenu(e, channelMenu(ch), nav);
     });
     refs.menu.addEventListener('click', e => {
       if (e.target.closest('a')) return void closeMenu(); // the browser opens the link
@@ -569,6 +616,13 @@
     ];
   }
 
+  function channelMenu(ch) {
+    return [
+      { head: ch.name },
+      { label: 'Open in claude.ai ↗', href: channelPath(ch) },
+    ];
+  }
+
   function openMenu(e, items, mark) {
     e.preventDefault();
     closeMenu();
@@ -638,17 +692,32 @@
       else none++;
       if (c.is_starred) starred++;
     }
+    // n is null for Cowork projects: their chats become threads, which this list doesn't hold.
     const item = (view, label, n, tags = '') =>
-      `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}<span class="nc">${n}</span></button>`;
+      `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}${n === null ? '' : `<span class="nc">${n}</span>`}</button>`;
     const projects = [...S.projects].sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
+    const channels = [...S.channels].sort((a, b) => (closed(a) - closed(b)) || a.name.localeCompare(b.name));
+    const cowork = channels.length || S.channelsError
+      ? '<div class="navhead"><span>Cowork projects</span></div>'
+        + channels.map(ch => item(ch.id, ch.name, null, channelTags(ch))).join('')
+        + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
+      : '';
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('starred', 'Starred', starred)
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
-      + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('');
+      + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('')
+      + cowork;
     renderProjectBar(counts.get(S.view) || 0);
   }
 
-  // Shown above the list while a project is open.
+  // Shown above the list while a project or Cowork project is open.
   function renderProjectBar(chatCount) {
+    const ch = viewChannel();
+    if (ch) {
+      ui.pbar.hidden = false;
+      ui.pbar.innerHTML = `<strong class="pname">${esc(ch.name)}</strong><span class="tag">Cowork</span>${channelTags(ch)}<span class="grow"></span>`
+        + `<a href="${esc(channelPath(ch))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`;
+      return;
+    }
     const p = S.projects.find(x => x.uuid === S.view);
     ui.pbar.hidden = !p;
     if (!p) return void (ui.pbar.innerHTML = '');
@@ -662,10 +731,17 @@
     return (p.is_private === false ? '<span class="tag shared">Shared</span>' : '') + (p.archived ? '<span class="tag">Archived</span>' : '');
   }
 
+  function channelTags(ch) {
+    return (ch.shared ? '<span class="tag shared">Shared</span>' : '') + (ch.archived ? '<span class="tag">Archived</span>' : '')
+      + (ch.disabled ? '<span class="tag">Unavailable</span>' : '');
+  }
+
   function renderList() {
     const q = S.query.trim().toLowerCase();
     const cutoff = S.ageDays ? Date.now() - S.ageDays * 864e5 : 0;
+    const ch = viewChannel();
     let rows = S.chats.filter(c => {
+      if (ch) return false; // a Cowork project holds threads, not chats
       if (S.view === 'none') return !c.project_uuid;
       if (S.view === 'starred') return c.is_starred;
       if (S.view !== 'all') return c.project_uuid === S.view;
@@ -677,9 +753,10 @@
     assert(sorter, `unknown sort ${S.sort}`);
     rows.sort(sorter);
     S.visible = rows.map(c => c.uuid);
-    ui.list.innerHTML = rows.length
-      ? rows.map(rowHtml).join('')
-      : `<p class="empty">${S.loading ? 'Loading…' : 'No chats match.'}</p>`;
+    const empty = S.loading ? 'Loading…'
+      : ch ? 'A Cowork project holds threads, not chats, so nothing from your chat list shows here. Open it in claude.ai to see its threads.'
+      : 'No chats match.';
+    ui.list.innerHTML = rows.length ? rows.map(rowHtml).join('') : `<p class="empty">${esc(empty)}</p>`;
     renderSelection();
   }
 
@@ -1529,6 +1606,20 @@
     return S.projects.find(p => p.uuid === c.project_uuid)?.name || c.project_name || 'Unknown project';
   }
 
+  // The Cowork project open in the sidebar, if one is.
+  function viewChannel() {
+    return S.channels.find(ch => ch.id === S.view);
+  }
+
+  function channelPath(ch) {
+    return `/code/project/${encodeURIComponent(ch.id)}`;
+  }
+
+  // Archived and unavailable Cowork projects are listed, but take no chats.
+  function closed(ch) {
+    return ch.archived || ch.disabled;
+  }
+
   function plural(n, word) {
     return `${n} ${word}${n === 1 ? '' : 's'}`;
   }
@@ -1662,6 +1753,7 @@
       display: flex; justify-content: space-between; align-items: center; margin: 14px 10px 4px;
       color: var(--muted); font-size: 12px; font-weight: 600;
     }
+    .navnote { margin: 4px 10px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
     .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; color: var(--muted); white-space: nowrap; }
     .tag.shared { border-color: var(--acc); color: var(--acc); }
     .main { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); min-width: 0; min-height: 0; }

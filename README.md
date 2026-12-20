@@ -20,7 +20,7 @@ It's written for Chrome. Firefox hasn't been tried: userscripts there make reque
 
 Open the organizer with the **Organize chats** button, **Alt+Shift+O**, or the userscript manager's menu.
 
-- **Browse:** the sidebar lists All chats, No project, Starred and each project with its chat count. Projects shared with your organization are tagged **Shared**.
+- **Browse:** the sidebar lists All chats, No project, Starred and each project with its chat count. Projects shared with your organization are tagged **Shared**. If your account has Cowork projects, they're listed under **Cowork projects**. A Cowork project holds threads rather than chats, so opening one shows no chats, just a link to it in claude.ai. If the Cowork list can't be loaded (it comes from a separate, beta part of claude.ai's API), the sidebar says so and everything else works as before.
 - **Find:** search titles (press **/**), show chats not used in 30, 90, 180 or 365 days, and sort by last used, least recently used, newest or title. If you have more than one account (for example personal and team), switch between them at the top.
 - **Preview:** click a chat to read its first messages without leaving the organizer. **↗** opens it in a new tab.
 - **Select:** tick chats, **Shift**-click a second box to select the range between them, **Ctrl**/**Cmd**-click a row to toggle it, or **Select all shown**. The counter tells you when some selected chats are hidden by the current filter.

@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
-  startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, TEAM_CHAT_COUNT,
+  startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
   BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, chatId,
 } from './mock-server.mjs';
 
@@ -813,4 +813,72 @@ test('39. context menu on a project', async ({ page }) => {
   await expect(page.locator('#status')).toContainText('230 chats · 2 projects');
   await expect(nav(page, 'all')).toHaveClass(/\bon\b/);
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+});
+
+// ---------------------------------------------------------------- Cowork projects
+
+const channelGets = () => mock.log.filter(e => e.method === 'GET' && e.path === '/v1/code/channels');
+
+test('40. Cowork projects show in the sidebar', async ({ page }) => {
+  const gets = channelGets();
+  expect(gets).toHaveLength(1);
+  expect(gets[0].query).toMatchObject({ scope: 'joined', include_archived: 'true', include_members: 'true' });
+  expect(gets[0].headers).toEqual({
+    'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01',
+    'anthropic-client-feature': 'ccr', 'x-organization-uuid': TEAM_ORG,
+  });
+  const entries = page.locator('#side .navhead:has-text("Cowork projects") ~ .nav');
+  await expect(entries.locator('.nl')).toHaveText(['Research notes', 'Team launch', 'Old Cowork project']);
+  await expect(entries.locator('.nc')).toHaveCount(0);
+  await expect(nav(page, CHANNEL.team).locator('.tag.shared')).toHaveText('Shared');
+  await expect(nav(page, CHANNEL.research).locator('.tag')).toHaveCount(0);
+  await expect(nav(page, CHANNEL.archived).locator('.tag')).toHaveText('Archived');
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats · 3 projects · loaded`);
+
+  await nav(page, CHANNEL.research).click();
+  await expect(nav(page, CHANNEL.research)).toHaveClass(/\bon\b/);
+  await expect(page.locator('#pbar .pname')).toHaveText('Research notes');
+  await expect(page.locator('#pbar').getByRole('link', { name: 'Open in claude.ai' })).toHaveAttribute('href', `/code/project/${CHANNEL.research}`);
+  await expect(page.locator('#pbar [data-act=deleteproject]')).toHaveCount(0);
+  await expect(page.locator('.row')).toHaveCount(0);
+  await expect(page.locator('#list .empty')).toContainText('A Cowork project holds threads, not chats');
+
+  // Reload keeps the Cowork project open.
+  await page.locator('#reload').click();
+  await expect(page.locator('#status')).toContainText('loaded');
+  await expect(nav(page, CHANNEL.research)).toHaveClass(/\bon\b/);
+
+  await nav(page, CHANNEL.team).click({ button: 'right' });
+  await expect(menu(page).locator('.mhead')).toHaveText('Team launch');
+  await expect(menuItem(page, 'Open in claude.ai')).toHaveAttribute('href', `/code/project/${CHANNEL.team}`);
+  await expect(menu(page).locator('button')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Chats can't be dragged into a Cowork project yet.
+  await nav(page, 'all').click();
+  await row(page, projectless()[0].uuid).dragTo(nav(page, CHANNEL.research));
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('41. accounts without Cowork projects show no Cowork section', async ({ page }) => {
+  await page.locator('#org').selectOption(PERSONAL_ORG);
+  await expect(page.locator('#status')).toContainText('3 chats · 1 project');
+  expect(channelGets().at(-1).headers['x-organization-uuid']).toBe(PERSONAL_ORG);
+  await expect(page.locator('#side')).not.toContainText('Cowork');
+});
+
+test('42. a Cowork project list failure leaves a note and the rest working', async ({ page }) => {
+  await nav(page, CHANNEL.research).click();
+  mock.fail({ method: 'GET', path: '/v1/code/channels', status: 500 });
+  await page.locator('#reload').click();
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats · 3 projects · loaded`);
+  await expect(page.locator('#side .navnote')).toContainText("Couldn't load Cowork projects. claude.ai answered 500: Injected 500.");
+  await expect(page.locator('#banner')).toBeHidden();
+  await expect(nav(page, 'all')).toHaveClass(/\bon\b/); // the open Cowork project is gone, so All chats opens
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+
+  await page.locator('#reload').click();
+  await expect(page.locator('#side .navnote')).toHaveCount(0);
+  await expect(nav(page, CHANNEL.research)).toBeVisible();
 });
