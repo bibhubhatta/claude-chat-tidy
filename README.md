@@ -70,7 +70,7 @@ The calls for listing chats and projects, creating a project, moving chats into 
 
 ## What it doesn't do (yet)
 
-Starring, archiving, claude.ai's sidebar groups, and renaming projects aren't included. Each needs one more internal call. To capture one: open DevTools on claude.ai (Network tab, filter `api`), do the action once by hand, and copy the request.
+Starring, archiving, claude.ai's sidebar groups, and renaming projects aren't included. Each needs one more internal call. To capture one in Chrome or Edge: open DevTools on claude.ai, go to the Network tab and tick **Preserve log**, do the action once by hand, then use the download arrow and pick **Export HAR (sanitized)**. That version leaves out your cookies and sign-in headers, which "Copy as cURL" includes. The file still holds your name, email, organization ID and chat titles, so share it only with someone you trust and delete it afterwards.
 
 For Cowork projects, the organizer imports chats and converts projects one at a time, but doesn't create, rename or delete Cowork projects, or show their threads. It doesn't use claude.ai's convert-everything option. It lists up to 200 Cowork projects, as many as claude.ai's own list asks for. It can't turn a thread back into a chat, because claude.ai has no way to.
 
