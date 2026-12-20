@@ -46,6 +46,9 @@ export const TEAM_CHAT_COUNT = 230;
 export const BRANCHED_CHAT = 2;   // chat number whose messages branch (an edited reply)
 export const UNTITLED_CHAT = 5;   // chat number with an empty name
 export const DUPLICATE_TITLE_CHATS = [6, 7];
+export const FILES_LEFT_OUT_CHAT = 4;  // chat number whose import check says 2 files would be left out
+export const ROUTINES_CHAT = 8;        // chat number whose import check says its routines would be turned off
+export const DELETE_DAYS = 14;         // days until claude.ai deletes an imported chat's original
 
 export function chatId(n, org = TEAM_ORG) {
   const prefix = org === TEAM_ORG ? 0xc0000000 : 0xd0000000;
@@ -111,6 +114,26 @@ export async function startMockServer({ port = 0 } = {}) {
         const list = [...org.channels.values()].filter(ch => archived || !ch.archived_at);
         return reply(200, { data: list.map(ch => channelItem(ch, members)), offered_runtimes: [] });
       }
+      if (u.pathname === '/v1/code/channels/thread_import_check' && req.method === 'POST') {
+        if (body?.source?.type !== 'chat' || typeof body.source.conversation_id !== 'string') return reply(400, badRequest('source must be a chat'));
+        return reply(200, importCheck(org.chats.get(body.source.conversation_id)));
+      }
+      const imp = u.pathname.match(/^\/v1\/code\/channels\/([^/]+)\/threads:import$/);
+      if (imp && req.method === 'POST') {
+        const channel = org.channels.get(imp[1]);
+        if (!channel) return reply(404, notFound('Channel not found'));
+        if (channel.archived_at) return reply(400, badRequest('Channel is archived'));
+        const chat = org.chats.get(body?.conversation_id);
+        const check = importCheck(chat);
+        if (check.refusal) return reply(check.refusal === 'chat_not_found' ? 404 : 409, badRequest(check.refusal));
+        if (body.original_delete_days_shown !== check.original_delete_days) return reply(400, badRequest('original_delete_days_shown does not match'));
+        // As on claude.ai: the chat becomes a thread, and the original is archived.
+        chat.archived = true;
+        chat.moved_to = channel.id;
+        const thread = { id: `cmsg_test${String(channel.threads.length + 1).padStart(4, '0')}`, conversation_id: chat.uuid };
+        channel.threads.push(thread);
+        return reply(200, { thread_id: thread.id, channel_id: channel.id });
+      }
       return reply(404, notFound('Not found'));
     }
 
@@ -126,7 +149,9 @@ export async function startMockServer({ port = 0 } = {}) {
     if (rest === 'chat_conversations_v2' && req.method === 'GET') {
       const limit = Math.min(Number(u.searchParams.get('limit') || 30), 100);
       const offset = Number(u.searchParams.get('offset') || 0);
-      const all = [...org.chats.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      const archived = u.searchParams.get('archived');
+      const all = [...org.chats.values()].filter(c => archived === null || String(!!c.archived) === archived)
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
       return reply(200, { data: all.slice(offset, offset + limit).map(c => listItem(org, c)), has_more: offset + limit < all.length, next_cursor: null });
     }
     if (rest === 'projects' && req.method === 'GET') {
@@ -267,6 +292,21 @@ function makeChannel(id, name, { members = 1, archived = false } = {}) {
   };
 }
 
+// What claude.ai's thread_import_check answers for a chat.
+function importCheck(chat) {
+  const check = {
+    attaches: false, files_left_out: 0, memory_off: false, original_delete_days: DELETE_DAYS,
+    protected_project_required: false, turns_off_routines: false, unpushed_work_left_behind: false,
+  };
+  if (!chat) return { refusal: 'chat_not_found' };
+  const { original_delete_days, ...refused } = check;
+  if (chat.moved_to) return { ...refused, refusal: 'chat_already_moved' };
+  if (chat.project_uuid) return { ...refused, refusal: 'chat_in_classic_project' };
+  if (chat.n === FILES_LEFT_OUT_CHAT) check.files_left_out = 2;
+  if (chat.n === ROUTINES_CHAT) check.turns_off_routines = true;
+  return check;
+}
+
 // The fields of a channel the organizer reads, plus a few it ignores.
 function channelItem(ch, withMembers) {
   const member = i => ({ account_id: `acct-${i}`, role: i === 0 ? 'owner' : 'member', joined_at: ch.created_at });
@@ -283,7 +323,7 @@ function listItem(org, c) {
   const p = c.project_uuid ? org.projects.get(c.project_uuid) : null;
   return {
     uuid: c.uuid, name: c.name, summary: '', model: c.model, created_at: c.created_at, updated_at: c.updated_at,
-    is_starred: c.is_starred, is_archived: false, is_temporary: false, current_leaf_message_uuid: leafOf(c),
+    is_starred: c.is_starred, is_archived: !!c.archived, is_temporary: false, current_leaf_message_uuid: leafOf(c),
     project_uuid: c.project_uuid, project: p ? { uuid: p.uuid, name: p.name } : null, settings: {},
   };
 }
@@ -296,7 +336,7 @@ function conversation(org, c, tree) {
   const p = c.project_uuid ? org.projects.get(c.project_uuid) : null;
   return {
     uuid: c.uuid, name: c.name, summary: '', model: c.model, created_at: c.created_at, updated_at: c.updated_at,
-    settings: {}, is_starred: c.is_starred, is_archived: false, current_leaf_message_uuid: leaf,
+    settings: {}, is_starred: c.is_starred, is_archived: !!c.archived, current_leaf_message_uuid: leaf,
     project_uuid: c.project_uuid, project: p ? { uuid: p.uuid, name: p.name } : null,
     chat_messages: tree ? messages : branch,
   };
