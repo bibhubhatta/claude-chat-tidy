@@ -266,6 +266,7 @@
     const app = document.createElement('div');
     app.className = 'app';
     app.hidden = true;
+    app.tabIndex = -1; // keeps keyboard focus inside the organizer when a focused control goes away
     app.innerHTML = `
       <header>
         <strong class="brand">Chat Tidy</strong>
@@ -535,6 +536,13 @@
     ui.preview.hidden = true;
     ui.preview.innerHTML = '';
     for (const row of ui.list.querySelectorAll('.row.cur')) row.classList.remove('cur');
+    refocus();
+  }
+
+  // Removing a focused control drops focus to the page body, where the
+  // organizer's Esc and / keys no longer reach it.
+  function refocus() {
+    if (!ui.app.hidden) ui.app.focus({ preventScroll: true });
   }
 
   // ---------------------------------------------------------------- actions
@@ -846,6 +854,7 @@
         closeModal = null;
         ui.modal.hidden = true;
         d.innerHTML = '';
+        refocus();
         resolve(value);
       };
       closeModal = () => finish(null);
@@ -899,6 +908,7 @@
             closeModal = null;
             ui.modal.hidden = true;
             d.innerHTML = '';
+            refocus();
             resolve();
           };
           closeModal = done;
@@ -1250,6 +1260,7 @@
     button.danger-outline { color: var(--danger); }
     button.link { border: 0; background: none; color: var(--acc); padding: 0 4px; min-height: 0; }
     :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+    .app:focus, .app:focus-visible { outline: none; }
     select, input[type=search], input.full {
       border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 6px 10px; min-height: 34px;
     }
