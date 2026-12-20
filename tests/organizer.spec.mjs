@@ -552,7 +552,8 @@ test('25. project backup failure blocks everything', async ({ page }) => {
   await openProjectDelete(page);
   await page.locator('input[name=chats][value=delete]').check();
   await confirm(page).click();
-  await expect(body(page)).toContainText("The project wasn't deleted");
+  // Backing up 23 chats takes about 5 s, the default wait.
+  await expect(body(page)).toContainText("The project wasn't deleted", { timeout: 15_000 });
   await expect(body(page)).toContainText("couldn't be backed up");
   expect(deletes()).toEqual([]);
   expect(moveManys()).toEqual([]);
