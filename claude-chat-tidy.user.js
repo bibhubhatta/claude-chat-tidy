@@ -213,7 +213,7 @@
       try {
         const headers = { accept: 'application/json', 'anthropic-client-platform': 'web_claude_ai' };
         if (body !== undefined) headers['content-type'] = 'application/json';
-        res = await fetch(path, { method, credentials: 'include', headers, body: body === undefined ? undefined : JSON.stringify(body) });
+        res = await fetch(new URL(path, location.origin), { method, credentials: 'include', headers, body: body === undefined ? undefined : JSON.stringify(body) });
       } catch (e) {
         throw new ApiError(0, `Couldn't reach claude.ai (${e.message}).`);
       }
