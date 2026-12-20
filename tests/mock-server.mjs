@@ -34,6 +34,14 @@ const OWNER_PERMISSIONS = [
   'chat_project:owner:manage', 'chat_project:delete',
 ];
 const VIEWER_PERMISSIONS = ['chat_project:view', 'chat_project:chat:view', 'chat_project:knowledge:view'];
+// Cowork projects, which claude.ai's Claude Code API calls channels.
+export const CHANNEL = {
+  research: 'chan_01TestResearchNotes00000', // "Research notes", private, only you
+  team: 'chan_01TestTeamLaunch00000000',     // "Team launch", private but with 3 members
+  archived: 'chan_01TestOldCowork000000000', // "Old Cowork project", archived
+};
+// Headers the Claude Code API needs, beyond the session cookie.
+const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
 export const TEAM_CHAT_COUNT = 230;
 export const BRANCHED_CHAT = 2;   // chat number whose messages branch (an edited reply)
 export const UNTITLED_CHAT = 5;   // chat number with an empty name
@@ -69,7 +77,8 @@ export async function startMockServer({ port = 0 } = {}) {
     let body;
     try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
     const entry = { method: req.method, path: u.pathname, query: Object.fromEntries(u.searchParams), body, status: 0 };
-    if (u.pathname.startsWith('/api/')) log.push(entry);
+    if (u.pathname.startsWith('/v1/')) entry.headers = pick(req.headers, [...Object.keys(CODE_HEADERS), 'x-organization-uuid']);
+    if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/v1/')) log.push(entry);
     const reply = (status, payload, headers) => { entry.status = status; send(res, status, payload, headers); };
 
     const fault = faults.find(f => f.times > 0 && matches(f, req.method, u.pathname));
@@ -88,6 +97,22 @@ export async function startMockServer({ port = 0 } = {}) {
     }
     if (req.method === 'GET' && u.pathname.startsWith('/chat/')) return sendHtml(res, '<!doctype html><title>Mock chat</title><h1>Mock chat page</h1>');
     if (req.method === 'GET' && u.pathname.startsWith('/project/')) return sendHtml(res, '<!doctype html><title>Mock project</title><h1>Mock project page</h1>');
+    if (req.method === 'GET' && u.pathname.startsWith('/code/project/')) return sendHtml(res, '<!doctype html><title>Mock Cowork project</title><h1>Mock Cowork project page</h1>');
+
+    if (u.pathname.startsWith('/v1/code/')) {
+      for (const [name, value] of Object.entries(CODE_HEADERS)) {
+        if (req.headers[name] !== value) return reply(400, badRequest(`${name} header must be ${value}`));
+      }
+      const org = orgs.get(req.headers['x-organization-uuid']);
+      if (!org) return reply(403, { type: 'error', error: { type: 'permission_error', message: 'Invalid organization' } });
+      if (u.pathname === '/v1/code/channels' && req.method === 'GET') {
+        const archived = u.searchParams.get('include_archived') === 'true';
+        const members = u.searchParams.get('include_members') === 'true';
+        const list = [...org.channels.values()].filter(ch => archived || !ch.archived_at);
+        return reply(200, { data: list.map(ch => channelItem(ch, members)), offered_runtimes: [] });
+      }
+      return reply(404, notFound('Not found'));
+    }
 
     if (u.pathname === '/api/organizations' && req.method === 'GET') {
       return reply(200, [...orgs.values()].map(o => ({ uuid: o.uuid, name: o.name, capabilities: o.capabilities })));
@@ -191,6 +216,11 @@ function createOrgs() {
       [PROJECT.archived, { ...makeProject(PROJECT.archived, 'Old archived project', true), archived_at: '2026-06-01T00:00:00Z' }],
     ]),
     chats: new Map(),
+    channels: new Map([
+      [CHANNEL.research, makeChannel(CHANNEL.research, 'Research notes')],
+      [CHANNEL.team, makeChannel(CHANNEL.team, 'Team launch', { members: 3 })],
+      [CHANNEL.archived, makeChannel(CHANNEL.archived, 'Old Cowork project', { archived: true })],
+    ]),
   };
   for (let n = 1; n <= TEAM_CHAT_COUNT; n++) {
     const project = n % 10 === 0 ? PROJECT.private : n % 10 === 1 ? PROJECT.shared : n % 37 === 3 ? PROJECT.archived : null;
@@ -200,6 +230,7 @@ function createOrgs() {
     uuid: PERSONAL_ORG, name: 'Personal', capabilities: ['chat'],
     projects: new Map([['b1000000-0000-4000-8000-000000000001', makeProject('b1000000-0000-4000-8000-000000000001', 'Home projects', true)]]),
     chats: new Map(),
+    channels: new Map(),
   };
   for (let n = 1; n <= 3; n++) addChat(personal, n, null);
   return new Map([[team.uuid, team], [personal.uuid, personal]]);
@@ -225,6 +256,26 @@ function makeProject(uuid, name, isPrivate, { owner = true, docs = 0, files = 0 
     creator: owner ? { uuid: 'user-1', full_name: 'Test User' } : { uuid: 'user-2', full_name: 'Another Person' },
     permissions: owner ? OWNER_PERMISSIONS : VIEWER_PERMISSIONS,
     docs_count: docs, files_count: files,
+  };
+}
+
+function makeChannel(id, name, { members = 1, archived = false } = {}) {
+  return {
+    id, name, members, threads: [],
+    archived_at: archived ? '2026-09-01T00:00:00Z' : null,
+    created_at: new Date(BASE_TIME - 30 * DAY).toISOString(),
+  };
+}
+
+// The fields of a channel the organizer reads, plus a few it ignores.
+function channelItem(ch, withMembers) {
+  const member = i => ({ account_id: `acct-${i}`, role: i === 0 ? 'owner' : 'member', joined_at: ch.created_at });
+  return {
+    id: ch.id, name: ch.name, icon: null, color: null, visibility: 'private', topic: '',
+    archived_at: ch.archived_at, disabled_at: null, created_at: ch.created_at, updated_at: ch.created_at,
+    caller_relations: ['owner', 'member'], caller_own_project: true, unavailable_actions: [],
+    thread_count: '0', // claude.ai sends it as a string, and it lags behind imports
+    ...(withMembers && { members: Array.from({ length: ch.members }, (_, i) => member(i)) }),
   };
 }
 
@@ -290,6 +341,10 @@ function pageHtml() {
 function matches(rule, method, path) {
   if (rule.method && rule.method !== method) return false;
   return rule.path instanceof RegExp ? rule.path.test(path) : path.includes(rule.path);
+}
+
+function pick(obj, keys) {
+  return Object.fromEntries(keys.filter(k => obj[k] !== undefined).map(k => [k, obj[k]]));
 }
 
 function readBody(req) {
