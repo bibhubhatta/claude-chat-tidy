@@ -1,0 +1,12 @@
+{
+  "name": "claude-chat-tidy",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "dev": "node tests/mock-server.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}
