@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.2.0
+// @version      0.3.0
 // @description  Organize claude.ai chats in bulk: move them into projects, rename, export and delete chats, and delete projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -44,6 +44,7 @@
     visible: [],          // uuids in display order
     previewId: null,
     previewSeq: 0,
+    drag: null,           // uuids of the chats being dragged
   };
 
   const SORTS = {
@@ -328,13 +329,14 @@
         </section>
         <aside id="preview" hidden></aside>
       </div>
-      <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>`;
+      <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>
+      <div id="ghost" class="ghost" aria-hidden="true"></div>`;
     root.appendChild(app);
     const $ = id => app.querySelector('#' + id);
     const refs = {
       app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), pbar: $('pbar'), q: $('q'), age: $('age'),
       sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
-      preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'),
+      preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'), ghost: $('ghost'),
     };
 
     $('close').addEventListener('click', () => S.close());
@@ -369,6 +371,25 @@
       });
     }
     refs.list.addEventListener('click', onListClick);
+    refs.list.addEventListener('dragstart', onDragStart);
+    refs.list.addEventListener('dragend', endDrag);
+    refs.side.addEventListener('dragover', e => {
+      const drop = dropTarget(e);
+      markDrop(drop?.nav);
+      if (!drop) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+    });
+    refs.side.addEventListener('dragleave', e => {
+      if (!refs.side.contains(e.relatedTarget)) markDrop(null);
+    });
+    refs.side.addEventListener('drop', e => {
+      const drop = dropTarget(e);
+      endDrag();
+      if (!drop) return;
+      e.preventDefault();
+      guard(() => dropMove(drop.chats, drop.targetId));
+    });
     refs.preview.addEventListener('click', e => {
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
@@ -412,6 +433,80 @@
     }
     S.anchor = id;
     renderSelection();
+  }
+
+  // A gesture on a selected chat acts on the whole selection, as the toolbar
+  // does. On any other chat it acts on that chat alone and leaves the
+  // selection as it is.
+  function gestureChats(id) {
+    if (!S.selected.has(id)) {
+      const c = chatById(id);
+      assert(c, 'a chat in the list must be loaded');
+      return [c];
+    }
+    return S.chats.filter(c => S.selected.has(c.uuid));
+  }
+
+  // ---------------------------------------------------------------- drag and drop
+
+  function onDragStart(e) {
+    const row = e.target.closest('.row');
+    if (!row || S.busy) return void e.preventDefault();
+    const chats = gestureChats(row.dataset.id);
+    S.drag = chats.map(c => c.uuid);
+    e.dataTransfer.effectAllowed = 'copyMove';
+    // Dropped outside the organizer, the chats arrive as links.
+    e.dataTransfer.setData('text/plain', chats.map(c => CHAT_URL + c.uuid).join('\n'));
+    ui.ghost.textContent = chats.length === 1 ? title(chats[0]) : plural(chats.length, 'chat');
+    e.dataTransfer.setDragImage(ui.ghost, 14, 14);
+    const ids = new Set(S.drag);
+    for (const r of ui.list.querySelectorAll('.row')) r.classList.toggle('dragging', ids.has(r.dataset.id));
+  }
+
+  function endDrag() {
+    S.drag = null;
+    markDrop(null);
+    for (const r of ui.list.querySelectorAll('.row.dragging')) r.classList.remove('dragging');
+  }
+
+  // The sidebar entry under a drag, if dropping there would move something:
+  // No project, or a project the move picker offers (one that isn't archived),
+  // as long as not every dragged chat is already there.
+  function dropTarget(e) {
+    if (!S.drag || S.busy) return null;
+    const nav = e.target.closest('.nav[data-view]');
+    if (!nav) return null;
+    const view = nav.dataset.view;
+    const targetId = view === 'none' ? null : S.projects.find(p => p.uuid === view && !p.archived)?.uuid;
+    if (targetId === undefined) return null; // All chats, Starred, an archived project
+    const chats = S.drag.map(chatById).filter(Boolean);
+    if (!chats.some(c => (c.project_uuid || null) !== targetId)) return null;
+    return { nav, targetId, chats };
+  }
+
+  function markDrop(nav) {
+    for (const n of ui.side.querySelectorAll('.nav.drop')) if (n !== nav) n.classList.remove('drop');
+    nav?.classList.add('drop');
+  }
+
+  // A drop is the confirmation, except into a shared project, where people
+  // may be able to see the chats.
+  async function dropMove(chats, targetId) {
+    const target = targetId === null ? null : S.projects.find(p => p.uuid === targetId);
+    assert(targetId === null || target, 'drop target must be a loaded project');
+    const todo = chats.filter(c => (c.project_uuid || null) !== targetId);
+    assert(todo.length > 0, 'a drop target must move something');
+    if (target?.is_private === false) {
+      const ok = await showDialog({
+        title: `Move ${plural(todo.length, 'chat')} to “${target.name}”?`,
+        html: '<p class="warn" data-f="sharedwarn">This project is shared with others in your organization. They may be able to see chats you move into it.</p>'
+          + titleList(todo),
+        confirmLabel: 'Move to shared project',
+      });
+      if (!ok) return;
+    }
+    begin();
+    await runMove(todo, target, chats.length - todo.length);
   }
 
   // ---------------------------------------------------------------- rendering
@@ -478,11 +573,11 @@
   function rowHtml(c) {
     const t = title(c);
     const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : '';
-    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}">`
+    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="true">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
       + `<div class="cell"><div class="t">${c.is_starred ? '<span class="star" title="Starred">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${project}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
-      + `<a class="open" href="/chat/${esc(c.uuid)}" target="_blank" rel="noopener" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
+      + `<a class="open" href="/chat/${esc(c.uuid)}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
   }
 
   function renderSelection() {
@@ -1476,6 +1571,13 @@
     .row:hover { background: var(--cur); }
     .row.sel { background: var(--sel); }
     .row.cur { box-shadow: inset 3px 0 0 var(--acc); }
+    .row.dragging { opacity: .5; }
+    .nav.drop { background: var(--sel); box-shadow: inset 0 0 0 2px var(--acc); }
+    .ghost {
+      position: fixed; top: -200px; left: 0; max-width: 320px; padding: 6px 12px; border-radius: 8px;
+      background: var(--acc); color: var(--acc-ink); font-weight: 600; pointer-events: none;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
     .cell { flex: 1; min-width: 0; }
     .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
     .star { color: var(--acc); margin-right: 4px; }

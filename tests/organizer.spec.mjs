@@ -644,3 +644,80 @@ test('30. a failed re-read after a move leaves the organizer usable', async ({ p
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Organize chats' })).toBeVisible();
 });
+
+// ---------------------------------------------------------------- drag and drop
+
+const nav = (page, view) => page.locator(`.nav[data-view="${view}"]`);
+
+test('31. drag an unselected chat onto a project moves only that chat', async ({ page }) => {
+  const [dragged, other] = projectless().slice(0, 2).map(c => c.uuid);
+  await check(page, other);
+  await row(page, dragged).hover();
+  await page.mouse.down();
+  await nav(page, PROJECT.private).hover();
+  await nav(page, PROJECT.private).hover({ position: { x: 20, y: 10 } });
+  await expect(nav(page, PROJECT.private)).toHaveClass(/\bdrop\b/);
+  await expect(row(page, dragged)).toHaveClass(/\bdragging\b/);
+  await expect(row(page, other)).not.toHaveClass(/\bdragging\b/);
+  await page.mouse.up();
+  await expect(body(page)).toContainText('1 chat moved to “Field Management app”.');
+  expect(moveManys()).toHaveLength(1);
+  expect(moveManys()[0].body).toEqual({ conversation_uuids: [dragged], project_uuid: PROJECT.private });
+  expect(mock.org(TEAM_ORG).chats.get(dragged).project_uuid).toBe(PROJECT.private);
+  expect(mock.org(TEAM_ORG).chats.get(other).project_uuid).toBeNull();
+  await finishDialog(page);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  await expect(page.locator('.nav.drop, .row.dragging')).toHaveCount(0);
+});
+
+test('32. dragging a selected chat moves the whole selection', async ({ page }) => {
+  const ids = projectless().slice(0, 3).map(c => c.uuid);
+  const hidden = ordered(c => c.project_uuid === PROJECT.shared)[0].uuid;
+  await selectChats(page, [...ids, hidden]);
+  await nav(page, 'none').click();
+  await expect(page.locator('#count')).toHaveText('4 selected (1 not shown)');
+  await row(page, ids[1]).dragTo(nav(page, PROJECT.private));
+  await expect(body(page)).toContainText('4 chats moved to “Field Management app”.');
+  expect(moveManys()).toHaveLength(1);
+  expect([...moveManys()[0].body.conversation_uuids].sort()).toEqual([...ids, hidden].sort());
+  await finishDialog(page);
+  await expect(page.locator('#count')).toHaveText('');
+});
+
+test('33. dropping onto a shared project asks first', async ({ page }) => {
+  const id = projectless()[0].uuid;
+  await row(page, id).dragTo(nav(page, PROJECT.shared));
+  await expect(dialog(page).locator('h2')).toHaveText('Move 1 chat to “Contracts”?');
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await expect(confirm(page)).toHaveText('Move to shared project');
+  await page.locator('#modal [data-d=cancel]').click();
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+
+  await row(page, id).dragTo(nav(page, PROJECT.shared));
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 chat moved to “Contracts”.');
+  expect(mock.org(TEAM_ORG).chats.get(id).project_uuid).toBe(PROJECT.shared);
+});
+
+test('34. dropping onto No project removes chats from their projects', async ({ page }) => {
+  await nav(page, PROJECT.private).click();
+  const id = await page.locator('.row').first().getAttribute('data-id');
+  await row(page, id).dragTo(nav(page, 'none'));
+  await expect(body(page)).toContainText('1 chat removed from its project.');
+  expect(moveManys()[0].body).toEqual({ conversation_uuids: [id], project_uuid: null });
+  expect(mock.org(TEAM_ORG).chats.get(id).project_uuid).toBeNull();
+  await finishDialog(page);
+  await expect(row(page, id)).toHaveCount(0);
+});
+
+test('35. drops that would move nothing are refused', async ({ page }) => {
+  const free = projectless()[0].uuid;
+  const inPrivate = ordered(c => c.project_uuid === PROJECT.private)[0].uuid;
+  for (const [id, view] of [[free, 'all'], [free, 'starred'], [free, PROJECT.archived], [free, 'none'], [inPrivate, PROJECT.private]]) {
+    await row(page, id).dragTo(nav(page, view));
+    await expect(page.locator('#modal')).toBeHidden();
+    await expect(page.locator('.nav.drop, .row.dragging')).toHaveCount(0);
+  }
+  expect(mock.writes()).toEqual([]);
+});
