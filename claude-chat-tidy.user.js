@@ -1,0 +1,1347 @@
+// ==UserScript==
+// @name         Claude Chat Tidy
+// @namespace    claude-chat-tidy
+// @version      0.1.0
+// @description  Organize claude.ai chats in bulk: move them into projects, rename, export and delete.
+// @match        https://claude.ai/*
+// @grant        GM_registerMenuCommand
+// @inject-into  content
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+// Uses claude.ai's internal web API, the same calls the claude.ai web app makes.
+// It is unofficial and can change without notice; when a call fails, the
+// organizer stops and shows the error rather than guessing.
+
+(function () {
+  'use strict';
+
+  const PAGE_SIZE = 100;          // list endpoints page size (limit=100 is accepted)
+  const MOVE_BATCH = 20;          // chats per move_many call
+  const WRITE_GAP_MS = 400;       // pause between write calls
+  const READ_GAP_MS = 200;        // pause between conversation reads
+  const MAX_RETRIES = 5;          // for 429 / 503 answers
+  const MAX_WAIT_MS = 60000;
+  const PREVIEW_MESSAGES = 30;
+  const PREVIEW_CHARS = 1500;
+  const TOOL_RESULT_CHARS = 2000;
+  const CHAT_URL = 'https://claude.ai/chat/';
+
+  const S = {
+    orgs: [],
+    org: null,
+    chats: [],
+    projects: [],
+    loading: false,
+    busy: false,
+    view: 'all',          // 'all' | 'none' | 'starred' | a project uuid
+    query: '',
+    ageDays: 0,
+    sort: 'updated',
+    selected: new Set(),
+    anchor: null,         // last clicked chat, for shift-click ranges
+    visible: [],          // uuids in display order
+    previewId: null,
+    previewSeq: 0,
+  };
+
+  const SORTS = {
+    updated: (a, b) => b.updated_at.localeCompare(a.updated_at),
+    oldest: (a, b) => a.updated_at.localeCompare(b.updated_at),
+    created: (a, b) => b.created_at.localeCompare(a.created_at),
+    title: (a, b) => title(a).localeCompare(title(b)),
+  };
+
+  // The claude.ai calls this script makes, as the web app makes them.
+  const api = {
+    chat: (org, id) => request('GET', `/api/organizations/${org}/chat_conversations/${id}?tree=True&rendering_mode=messages`),
+    rename: (org, id, name) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { name }),
+    remove: (org, id) => request('DELETE', `/api/organizations/${org}/chat_conversations/${id}`),
+    move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
+    createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
+  };
+
+  class ApiError extends Error {
+    constructor(status, message) {
+      super(message);
+      this.status = status;
+      this.auth = status === 401 || status === 403;
+    }
+  }
+
+  let ui = null;          // element references, built on first open
+  let onWait = null;      // set while a bulk run is showing progress
+  let closeModal = null;  // set while a closable dialog is open
+
+  function main() {
+    const host = document.createElement('div');
+    host.id = 'claude-chat-tidy';
+    const attach = () => { if (!host.isConnected) (document.body || document.documentElement).appendChild(host); };
+    attach();
+    setInterval(attach, 3000); // claude.ai's page code may replace the body
+    const root = host.attachShadow({ mode: 'open' });
+    applyStyles(root, styles());
+    const launch = document.createElement('button');
+    launch.className = 'launch';
+    launch.type = 'button';
+    launch.textContent = 'Organize chats';
+    launch.title = 'Open Claude Chat Tidy (Alt+Shift+O)';
+    launch.addEventListener('click', open);
+    root.appendChild(launch);
+
+    function open() {
+      attach();
+      host.dataset.theme = isDark() ? 'dark' : 'light';
+      if (!ui) {
+        ui = buildApp(root);
+        start();
+      }
+      ui.app.hidden = false;
+      launch.hidden = true;
+      ui.q.focus();
+    }
+    function close() {
+      if (!ui || S.busy) return;
+      ui.app.hidden = true;
+      launch.hidden = false;
+    }
+    S.close = close;
+
+    if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Organize chats', open);
+    document.addEventListener('keydown', e => {
+      if (e.altKey && e.shiftKey && e.code === 'KeyO') {
+        e.preventDefault();
+        if (ui && !ui.app.hidden) close(); else open();
+      }
+    }, true);
+  }
+
+  // ---------------------------------------------------------------- startup
+
+  function start() {
+    guard(reload);
+  }
+
+  async function reload() {
+    begin();
+    if (!S.org) {
+      setStatus('Finding your account…');
+      await loadOrgs();
+    }
+    await loadAll();
+  }
+
+  async function loadOrgs() {
+    const cookieOrg = (document.cookie.match(/(?:^|; )lastActiveOrg=([^;]+)/) || [])[1];
+    const active = cookieOrg && decodeURIComponent(cookieOrg);
+    let orgs = [];
+    try {
+      const list = await request('GET', '/api/organizations');
+      if (!Array.isArray(list)) throw new ApiError(200, 'The account list came back in an unexpected shape.');
+      const all = list.filter(o => o && o.uuid);
+      const withChat = all.filter(o => Array.isArray(o.capabilities) && o.capabilities.includes('chat'));
+      orgs = (withChat.length ? withChat : all).map(o => ({ uuid: o.uuid, name: o.name || o.uuid }));
+    } catch (e) {
+      if (!active) throw e;
+    }
+    if (!orgs.length && active) orgs = [{ uuid: active, name: 'Current account' }];
+    if (!orgs.length) throw new Error('No claude.ai account found. Are you signed in?');
+    S.orgs = orgs;
+    S.org = (orgs.find(o => o.uuid === active) || orgs[0]).uuid;
+    ui.org.innerHTML = orgs.map(o => `<option value="${esc(o.uuid)}">${esc(o.name)}</option>`).join('');
+    ui.org.value = S.org;
+    ui.org.hidden = orgs.length < 2;
+  }
+
+  async function loadAll() {
+    hideBanner();
+    S.loading = true;
+    renderAll();
+    try {
+      setStatus('Loading projects…');
+      S.projects = await fetchProjects(S.org);
+      await loadChats();
+    } catch (e) {
+      setStatus('');
+      throw e;
+    } finally {
+      S.loading = false;
+      renderAll();
+    }
+  }
+
+  async function loadChats() {
+    S.chats = await fetchChats(S.org, n => setStatus(`Loading chats… ${n}`));
+    const ids = new Set(S.chats.map(c => c.uuid));
+    S.selected = new Set([...S.selected].filter(id => ids.has(id)));
+    if (S.previewId && !ids.has(S.previewId)) closePreview();
+    const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    setStatus(`${S.chats.length} chats · ${S.projects.length} projects · loaded ${time}`);
+  }
+
+  // ---------------------------------------------------------------- claude.ai API
+
+  async function fetchChats(org, progress) {
+    const out = [];
+    for (let offset = 0; offset < 100000;) {
+      const page = await request('GET', `/api/organizations/${org}/chat_conversations_v2?limit=${PAGE_SIZE}&offset=${offset}&archived=false`);
+      if (!page || !Array.isArray(page.data)) throw new ApiError(200, 'The chat list came back in an unexpected shape.');
+      for (const c of page.data) out.push(normalizeChat(c));
+      progress?.(out.length);
+      if (!page.has_more || page.data.length === 0) break;
+      offset += page.data.length;
+    }
+    return dedupe(out);
+  }
+
+  async function fetchProjects(org) {
+    const out = [];
+    for (let offset = 0; offset < 20000;) {
+      const page = await request('GET', `/api/organizations/${org}/projects?limit=${PAGE_SIZE}&offset=${offset}`);
+      if (!Array.isArray(page)) throw new ApiError(200, 'The project list came back in an unexpected shape.');
+      for (const p of page) out.push({ uuid: p.uuid, name: p.name || 'Untitled project', is_private: p.is_private, archived: !!p.archived_at });
+      if (page.length < PAGE_SIZE) break;
+      offset += page.length;
+    }
+    return dedupe(out);
+  }
+
+  async function request(method, path, body) {
+    for (let attempt = 0; ; attempt++) {
+      let res;
+      try {
+        const headers = { accept: 'application/json', 'anthropic-client-platform': 'web_claude_ai' };
+        if (body !== undefined) headers['content-type'] = 'application/json';
+        res = await fetch(path, { method, credentials: 'include', headers, body: body === undefined ? undefined : JSON.stringify(body) });
+      } catch (e) {
+        throw new ApiError(0, `Couldn't reach claude.ai (${e.message}).`);
+      }
+      if ((res.status === 429 || res.status === 503) && attempt < MAX_RETRIES) {
+        const asked = Number(res.headers.get('retry-after')) * 1000;
+        const ms = Math.min(asked > 0 ? asked : 2000 * 2 ** attempt, MAX_WAIT_MS);
+        onWait?.(ms);
+        await sleep(ms);
+        continue;
+      }
+      if (!res.ok) throw new ApiError(res.status, await failureText(res));
+      const text = await res.text();
+      if (!text) return null;
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new ApiError(res.status, `claude.ai sent a response that isn't JSON (${method} ${path.split('?')[0]}).`);
+      }
+    }
+  }
+
+  async function failureText(res) {
+    let detail = res.statusText || '';
+    try {
+      const j = JSON.parse(await res.text());
+      detail = j?.error?.message || j?.message || detail;
+    } catch { /* not JSON: keep the status text */ }
+    if (res.status === 401 || res.status === 403) {
+      return `claude.ai refused the request (${res.status}${detail ? ': ' + detail : ''}). Reload claude.ai and make sure you're signed in.`;
+    }
+    return `claude.ai answered ${res.status}${detail ? ': ' + detail : ''}.`;
+  }
+
+  function normalizeChat(c) {
+    return {
+      uuid: c.uuid,
+      name: c.name || '',
+      created_at: c.created_at || '',
+      updated_at: c.updated_at || c.created_at || '',
+      project_uuid: c.project_uuid || c.project?.uuid || null,
+      project_name: c.project?.name || '',
+      is_starred: !!c.is_starred,
+      model: c.model || '',
+    };
+  }
+
+  // ---------------------------------------------------------------- app shell
+
+  function buildApp(root) {
+    const app = document.createElement('div');
+    app.className = 'app';
+    app.hidden = true;
+    app.innerHTML = `
+      <header>
+        <strong class="brand">Chat Tidy</strong>
+        <select id="org" aria-label="Account" hidden></select>
+        <span id="status" class="muted"></span>
+        <span class="grow"></span>
+        <button type="button" id="reload">Reload</button>
+        <button type="button" id="close" aria-label="Close" title="Close (Esc)">✕</button>
+      </header>
+      <div id="banner" class="banner" role="alert" hidden></div>
+      <div class="body">
+        <nav id="side" aria-label="Projects"></nav>
+        <section class="main">
+          <div class="tools">
+            <input id="q" type="search" placeholder="Search titles   ( / )" aria-label="Search titles">
+            <select id="age" aria-label="Last used">
+              <option value="0">Any time</option>
+              <option value="30">Not used in 30 days</option>
+              <option value="90">Not used in 90 days</option>
+              <option value="180">Not used in 6 months</option>
+              <option value="365">Not used in a year</option>
+            </select>
+            <select id="sort" aria-label="Sort">
+              <option value="updated">Recently used</option>
+              <option value="oldest">Least recently used</option>
+              <option value="created">Newest</option>
+              <option value="title">Title</option>
+            </select>
+          </div>
+          <div class="selbar">
+            <label class="all"><input type="checkbox" id="all"> <span id="allLabel">Select all</span></label>
+            <span id="count" class="muted"></span>
+            <span class="grow"></span>
+            <button type="button" data-act="move">Move to project</button>
+            <button type="button" data-act="unproject">Remove from project</button>
+            <button type="button" data-act="rename">Rename</button>
+            <button type="button" data-act="export">Export</button>
+            <button type="button" data-act="delete" class="danger-outline">Delete</button>
+            <button type="button" data-act="clear">Clear</button>
+          </div>
+          <div id="list"></div>
+        </section>
+        <aside id="preview" hidden></aside>
+      </div>
+      <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>`;
+    root.appendChild(app);
+    const $ = id => app.querySelector('#' + id);
+    const refs = {
+      app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), q: $('q'), age: $('age'),
+      sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
+      preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'),
+    };
+
+    $('close').addEventListener('click', () => S.close());
+    refs.reload.addEventListener('click', () => guard(reload));
+    refs.org.addEventListener('change', () => {
+      S.org = refs.org.value;
+      S.selected.clear();
+      S.view = 'all';
+      closePreview();
+      guard(reload);
+    });
+    refs.q.addEventListener('input', () => { S.query = refs.q.value; renderList(); });
+    refs.age.addEventListener('change', () => { S.ageDays = Number(refs.age.value); renderList(); });
+    refs.sort.addEventListener('change', () => { S.sort = refs.sort.value; renderList(); });
+    refs.all.addEventListener('change', () => {
+      for (const id of S.visible) refs.all.checked ? S.selected.add(id) : S.selected.delete(id);
+      renderSelection();
+    });
+    refs.side.addEventListener('click', e => {
+      const act = e.target.closest('[data-act]');
+      if (act) return void action(act.dataset.act);
+      const nav = e.target.closest('[data-view]');
+      if (!nav) return;
+      S.view = nav.dataset.view;
+      renderSide();
+      renderList();
+    });
+    app.querySelector('.selbar').addEventListener('click', e => {
+      const btn = e.target.closest('button[data-act]');
+      if (btn && !btn.disabled) action(btn.dataset.act);
+    });
+    refs.list.addEventListener('click', onListClick);
+    refs.preview.addEventListener('click', e => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      if (btn.dataset.act === 'close-preview') closePreview();
+      else if (btn.dataset.act === 'rename-preview') guard(() => renameOne(chatById(S.previewId)));
+    });
+    app.addEventListener('keydown', e => {
+      e.stopPropagation(); // keep claude.ai's own shortcuts from reacting while the organizer is open
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!refs.modal.hidden) closeModal?.();
+        else if (!refs.preview.hidden) closePreview();
+        else S.close();
+      } else if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
+        e.preventDefault();
+        refs.q.focus();
+      }
+    });
+    return refs;
+  }
+
+  function onListClick(e) {
+    const row = e.target.closest('.row');
+    if (!row) return;
+    const id = row.dataset.id;
+    if (e.target.matches('input[type=checkbox]')) return toggle(id, e.target.checked, e.shiftKey);
+    if (e.target.closest('a')) return; // the open-in-new-tab link
+    if (e.ctrlKey || e.metaKey) return toggle(id, !S.selected.has(id), false);
+    if (e.shiftKey) return toggle(id, true, true);
+    openPreview(id);
+  }
+
+  function toggle(id, on, range) {
+    if (range && S.anchor && S.visible.includes(S.anchor)) {
+      const a = S.visible.indexOf(S.anchor);
+      const b = S.visible.indexOf(id);
+      assert(b >= 0, 'clicked chat must be visible');
+      for (const x of S.visible.slice(Math.min(a, b), Math.max(a, b) + 1)) on ? S.selected.add(x) : S.selected.delete(x);
+    } else {
+      on ? S.selected.add(id) : S.selected.delete(id);
+    }
+    S.anchor = id;
+    renderSelection();
+  }
+
+  // ---------------------------------------------------------------- rendering
+
+  function renderAll() {
+    renderSide();
+    renderList();
+  }
+
+  function renderSide() {
+    const counts = new Map();
+    let none = 0;
+    let starred = 0;
+    for (const c of S.chats) {
+      if (c.project_uuid) counts.set(c.project_uuid, (counts.get(c.project_uuid) || 0) + 1);
+      else none++;
+      if (c.is_starred) starred++;
+    }
+    const item = (view, label, n, tags = '') =>
+      `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}<span class="nc">${n}</span></button>`;
+    const projects = [...S.projects].sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
+    ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('starred', 'Starred', starred)
+      + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
+      + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('');
+  }
+
+  function projectTags(p) {
+    return (p.is_private === false ? '<span class="tag shared">Shared</span>' : '') + (p.archived ? '<span class="tag">Archived</span>' : '');
+  }
+
+  function renderList() {
+    const q = S.query.trim().toLowerCase();
+    const cutoff = S.ageDays ? Date.now() - S.ageDays * 864e5 : 0;
+    let rows = S.chats.filter(c => {
+      if (S.view === 'none') return !c.project_uuid;
+      if (S.view === 'starred') return c.is_starred;
+      if (S.view !== 'all') return c.project_uuid === S.view;
+      return true;
+    });
+    if (q) rows = rows.filter(c => title(c).toLowerCase().includes(q));
+    if (cutoff) rows = rows.filter(c => Date.parse(c.updated_at) < cutoff);
+    const sorter = SORTS[S.sort];
+    assert(sorter, `unknown sort ${S.sort}`);
+    rows.sort(sorter);
+    S.visible = rows.map(c => c.uuid);
+    ui.list.innerHTML = rows.length
+      ? rows.map(rowHtml).join('')
+      : `<p class="empty">${S.loading ? 'Loading…' : 'No chats match.'}</p>`;
+    renderSelection();
+  }
+
+  function rowHtml(c) {
+    const t = title(c);
+    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : '';
+    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}">`
+      + `<input type="checkbox" aria-label="Select ${esc(t)}">`
+      + `<div class="cell"><div class="t">${c.is_starred ? '<span class="star" title="Starred">★</span>' : ''}${esc(t)}</div>`
+      + `<div class="m">${project}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
+      + `<a class="open" href="/chat/${esc(c.uuid)}" target="_blank" rel="noopener" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
+  }
+
+  function renderSelection() {
+    for (const row of ui.list.querySelectorAll('.row')) {
+      const on = S.selected.has(row.dataset.id);
+      row.classList.toggle('sel', on);
+      row.firstElementChild.checked = on;
+    }
+    const n = S.selected.size;
+    const shownSelected = S.visible.filter(id => S.selected.has(id)).length;
+    ui.all.checked = S.visible.length > 0 && shownSelected === S.visible.length;
+    ui.all.indeterminate = shownSelected > 0 && shownSelected < S.visible.length;
+    ui.allLabel.textContent = `Select all ${S.visible.length} shown`;
+    const hidden = n - shownSelected;
+    ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
+    const anyInProject = n > 0 && [...S.selected].some(id => chatById(id)?.project_uuid);
+    const enabled = {
+      move: n > 0, unproject: anyInProject, rename: n === 1, export: n > 0, delete: n > 0, clear: n > 0,
+    };
+    for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
+    ui.all.disabled = S.busy;
+    ui.reload.disabled = S.busy;
+    ui.org.disabled = S.busy;
+  }
+
+  function setStatus(text) {
+    if (ui) ui.status.textContent = text;
+  }
+
+  function showBanner(text) {
+    ui.banner.textContent = text;
+    ui.banner.hidden = false;
+  }
+
+  function hideBanner() {
+    ui.banner.hidden = true;
+  }
+
+  // ---------------------------------------------------------------- preview
+
+  async function openPreview(id) {
+    const c = chatById(id);
+    assert(c, 'previewed chat must be loaded');
+    S.previewId = id;
+    const seq = ++S.previewSeq;
+    for (const row of ui.list.querySelectorAll('.row')) row.classList.toggle('cur', row.dataset.id === id);
+    ui.preview.hidden = false;
+    ui.preview.innerHTML = previewHead(c) + '<p class="muted">Loading…</p>';
+    try {
+      const conv = await api.chat(S.org, id);
+      if (seq !== S.previewSeq) return;
+      const msgs = currentBranch(conv);
+      ui.preview.innerHTML = previewHead(c, msgs.length)
+        + msgs.slice(0, PREVIEW_MESSAGES).map(m => `<div class="msg ${m.sender === 'human' ? 'you' : 'claude'}">`
+          + `<div class="who">${m.sender === 'human' ? 'You' : 'Claude'}${m.created_at ? ' · ' + esc(fmtStamp(m.created_at)) : ''}</div>`
+          + `<div class="txt">${esc(clip(messageMarkdown(m), PREVIEW_CHARS)) || '<span class="muted">(empty)</span>'}</div></div>`).join('')
+        + (msgs.length > PREVIEW_MESSAGES ? `<p class="muted">${msgs.length - PREVIEW_MESSAGES} more messages. Open the chat to read them.</p>` : '');
+    } catch (e) {
+      if (seq !== S.previewSeq) return;
+      ui.preview.innerHTML = previewHead(c) + `<p class="err">${esc(e.message)}</p>`;
+    }
+  }
+
+  function previewHead(c, count) {
+    const meta = [
+      c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
+      `Started ${fmtDate(c.created_at)}`,
+      `Last used ${fmtDate(c.updated_at)}`,
+      count === undefined ? '' : `${count} message${count === 1 ? '' : 's'}`,
+    ].filter(Boolean);
+    return `<div class="phead"><h2>${esc(title(c))}</h2><div class="pbtns">`
+      + `<a class="btn" href="/chat/${esc(c.uuid)}" target="_blank" rel="noopener">Open ↗</a>`
+      + `<button type="button" data-act="rename-preview">Rename</button>`
+      + `<button type="button" data-act="close-preview" aria-label="Close preview">✕</button></div></div>`
+      + `<p class="muted pmeta">${meta.map(esc).join(' · ')}</p>`;
+  }
+
+  function closePreview() {
+    S.previewId = null;
+    S.previewSeq++;
+    if (!ui) return;
+    ui.preview.hidden = true;
+    ui.preview.innerHTML = '';
+    for (const row of ui.list.querySelectorAll('.row.cur')) row.classList.remove('cur');
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  function action(act) {
+    const chats = S.chats.filter(c => S.selected.has(c.uuid));
+    switch (act) {
+      case 'move': return guard(() => moveChats(chats));
+      case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
+      case 'rename': return guard(() => renameOne(chats[0]));
+      case 'export': return guard(() => exportChats(chats));
+      case 'delete': return guard(() => deleteChats(chats));
+      case 'clear': S.selected.clear(); return renderSelection();
+      case 'newproject': return guard(() => newProject());
+      default: assert(false, `unknown action ${act}`);
+    }
+  }
+
+  // Runs one user action at a time and reports unexpected errors in the banner.
+  async function guard(fn) {
+    if (S.busy) return;
+    try {
+      await fn();
+    } catch (e) {
+      showBanner(e.message);
+    } finally {
+      S.busy = false;
+      if (ui) renderSelection();
+    }
+  }
+
+  function begin() {
+    S.busy = true;
+    renderSelection();
+  }
+
+  async function moveChats(chats) {
+    assert(chats.length > 0, 'move needs a selection');
+    const choice = await showDialog({
+      title: `Move ${plural(chats.length, 'chat')} to a project`,
+      html: movePickerHtml(),
+      confirmLabel: 'Move',
+      wire: wireMovePicker,
+    });
+    if (!choice) return;
+    begin();
+    let target = S.projects.find(p => p.uuid === choice.target);
+    if (choice.target === '__new') {
+      const created = await api.createProject(S.org, choice.name, choice.isPrivate);
+      if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
+      target = { uuid: created.uuid, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate, archived: false };
+      S.projects.push(target);
+      renderSide();
+    }
+    assert(target, 'move target must exist');
+    const todo = chats.filter(c => c.project_uuid !== target.uuid);
+    await runMove(todo, target, chats.length - todo.length);
+  }
+
+  async function unprojectChats(chats) {
+    assert(chats.length > 0, 'remove-from-project needs chats in projects');
+    const ok = await showDialog({
+      title: `Remove ${plural(chats.length, 'chat')} from ${chats.length === 1 ? 'its project' : 'their projects'}`,
+      html: `<p>They stay in your chat list, under “No project”.</p>${titleList(chats)}`,
+      confirmLabel: 'Remove from project',
+    });
+    if (!ok) return;
+    begin();
+    await runMove(chats, null, 0);
+  }
+
+  // Moves chats with move_many (target null = no project), then re-reads the
+  // chat list and reports any chat that didn't end up where it was sent.
+  async function runMove(chats, target, alreadyThere) {
+    const targetId = target ? target.uuid : null;
+    const where = target ? `“${target.name}”` : 'no project';
+    if (!chats.length) {
+      await progressDialog('Nothing to move', 0).finish(`<p>All selected chats are already in ${esc(where)}.</p>`);
+      return;
+    }
+    const steps = chunk(chats, MOVE_BATCH);
+    const run = await runSteps({
+      title: target ? `Moving to ${target.name}` : 'Removing from projects',
+      steps,
+      size: s => s.length,
+      label: s => plural(s.length, 'chat'),
+      gap: WRITE_GAP_MS,
+      work: async batch => {
+        const res = await api.move(S.org, batch.map(c => c.uuid), targetId);
+        const failed = Array.isArray(res?.failed) ? res.failed.map(x => (typeof x === 'string' ? x : x?.uuid)).filter(Boolean) : [];
+        if (failed.length === batch.length) throw new Error(`claude.ai refused to move ${plural(failed.length, 'chat')}.`);
+        return res;
+      },
+    });
+    run.ui.note('Checking the result with claude.ai…');
+    await loadChats();
+    renderAll();
+    const sent = run.ok.flatMap(r => r.step);
+    const wrong = sent.filter(c => {
+      const now = chatById(c.uuid);
+      return now && (now.project_uuid || null) !== targetId;
+    });
+    const movedCount = sent.length - wrong.length;
+    for (const c of sent) if (!wrong.includes(c)) S.selected.delete(c.uuid);
+    renderSelection();
+    await run.ui.finish(summaryHtml([
+      `${plural(movedCount, 'chat')} ${target ? 'moved to' : 'now in'} ${esc(where)}.`,
+      alreadyThere ? `${plural(alreadyThere, 'chat')} ${alreadyThere === 1 ? 'was' : 'were'} already there.` : '',
+    ], run, wrong.length ? `${plural(wrong.length, 'chat')} didn't move, according to claude.ai's list:` : '', wrong));
+  }
+
+  async function renameOne(c) {
+    assert(c, 'rename needs a chat');
+    const name = await showDialog({
+      title: 'Rename chat',
+      html: `<input class="full" data-f="name" maxlength="500" value="${esc(c.name)}" autofocus aria-label="New name">`,
+      confirmLabel: 'Rename',
+      wire: (d, ok) => {
+        const input = d.querySelector('[data-f=name]');
+        const check = () => { ok.disabled = !input.value.trim(); };
+        input.addEventListener('input', check);
+        input.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) ok.click(); });
+        input.select();
+        check();
+        return () => input.value.trim() || null;
+      },
+    });
+    if (!name || name === c.name) return;
+    begin();
+    await api.rename(S.org, c.uuid, name);
+    c.name = name;
+    renderList();
+    if (S.previewId === c.uuid) openPreview(c.uuid);
+  }
+
+  async function newProject() {
+    const choice = await showDialog({
+      title: 'New project',
+      html: `<input class="full" data-f="name" maxlength="200" placeholder="Project name" autofocus aria-label="Project name">
+        <label class="check"><input type="checkbox" data-f="private" checked> Private (only you can see it)</label>`,
+      confirmLabel: 'Create',
+      wire: (d, ok) => {
+        const input = d.querySelector('[data-f=name]');
+        const check = () => { ok.disabled = !input.value.trim(); };
+        input.addEventListener('input', check);
+        check();
+        return () => ({ name: input.value.trim(), isPrivate: d.querySelector('[data-f=private]').checked });
+      },
+    });
+    if (!choice) return;
+    begin();
+    const created = await api.createProject(S.org, choice.name, choice.isPrivate);
+    if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
+    S.projects.push({ uuid: created.uuid, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate, archived: false });
+    renderSide();
+  }
+
+  async function exportChats(chats) {
+    assert(chats.length > 0, 'export needs a selection');
+    const format = await showDialog({
+      title: `Export ${plural(chats.length, 'chat')}`,
+      html: `<p>Downloads one .zip file.</p>
+        <label class="check"><input type="radio" name="fmt" value="both" checked> Markdown and JSON</label>
+        <label class="check"><input type="radio" name="fmt" value="md"> Markdown only (easy to read)</label>
+        <label class="check"><input type="radio" name="fmt" value="json"> JSON only (everything claude.ai returns)</label>`,
+      confirmLabel: 'Export',
+      wire: d => () => d.querySelector('input[name=fmt]:checked').value,
+    });
+    if (!format) return;
+    begin();
+    const run = await fetchConversations(chats, `Exporting ${plural(chats.length, 'chat')}`);
+    if (run.ok.length) download(buildZip(run.ok, format, run.failed), `claude-chats-${fileStamp()}.zip`);
+    await run.ui.finish(summaryHtml([
+      run.ok.length ? `Exported ${plural(run.ok.length, 'chat')}. Check your downloads.` : 'Nothing was exported.',
+    ], run));
+  }
+
+  async function deleteChats(chats) {
+    assert(chats.length > 0, 'delete needs a selection');
+    const choice = await showDialog({
+      title: `Delete ${plural(chats.length, 'chat')}?`,
+      html: `<p>Deleted chats can't be recovered from claude.ai.</p>${titleList(chats)}
+        <label class="check"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON). Chats that can't be backed up aren't deleted.</label>`,
+      confirmLabel: `Delete ${plural(chats.length, 'chat')}`,
+      danger: true,
+      wire: d => () => ({ backup: d.querySelector('[data-f=backup]').checked }),
+    });
+    if (!choice) return;
+    begin();
+    let toDelete = chats;
+    const notes = [];
+    if (choice.backup) {
+      const backup = await fetchConversations(chats, `Backing up ${plural(chats.length, 'chat')}`);
+      if (backup.cancelled || backup.stopReason) {
+        await backup.ui.finish(summaryHtml(['Nothing was deleted.'], backup));
+        return;
+      }
+      if (backup.ok.length) download(buildZip(backup.ok, 'both', backup.failed), `claude-chats-backup-${fileStamp()}.zip`);
+      const saved = new Set(backup.ok.map(r => r.step.uuid));
+      toDelete = chats.filter(c => saved.has(c.uuid));
+      notes.push(`Backup of ${plural(toDelete.length, 'chat')} downloaded.`);
+      if (backup.failed.length) notes.push(`${plural(backup.failed.length, 'chat')} couldn't be backed up, so ${backup.failed.length === 1 ? 'it was' : 'they were'} left alone.`);
+    }
+    const run = await runSteps({
+      title: `Deleting ${plural(toDelete.length, 'chat')}`,
+      steps: toDelete,
+      label: c => title(c),
+      gap: WRITE_GAP_MS,
+      work: async c => {
+        try {
+          await api.remove(S.org, c.uuid);
+        } catch (e) {
+          if (e.status !== 404) throw e; // already gone counts as deleted
+        }
+      },
+    });
+    run.ui.note('Checking the result with claude.ai…');
+    await loadChats();
+    renderAll();
+    const attempted = run.ok.map(r => r.step);
+    const still = attempted.filter(c => chatById(c.uuid));
+    for (const c of attempted) S.selected.delete(c.uuid);
+    renderSelection();
+    await run.ui.finish(summaryHtml([
+      `${plural(attempted.length - still.length, 'chat')} deleted.`,
+      ...notes,
+    ], run, still.length ? `${plural(still.length, 'chat')} still show in claude.ai's list:` : '', still));
+  }
+
+  // Reads full conversations one at a time for export or backup.
+  function fetchConversations(chats, heading) {
+    return runSteps({
+      title: heading,
+      steps: chats,
+      label: c => title(c),
+      gap: READ_GAP_MS,
+      work: async c => {
+        const conv = await api.chat(S.org, c.uuid);
+        if (!conv || !Array.isArray(conv.chat_messages)) throw new Error('The chat came back in an unexpected shape.');
+        return conv;
+      },
+    });
+  }
+
+  // Runs steps one at a time behind a progress dialog. Stops on Stop, on a
+  // signed-out answer, or after 3 failures in a row. Returns the dialog so the
+  // caller can show its own summary in it.
+  async function runSteps({ title: heading, steps, size = () => 1, label, gap, work }) {
+    assert(Array.isArray(steps), 'steps must be an array');
+    const total = steps.reduce((n, s) => n + size(s), 0);
+    const prog = progressDialog(heading, total);
+    const run = { ok: [], failed: [], cancelled: false, stopReason: '', ui: prog };
+    let done = 0;
+    let streak = 0;
+    onWait = ms => prog.note(`claude.ai asked to slow down. Waiting ${Math.ceil(ms / 1000)} s…`);
+    try {
+      for (const step of steps) {
+        if (prog.cancelled()) { run.cancelled = true; break; }
+        prog.set(done, label(step));
+        try {
+          const result = await work(step);
+          run.ok.push({ step, result });
+          streak = 0;
+        } catch (e) {
+          run.failed.push({ step, error: e });
+          prog.log(`${label(step)}: ${e.message}`);
+          if (e.auth) { run.stopReason = e.message; break; }
+          if (++streak >= 3) { run.stopReason = 'Stopped after 3 failures in a row.'; break; }
+        }
+        done += size(step);
+        prog.set(done, '');
+        prog.note('');
+        if (gap && step !== steps[steps.length - 1]) await sleep(gap);
+      }
+    } finally {
+      onWait = null;
+    }
+    return run;
+  }
+
+  function summaryHtml(lines, run, problemHeading = '', problemChats = []) {
+    const parts = lines.filter(Boolean).map(l => `<p>${l}</p>`);
+    if (run.cancelled) parts.push('<p class="warn">Stopped before finishing. Nothing after that point was changed.</p>');
+    if (run.stopReason) parts.push(`<p class="warn">${esc(run.stopReason)}</p>`);
+    if (run.failed.length) {
+      parts.push(`<p class="err">${plural(run.failed.length, 'step')} failed:</p><ul class="titles">${run.failed.map(f => `<li>${esc(stepLabel(f.step))}: ${esc(f.error.message)}</li>`).join('')}</ul>`);
+    }
+    if (problemChats.length) parts.push(`<p class="err">${esc(problemHeading)}</p>${titleList(problemChats)}`);
+    return parts.join('');
+  }
+
+  function stepLabel(step) {
+    return Array.isArray(step) ? plural(step.length, 'chat') : title(step);
+  }
+
+  // ---------------------------------------------------------------- dialogs
+
+  function showDialog({ title: heading, html, confirmLabel, danger = false, wire }) {
+    return new Promise(resolve => {
+      const d = ui.dialog;
+      d.innerHTML = `<h2>${esc(heading)}</h2><div class="dbody">${html}</div>`
+        + `<div class="dfoot"><button type="button" data-d="cancel">Cancel</button>`
+        + `<button type="button" data-d="ok" class="${danger ? 'danger' : 'primary'}">${esc(confirmLabel)}</button></div>`;
+      ui.modal.hidden = false;
+      const ok = d.querySelector('[data-d=ok]');
+      const finish = value => {
+        closeModal = null;
+        ui.modal.hidden = true;
+        d.innerHTML = '';
+        resolve(value);
+      };
+      closeModal = () => finish(null);
+      d.querySelector('[data-d=cancel]').addEventListener('click', () => finish(null));
+      const getValue = wire ? wire(d, ok) : null;
+      ok.addEventListener('click', () => {
+        if (ok.disabled) return;
+        const value = getValue ? getValue() : true;
+        if (value !== null && value !== undefined) finish(value);
+      });
+      (d.querySelector('[autofocus]') || ok).focus();
+    });
+  }
+
+  function progressDialog(heading, total) {
+    const d = ui.dialog;
+    closeModal = null; // Esc does nothing while work is running; use Stop
+    d.innerHTML = `<h2>${esc(heading)}</h2><div class="bar"><div></div></div><p class="ptext"></p>`
+      + `<p class="pnote muted"></p><ul class="plog titles" hidden></ul>`
+      + `<div class="dfoot"><button type="button" data-p="stop">Stop</button></div>`;
+    ui.modal.hidden = false;
+    const bar = d.querySelector('.bar > div');
+    const text = d.querySelector('.ptext');
+    const note = d.querySelector('.pnote');
+    const log = d.querySelector('.plog');
+    const stop = d.querySelector('[data-p=stop]');
+    let cancelled = false;
+    stop.addEventListener('click', () => {
+      cancelled = true;
+      stop.disabled = true;
+      stop.textContent = 'Stopping after this step…';
+    });
+    stop.focus();
+    return {
+      cancelled: () => cancelled,
+      set(done, current) {
+        bar.style.width = `${total ? Math.round((done / total) * 100) : 100}%`;
+        text.textContent = `${done} of ${total}${current ? ` · ${current}` : ''}`;
+      },
+      note(t) { note.textContent = t; },
+      log(t) {
+        log.hidden = false;
+        const li = document.createElement('li');
+        li.textContent = t;
+        log.appendChild(li);
+      },
+      finish(html) {
+        return new Promise(resolve => {
+          d.innerHTML = `<h2>${esc(heading)}</h2><div class="dbody">${html}</div><div class="dfoot"><button type="button" class="primary" data-p="done">Done</button></div>`;
+          const done = () => {
+            closeModal = null;
+            ui.modal.hidden = true;
+            d.innerHTML = '';
+            resolve();
+          };
+          closeModal = done;
+          const btn = d.querySelector('[data-p=done]');
+          btn.addEventListener('click', done);
+          btn.focus();
+        });
+      },
+    };
+  }
+
+  function movePickerHtml() {
+    const projects = S.projects.filter(p => !p.archived).sort((a, b) => a.name.localeCompare(b.name));
+    return `<input type="search" class="full" data-f="find" placeholder="Find a project" autofocus aria-label="Find a project">
+      <div class="plist">${projects.map(p => `<label class="pick" data-name="${esc(p.name.toLowerCase())}">`
+        + `<input type="radio" name="target" value="${esc(p.uuid)}"><span class="pn">${esc(p.name)}</span>`
+        + `${p.is_private === false ? '<span class="tag shared">Shared</span>' : p.is_private === true ? '<span class="tag">Private</span>' : ''}</label>`).join('')}
+        <label class="pick" data-name=""><input type="radio" name="target" value="__new"><span class="pn">New project…</span></label></div>
+      <div class="newp" hidden>
+        <input class="full" data-f="newname" maxlength="200" placeholder="Project name" aria-label="New project name">
+        <label class="check"><input type="checkbox" data-f="newprivate" checked> Private (only you can see it)</label>
+      </div>
+      <p class="warn" data-f="sharedwarn" hidden>This project is shared with others in your organization. They may be able to see chats you move into it.</p>`;
+  }
+
+  function wireMovePicker(d, ok) {
+    const find = d.querySelector('[data-f=find]');
+    const newp = d.querySelector('.newp');
+    const newName = d.querySelector('[data-f=newname]');
+    const newPrivate = d.querySelector('[data-f=newprivate]');
+    const warn = d.querySelector('[data-f=sharedwarn]');
+    const selected = () => d.querySelector('input[name=target]:checked')?.value;
+    const update = () => {
+      const target = selected();
+      const isNew = target === '__new';
+      newp.hidden = !isNew;
+      const shared = isNew ? !newPrivate.checked : S.projects.find(p => p.uuid === target)?.is_private === false;
+      warn.hidden = !shared;
+      ok.textContent = shared ? 'Move to shared project' : 'Move';
+      ok.disabled = !target || (isNew && !newName.value.trim());
+    };
+    find.addEventListener('input', () => {
+      const q = find.value.trim().toLowerCase();
+      for (const label of d.querySelectorAll('.pick')) label.hidden = !!q && !label.dataset.name.includes(q) && label.dataset.name !== '';
+    });
+    d.addEventListener('change', update);
+    newName.addEventListener('input', update);
+    update();
+    return () => {
+      const target = selected();
+      if (!target) return null;
+      return target === '__new'
+        ? { target, name: newName.value.trim(), isPrivate: newPrivate.checked }
+        : { target };
+    };
+  }
+
+  function titleList(chats) {
+    return `<ul class="titles">${chats.map(c => `<li>${esc(title(c))}${c.project_uuid ? ` <span class="muted">· ${esc(projectName(c))}</span>` : ''}</li>`).join('')}</ul>`;
+  }
+
+  // ---------------------------------------------------------------- export
+
+  // conversations: [{ step: chat, result: conversation }]
+  function buildZip(conversations, format, failed = []) {
+    assert(['md', 'json', 'both'].includes(format), `unknown export format ${format}`);
+    const files = [];
+    for (const { step: chat, result: conv } of conversations) {
+      const base = fileBase(chat);
+      if (format !== 'json') files.push({ name: (format === 'both' ? 'markdown/' : '') + base + '.md', data: conversationMarkdown(conv, chat) });
+      if (format !== 'md') files.push({ name: (format === 'both' ? 'json/' : '') + base + '.json', data: JSON.stringify(conv, null, 2) });
+    }
+    if (failed.length) {
+      files.push({ name: 'not-exported.txt', data: failed.map(f => `${stepLabel(f.step)}\t${f.step.uuid || ''}\t${f.error.message}`).join('\n') + '\n' });
+    }
+    return makeZip(files);
+  }
+
+  function conversationMarkdown(conv, chat) {
+    const lines = [`# ${conv.name || title(chat)}`, ''];
+    const meta = [
+      ['Link', CHAT_URL + conv.uuid],
+      ['Project', chat.project_uuid ? projectName(chat) : ''],
+      ['Started', fmtStamp(conv.created_at)],
+      ['Last used', fmtStamp(conv.updated_at)],
+      ['Model', conv.model],
+    ];
+    for (const [k, v] of meta) if (v) lines.push(`- ${k}: ${v}`);
+    lines.push('', '---', '');
+    for (const m of currentBranch(conv)) {
+      lines.push(`### ${m.sender === 'human' ? 'You' : 'Claude'}${m.created_at ? ' · ' + fmtStamp(m.created_at) : ''}`, '');
+      lines.push(messageMarkdown(m) || '_(empty)_', '');
+    }
+    return lines.join('\n');
+  }
+
+  // The messages on the chat's current branch (edits and retries create
+  // branches). Falls back to the order claude.ai sent if there's no tree.
+  function currentBranch(conv) {
+    const msgs = Array.isArray(conv?.chat_messages) ? conv.chat_messages : [];
+    const byId = new Map(msgs.map(m => [m.uuid, m]));
+    const leaf = byId.get(conv?.current_leaf_message_uuid);
+    if (leaf && msgs.some(m => m.parent_message_uuid)) {
+      const chain = [];
+      const seen = new Set();
+      for (let m = leaf; m && !seen.has(m.uuid); m = byId.get(m.parent_message_uuid)) {
+        seen.add(m.uuid);
+        chain.push(m);
+      }
+      return chain.reverse();
+    }
+    return [...msgs].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  }
+
+  function messageMarkdown(m) {
+    const blocks = Array.isArray(m.content) && m.content.length ? m.content : m.text ? [{ type: 'text', text: m.text }] : [];
+    const parts = [];
+    for (const b of blocks) {
+      if (b.type === 'text') {
+        if (b.text) parts.push(b.text);
+      } else if (b.type === 'thinking') {
+        if (b.thinking) parts.push(`<details><summary>Thinking</summary>\n\n${b.thinking}\n\n</details>`);
+      } else if (b.type === 'tool_use') {
+        const input = b.input || {};
+        parts.push(typeof input.content === 'string'
+          ? `**${input.title || b.name || 'Tool output'}**\n\n${fence(input.content, input.language || '')}`
+          : `Tool call: \`${b.name || 'tool'}\`\n\n${fence(JSON.stringify(input, null, 2), 'json')}`);
+      } else if (b.type === 'tool_result') {
+        const text = typeof b.content === 'string' ? b.content
+          : Array.isArray(b.content) ? b.content.map(x => (typeof x === 'string' ? x : x?.text || '')).filter(Boolean).join('\n') : '';
+        parts.push(`Tool result${b.name ? ` (${b.name})` : ''}:\n\n${fence(clip(text, TOOL_RESULT_CHARS))}`);
+      } else {
+        parts.push(`_[${b.type || 'unknown'} block not shown; see the JSON export]_`);
+      }
+    }
+    const files = new Set();
+    for (const list of [m.attachments, m.files, m.files_v2]) {
+      if (Array.isArray(list)) for (const f of list) if (f?.file_name) files.add(f.file_name);
+    }
+    if (files.size) parts.push(`Attached: ${[...files].join(', ')}`);
+    return parts.join('\n\n');
+  }
+
+  function fence(text, lang = '') {
+    const runs = String(text).match(/`+/g) || [];
+    const ticks = '`'.repeat(Math.max(2, ...runs.map(r => r.length)) + 1);
+    return `${ticks}${lang}\n${text}\n${ticks}`;
+  }
+
+  function fileBase(chat) {
+    const name = title(chat).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Untitled';
+    return `${(chat.created_at || '').slice(0, 10)} ${name} ${chat.uuid.slice(0, 8)}`.trim();
+  }
+
+  function download(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.hidden = true;
+    ui.app.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  // A minimal ZIP writer (stored, uncompressed), enough for text exports.
+  function makeZip(files) {
+    assert(files.length < 0xffff, 'too many files for a basic zip');
+    const enc = new TextEncoder();
+    const now = new Date();
+    const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name);
+      const data = typeof f.data === 'string' ? enc.encode(f.data) : f.data;
+      const crc = crc32(data);
+      const local = new DataView(new ArrayBuffer(30));
+      local.setUint32(0, 0x04034b50, true);
+      local.setUint16(4, 20, true);
+      local.setUint16(6, 0x0800, true); // names are UTF-8
+      local.setUint16(10, time, true);
+      local.setUint16(12, date, true);
+      local.setUint32(14, crc, true);
+      local.setUint32(18, data.length, true);
+      local.setUint32(22, data.length, true);
+      local.setUint16(26, name.length, true);
+      parts.push(new Uint8Array(local.buffer), name, data);
+      const cen = new DataView(new ArrayBuffer(46));
+      cen.setUint32(0, 0x02014b50, true);
+      cen.setUint16(4, 20, true);
+      cen.setUint16(6, 20, true);
+      cen.setUint16(8, 0x0800, true);
+      cen.setUint16(12, time, true);
+      cen.setUint16(14, date, true);
+      cen.setUint32(16, crc, true);
+      cen.setUint32(20, data.length, true);
+      cen.setUint32(24, data.length, true);
+      cen.setUint16(28, name.length, true);
+      cen.setUint32(42, offset, true);
+      central.push(new Uint8Array(cen.buffer), name);
+      offset += 30 + name.length + data.length;
+    }
+    assert(offset < 0xffffffff, 'export too large for a basic zip');
+    const centralSize = central.reduce((n, p) => n + p.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, files.length, true);
+    end.setUint16(10, files.length, true);
+    end.setUint32(12, centralSize, true);
+    end.setUint32(16, offset, true);
+    return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
+  }
+
+  function crc32(bytes) {
+    if (!crc32.table) {
+      crc32.table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crc32.table[n] = c >>> 0;
+      }
+    }
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = crc32.table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  function chatById(id) {
+    return S.chats.find(c => c.uuid === id);
+  }
+
+  function title(c) {
+    return c?.name || 'Untitled chat';
+  }
+
+  function projectName(c) {
+    return S.projects.find(p => p.uuid === c.project_uuid)?.name || c.project_name || 'Unknown project';
+  }
+
+  function plural(n, word) {
+    return `${n} ${word}${n === 1 ? '' : 's'}`;
+  }
+
+  function chunk(list, size) {
+    const out = [];
+    for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+    return out;
+  }
+
+  function dedupe(list) {
+    const seen = new Set();
+    return list.filter(x => x.uuid && !seen.has(x.uuid) && seen.add(x.uuid));
+  }
+
+  function clip(text, n) {
+    return text.length > n ? text.slice(0, n) + ' …' : text;
+  }
+
+  function fmtDate(iso) {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
+  function fmtStamp(iso) {
+    const d = new Date(iso);
+    if (!iso || Number.isNaN(d.getTime())) return '';
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function fileStamp() {
+    return fmtStamp(new Date().toISOString()).replace(' ', '-').replace(':', '');
+  }
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+  }
+
+  function sleep(ms) {
+    return new Promise(r => setTimeout(r, ms));
+  }
+
+  function isDark() {
+    const h = document.documentElement;
+    const mode = (h.dataset.mode || h.dataset.theme || '').toLowerCase();
+    if (h.classList.contains('dark') || mode === 'dark') return true;
+    if (h.classList.contains('light') || mode === 'light') return false;
+    return matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  // Constructed stylesheets are used where possible: page style policies
+  // don't apply to them. Falls back to a <style> element.
+  function applyStyles(root, css) {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      root.adoptedStyleSheets = [sheet];
+    } catch {
+      const style = document.createElement('style');
+      style.textContent = css;
+      root.appendChild(style);
+    }
+  }
+
+  function assert(cond, message) {
+    if (!cond) throw new Error(`Chat Tidy bug: ${message}`);
+  }
+
+  function styles() {
+    return `
+    :host { all: initial; }
+    [hidden] { display: none !important; }
+    .launch {
+      position: fixed; right: 16px; bottom: 16px; z-index: 2147483000;
+      font: 500 12px/1 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      padding: 8px 12px; border-radius: 999px; border: 1px solid rgba(0,0,0,.15);
+      background: #fff; color: #333; opacity: .55; cursor: pointer; box-shadow: 0 1px 4px rgba(0,0,0,.12);
+    }
+    :host([data-theme=dark]) .launch { background: #2b2926; color: #e8e4de; border-color: rgba(255,255,255,.15); }
+    .launch:hover, .launch:focus-visible { opacity: 1; }
+    .app {
+      --bg: #f7f6f3; --panel: #fff; --ink: #1f1e1c; --muted: #6b6862; --line: #e3e0da;
+      --acc: #b3532f; --acc-ink: #fff; --sel: #fbece5; --cur: #f1efeb; --danger: #c22b2b;
+      --warn-bg: #fff3e0; --warn-ink: #7a4100;
+      position: fixed; inset: 0; z-index: 2147483001; display: grid; grid-template-rows: auto auto minmax(0, 1fr);
+      background: var(--bg); color: var(--ink);
+      font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    :host([data-theme=dark]) .app {
+      --bg: #1c1b19; --panel: #252321; --ink: #ece9e4; --muted: #a29e97; --line: #3a3733;
+      --acc: #d9774f; --sel: #3d2b22; --cur: #2f2c29; --danger: #ef6b6b; --warn-bg: #3a2c16; --warn-ink: #f3c98b;
+    }
+    * { box-sizing: border-box; }
+    button, select, input { font: inherit; color: inherit; }
+    button, .btn {
+      border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 5px 12px;
+      min-height: 32px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover:not(:disabled), .btn:hover { border-color: var(--muted); }
+    button:disabled { opacity: .45; cursor: default; }
+    button.primary { background: var(--acc); border-color: var(--acc); color: var(--acc-ink); }
+    button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+    button.danger-outline { color: var(--danger); }
+    button.link { border: 0; background: none; color: var(--acc); padding: 0 4px; min-height: 0; }
+    :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+    select, input[type=search], input.full {
+      border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 6px 10px; min-height: 34px;
+    }
+    .muted { color: var(--muted); }
+    .grow { flex: 1; }
+    header {
+      display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel);
+      border-bottom: 1px solid var(--line); min-width: 0;
+    }
+    header #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .brand { font-size: 15px; }
+    .banner { background: var(--warn-bg); color: var(--warn-ink); padding: 10px 16px; border-bottom: 1px solid var(--line); }
+    .body { display: grid; grid-template-columns: 250px minmax(0, 1fr) auto; min-height: 0; }
+    nav { overflow: auto; overscroll-behavior: contain; border-right: 1px solid var(--line); padding: 10px 8px; }
+    .nav {
+      width: 100%; border: 0; background: none; border-radius: 8px; padding: 6px 10px; min-height: 32px;
+      display: flex; gap: 6px; align-items: center; text-align: left;
+    }
+    .nav:hover { background: var(--cur); }
+    .nav.on { background: var(--sel); font-weight: 600; }
+    .nl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .nc { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .navhead {
+      display: flex; justify-content: space-between; align-items: center; margin: 14px 10px 4px;
+      color: var(--muted); font-size: 12px; font-weight: 600;
+    }
+    .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; color: var(--muted); white-space: nowrap; }
+    .tag.shared { border-color: var(--acc); color: var(--acc); }
+    .main { display: grid; grid-template-rows: auto auto minmax(0, 1fr); min-width: 0; min-height: 0; }
+    .tools { display: flex; gap: 8px; padding: 10px 16px; flex-wrap: wrap; }
+    .tools input[type=search] { flex: 1 1 260px; }
+    .selbar {
+      display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 16px 10px;
+      border-bottom: 1px solid var(--line);
+    }
+    .all { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; margin-right: 8px; }
+    input[type=checkbox], input[type=radio] { width: 17px; height: 17px; accent-color: var(--acc); margin: 0; flex: none; }
+    #list { overflow: auto; overscroll-behavior: contain; }
+    .row { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
+    .row:hover { background: var(--cur); }
+    .row.sel { background: var(--sel); }
+    .row.cur { box-shadow: inset 3px 0 0 var(--acc); }
+    .cell { flex: 1; min-width: 0; }
+    .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+    .star { color: var(--acc); margin-right: 4px; }
+    .m { display: flex; gap: 10px; color: var(--muted); font-size: 12px; min-width: 0; }
+    .ptag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 50%; }
+    .open { color: var(--muted); text-decoration: none; padding: 4px 8px; border-radius: 6px; }
+    .open:hover { background: var(--line); color: var(--ink); }
+    .empty { padding: 24px 16px; color: var(--muted); }
+    aside {
+      width: 420px; border-left: 1px solid var(--line); background: var(--panel); overflow: auto;
+      overscroll-behavior: contain; padding: 16px;
+    }
+    @media (max-width: 1100px) {
+      aside { position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 94vw); z-index: 3; box-shadow: -10px 0 30px rgba(0,0,0,.25); }
+    }
+    .phead { display: flex; gap: 8px; align-items: flex-start; }
+    .phead h2 { flex: 1; font-size: 17px; margin: 4px 0 0; overflow-wrap: anywhere; }
+    .pbtns { display: flex; gap: 6px; flex: none; }
+    .pmeta { margin: 6px 0 14px; font-size: 12px; }
+    .msg { border-top: 1px solid var(--line); padding: 10px 0; }
+    .who { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    .msg.you .who { color: var(--acc); }
+    .txt { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+    .err { color: var(--danger); }
+    .warn { background: var(--warn-bg); color: var(--warn-ink); padding: 8px 10px; border-radius: 8px; }
+    .modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: grid; place-items: center; z-index: 10; }
+    .dialog {
+      background: var(--panel); color: var(--ink); width: min(580px, 94vw); max-height: 86vh; overflow: auto;
+      border-radius: 14px; padding: 20px 22px; box-shadow: 0 24px 70px rgba(0,0,0,.35);
+    }
+    .dialog h2 { margin: 0 0 12px; font-size: 18px; }
+    .dialog p { margin: 0 0 10px; }
+    .dfoot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .full { width: 100%; }
+    .check { display: flex; gap: 8px; align-items: flex-start; margin: 10px 0; cursor: pointer; }
+    .check input { margin-top: 2px; }
+    .titles {
+      max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px;
+      margin: 8px 0; padding: 6px 10px 6px 28px; font-size: 13px;
+    }
+    .titles li { margin: 2px 0; overflow-wrap: anywhere; }
+    .plist { max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; }
+    .pick { display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+    .pick:last-child { border-bottom: 0; }
+    .pick:hover { background: var(--cur); }
+    .pn { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .newp { margin-top: 8px; }
+    .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 6px 0 10px; }
+    .bar > div { height: 100%; width: 0; background: var(--acc); transition: width .2s; }
+    @media (prefers-reduced-motion: reduce) { .bar > div { transition: none; } }
+  `;
+  }
+
+  main();
+})();
