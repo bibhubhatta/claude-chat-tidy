@@ -1382,6 +1382,10 @@ test('59. export threads', async ({ page }) => {
   expect(md).toContain(`https://claude.ai/code/project/${CHANNEL.research}?thread=${t.id}`);
   expect(md).toContain('plans.pdf');
   expect(md).toContain('Plan B wastes less space.');
+  const old = entries.find(e => e.name.startsWith('markdown/') && e.name.includes('Old vendor list')).text;
+  expect(old).toContain('\nResolved this thread');
+  expect(old).not.toContain('set_thread_resolved');
+  expect(old).toContain('{"kind":"other","text":"JSON someone wrote"}'); // not a note, so left as written
   const json = JSON.parse(entries.find(e => e.name.startsWith('json/') && e.name.includes('Compare floor plans')).text);
   expect(json.messages.map(m => m.id)).toEqual(t.messages.map(m => m.id));
   await expect(body(page)).toContainText('Exported 4 threads.');

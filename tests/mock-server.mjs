@@ -413,7 +413,13 @@ function addThreads(org) {
   });
   makeThread(research, { body: 'Summarize the site visit\nand list open questions', age: 200, replies: [[AGENT, 'Three questions are open.']] });
   makeThread(research, { title: 'Draft the schedule', body: 'Draft it', status: 'working', age: 2 });
-  makeThread(research, { title: 'Old vendor list', body: 'List vendors', status: 'resolved', age: 40 });
+  makeThread(research, {
+    title: 'Old vendor list', body: 'List vendors', status: 'resolved', age: 40,
+    replies: [
+      [ME, '{"kind":"other","text":"JSON someone wrote"}'],
+      [AGENT, JSON.stringify({ event: 'resolved', kind: 'activity', resolved: true, text: 'Resolved this thread', tool: 'set_thread_resolved' })],
+    ],
+  });
   makeThread(org.channels.get(CHANNEL.team), { title: 'Launch checklist', body: 'Write a checklist', author: COLLEAGUE, age: 3, replies: [[AGENT, 'Done.'], [ME, 'Thanks.']] });
 }
 
