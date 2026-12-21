@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.8.0
+// @version      0.9.0
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats and Cowork threads, and manage projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -146,6 +146,7 @@
   const api = {
     chat: (org, id) => request('GET', `/api/organizations/${org}/chat_conversations/${id}?tree=True&rendering_mode=messages`),
     rename: (org, id, name) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { name }),
+    star: (org, id, starred) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { is_starred: starred }),
     remove: (org, id) => request('DELETE', `/api/organizations/${org}/chat_conversations/${id}`),
     move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
     createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
@@ -673,6 +674,7 @@
             <button type="button" data-act="unproject">Remove from project</button>
             <button type="button" data-act="import" hidden>Import to Cowork</button>
             <button type="button" data-act="rename">Rename</button>
+            <button type="button" data-act="star">Star</button>
             <button type="button" data-act="resolve" hidden>Resolve</button>
             <button type="button" data-act="reopen" hidden>Reopen</button>
             <button type="button" data-act="export">Export</button>
@@ -909,6 +911,7 @@
       { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
       S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
+      { label: starLabel(chats), run: () => starChats(chats) },
       { label: 'Export…', run: () => exportChats(chats) },
       'sep',
       { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteChats(chats), danger: true },
@@ -1133,13 +1136,14 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, export: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, star: n > 0, export: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const threads = !!viewChannel(); // threads can't be moved or imported
-    for (const act of ['move', 'unproject']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
+    for (const act of ['move', 'unproject', 'star']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
     for (const act of ['resolve', 'reopen']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = !threads;
     ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
+    ui.app.querySelector('.selbar [data-act=star]').textContent = starLabel(items);
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
     ui.org.disabled = S.busy;
@@ -1223,6 +1227,7 @@
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
       case 'import': return guard(() => importChats(chats, null));
       case 'rename': return guard(() => renameOne(chats[0]));
+      case 'star': return guard(() => starChats(chats));
       case 'resolve': return guard(() => resolveThreads(chats.filter(resolvable), true));
       case 'reopen': return guard(() => resolveThreads(chats.filter(isResolved), false));
       case 'export': return guard(() => exportChats(chats));
@@ -1542,6 +1547,37 @@
     await run.ui.finish(summaryHtml([
       run.ok.length ? `Exported ${plural(run.ok.length, noun)}. Check your downloads.` : 'Nothing was exported.',
     ], run));
+  }
+
+  // Stars chats, or unstars them when all of them are starred, as the button
+  // says. claude.ai's own menu calls it Pin.
+  async function starChats(chats) {
+    assert(chats.length > 0 && !chats[0].thread, 'starring needs chats');
+    const starred = !allStarred(chats);
+    const todo = chats.filter(c => c.is_starred !== starred);
+    begin();
+    if (todo.length === 1) {
+      await api.star(S.org, todo[0].uuid, starred);
+      todo[0].is_starred = starred;
+      S.selected.delete(todo[0].uuid);
+      return renderAll();
+    }
+    const run = await runSteps({
+      title: `${starred ? 'Starring' : 'Unstarring'} ${plural(todo.length, 'chat')}`,
+      steps: todo,
+      label: c => title(c),
+      gap: WRITE_GAP_MS,
+      work: c => api.star(S.org, c.uuid, starred),
+    });
+    run.ui.note('Checking the result with claude.ai…');
+    await loadChats();
+    const sent = run.ok.map(r => r.step);
+    const still = sent.filter(c => chatById(c.uuid) && chatById(c.uuid).is_starred !== starred);
+    for (const c of sent) S.selected.delete(c.uuid);
+    renderAll();
+    await run.ui.finish(summaryHtml([
+      `${plural(sent.length - still.length, 'chat')} ${starred ? 'starred' : 'unstarred'}.`,
+    ], run, still.length ? `${plural(still.length, 'chat')} still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list:` : '', still));
   }
 
   // Marks threads resolved, or reopens them. Either can be undone with the
@@ -2419,6 +2455,14 @@
   // The tag for a thread's status. One this script doesn't know shows as claude.ai names it.
   function threadStatus(t) {
     return THREAD_STATUS[t.status] ?? t.status;
+  }
+
+  function allStarred(chats) {
+    return chats.length > 0 && chats.every(c => c.is_starred);
+  }
+
+  function starLabel(chats) {
+    return allStarred(chats) ? 'Unstar' : 'Star';
   }
 
   function isResolved(t) {
