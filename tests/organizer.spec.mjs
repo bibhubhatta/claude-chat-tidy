@@ -123,7 +123,7 @@ test('3. filters, sort and sidebar views', async ({ page }) => {
     ['none', teamChats().filter(c => !c.project_uuid)],
     [PROJECT.private, teamChats().filter(c => c.project_uuid === PROJECT.private)],
     [PROJECT.shared, teamChats().filter(c => c.project_uuid === PROJECT.shared)],
-    ['starred', teamChats().filter(c => c.is_starred)],
+    ['pinned', teamChats().filter(c => c.is_starred)],
   ];
   for (const [view, chats] of views) {
     const nav = page.locator(`.nav[data-view="${view}"]`);
@@ -725,7 +725,7 @@ test('34. dropping onto No project removes chats from their projects', async ({ 
 test('35. drops that would move nothing are refused', async ({ page }) => {
   const free = projectless()[0].uuid;
   const inPrivate = ordered(c => c.project_uuid === PROJECT.private)[0].uuid;
-  for (const [id, view] of [[free, 'all'], [free, 'starred'], [free, PROJECT.archived], [free, 'none'], [inPrivate, PROJECT.private]]) {
+  for (const [id, view] of [[free, 'all'], [free, 'pinned'], [free, PROJECT.archived], [free, 'none'], [inPrivate, PROJECT.private]]) {
     await row(page, id).dragTo(nav(page, view));
     await expect(page.locator('#modal')).toBeHidden();
     await expect(page.locator('.nav.drop, .row.dragging')).toHaveCount(0);
@@ -1682,69 +1682,69 @@ test('77. a thread that could not be resolved is reported', async ({ page }) => 
   await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
 });
 
-// ---------------------------------------------------------------- starring chats
+// ---------------------------------------------------------------- pinning chats
 
-const starWrites = () => mock.writes().map(w => [w.method, w.path.split('/').pop(), w.body]);
-const starsShown = page => page.locator('.row .star');
+const pinWrites = () => mock.writes().map(w => [w.method, w.path.split('/').pop(), w.body]);
+const pinsShown = page => page.locator('.row .star');
 
-test('78. star and unstar one chat', async ({ page }) => {
+test('78. pin and unpin one chat', async ({ page }) => {
   const id = chatId(12);
   const before = teamChats().filter(c => c.is_starred).length;
   await check(page, id);
-  await expect(action(page, 'star')).toHaveText('Star');
-  await action(page, 'star').click();
+  await expect(action(page, 'pin')).toHaveText('Pin');
+  await action(page, 'pin').click();
   await expect(row(page, id).locator('.star')).toBeVisible();
   await expect(page.locator('#modal')).toBeHidden(); // nothing to confirm or close
-  await expect(nav(page, 'starred').locator('.nc')).toHaveText(String(before + 1));
+  await expect(nav(page, 'pinned').locator('.nc')).toHaveText(String(before + 1));
 
-  await nav(page, 'starred').click();
+  await nav(page, 'pinned').click();
   await row(page, id).click({ button: 'right' });
-  await menuItem(page, 'Unstar').click();
+  await menuItem(page, 'Unpin').click();
   await expect(row(page, id)).toHaveCount(0);
   await expect(page.locator('#count')).toHaveText('');
-  expect(starWrites()).toEqual([['PUT', id, { is_starred: true }], ['PUT', id, { is_starred: false }]]);
+  expect(pinWrites()).toEqual([['PUT', id, { is_starred: true }], ['PUT', id, { is_starred: false }]]);
 });
 
-test('79. star and unstar a selection', async ({ page }) => {
+test('79. pin and unpin a selection', async ({ page }) => {
   const already = ordered(c => c.is_starred)[0].uuid;
   const ids = [12, 13].map(n => chatId(n));
   await selectChats(page, [already]);
-  await expect(action(page, 'star')).toHaveText('Unstar');
+  await expect(action(page, 'pin')).toHaveText('Unpin');
   await selectChats(page, ids);
-  await expect(action(page, 'star')).toHaveText('Star'); // only some are starred
-  await action(page, 'star').click();
-  await expect(body(page)).toContainText('2 chats starred.');
-  expect(starWrites().sort()).toEqual(ids.map(id => ['PUT', id, { is_starred: true }]).sort());
+  await expect(action(page, 'pin')).toHaveText('Pin'); // only some are pinned
+  await action(page, 'pin').click();
+  await expect(body(page)).toContainText('2 chats pinned.');
+  expect(pinWrites().sort()).toEqual(ids.map(id => ['PUT', id, { is_starred: true }]).sort());
   await finishDialog(page);
 
   await selectChats(page, ids);
   await expect(page.locator('#count')).toHaveText('3 selected');
-  await action(page, 'star').click();
-  await expect(body(page)).toContainText('3 chats unstarred.');
+  await action(page, 'pin').click();
+  await expect(body(page)).toContainText('3 chats unpinned.');
   await finishDialog(page);
-  await expect(starsShown(page)).toHaveCount(teamChats().filter(c => c.is_starred).length);
+  await expect(pinsShown(page)).toHaveCount(teamChats().filter(c => c.is_starred).length);
   for (const id of [already, ...ids]) expect(mock.org(TEAM_ORG).chats.get(id).is_starred).toBe(false);
 });
 
-test('80. a chat that could not be starred is reported', async ({ page }) => {
+test('80. a chat that could not be pinned is reported', async ({ page }) => {
   const ids = [12, 13].map(n => chatId(n));
   mock.fail({ method: 'PUT', path: ids[0], status: 500, times: 2 });
   await check(page, ids[0]);
-  await action(page, 'star').click();
+  await action(page, 'pin').click();
   await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
   await expect(row(page, ids[0]).locator('.star')).toHaveCount(0);
 
   await check(page, ids[1]);
-  await action(page, 'star').click();
-  await expect(body(page)).toContainText('1 chat starred.');
+  await action(page, 'pin').click();
+  await expect(body(page)).toContainText('1 chat pinned.');
   await expect(body(page)).toContainText('1 step failed');
   await finishDialog(page);
   await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
 });
 
-test('81. threads have no star', async ({ page }) => {
+test('81. the toolbar has no Pin for threads', async ({ page }) => {
   await openChannel(page, CHANNEL.research);
-  await expect(action(page, 'star')).toBeHidden();
+  await expect(action(page, 'pin')).toBeHidden();
 });
 
 // ---------------------------------------------------------------- reading state and the More button
@@ -1773,9 +1773,9 @@ test('82. mark one chat as unread and read again', async ({ page }) => {
   expect(calls()).toEqual([['POST', `${id}/read_state`, { state: 'unread' }], ['POST', `${id}/read_state`, { state: 'read' }]]);
 });
 
-test('83. a chat with a new star is not shown as unread', async ({ page }) => {
+test('83. a chat pinned just now is not shown as unread', async ({ page }) => {
   const id = chatId(12);
-  mock.org(TEAM_ORG).chats.get(id).updated_at = new Date().toISOString(); // as starring and moving do
+  mock.org(TEAM_ORG).chats.get(id).updated_at = new Date().toISOString(); // as pinning and moving do
   await page.locator('#reload').click();
   await expect(page.locator('.row').first()).toHaveAttribute('data-id', id);
   await expect(page.locator('.row .dot')).toHaveCount(0);

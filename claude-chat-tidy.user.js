@@ -123,7 +123,7 @@
     pickedThreads: new Set(), // selected threads; S.selected holds selected chats
     loading: false,
     busy: false,
-    view: 'all',          // 'all' | 'none' | 'starred' | a project uuid | a Cowork project id
+    view: 'all',          // 'all' | 'none' | 'pinned' | a project uuid | a Cowork project id
     query: '',
     ageDays: 0,
     sort: 'updated',
@@ -297,7 +297,7 @@
       setStatus('Loading projects…');
       S.projects = await fetchProjects(S.org);
       await loadChannels();
-      const known = ['all', 'none', 'starred'].includes(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
+      const known = ['all', 'none', 'pinned'].includes(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
       if (!known) S.view = 'all';
       if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
@@ -686,7 +686,7 @@
             <button type="button" data-act="unproject">Remove from project</button>
             <button type="button" data-act="import" hidden>Import to Cowork</button>
             <button type="button" data-act="rename">Rename</button>
-            <button type="button" data-act="star">Star</button>
+            <button type="button" data-act="pin">Pin</button>
             <button type="button" data-act="resolve" hidden>Resolve</button>
             <button type="button" data-act="reopen" hidden>Reopen</button>
             <button type="button" data-act="export">Export</button>
@@ -883,7 +883,7 @@
     const ch = S.channels.find(x => x.id === view);
     if (ch) return closed(ch) || !chats.length ? null : { nav, channelId: ch.id, chats };
     const targetId = view === 'none' ? null : S.projects.find(p => p.uuid === view && !p.archived)?.uuid;
-    if (targetId === undefined) return null; // All chats, Starred, an archived project
+    if (targetId === undefined) return null; // All chats, Pinned, an archived project
     if (!chats.some(c => (c.project_uuid || null) !== targetId)) return null;
     return { nav, targetId, chats };
   }
@@ -940,7 +940,7 @@
       { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
       S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
-      { label: starLabel(chats), run: () => starChats(chats) },
+      { label: pinLabel(chats), run: () => pinChats(chats) },
       { label: markLabel(chats), run: () => markItems(chats), disabled: !chats.some(c => c.markable), why: 'claude.ai can mark only chats Claude has replied in.' },
       { label: 'Export…', run: () => exportChats(chats) },
       'sep',
@@ -1054,11 +1054,11 @@
   function renderSide() {
     const counts = new Map();
     let none = 0;
-    let starred = 0;
+    let pinned = 0;
     for (const c of S.chats) {
       if (c.project_uuid) counts.set(c.project_uuid, (counts.get(c.project_uuid) || 0) + 1);
       else none++;
-      if (c.is_starred) starred++;
+      if (isPinned(c)) pinned++;
     }
     const item = (view, label, n, tags = '') =>
       `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}<span class="nc">${n}</span></button>`;
@@ -1069,7 +1069,7 @@
         + channels.map(ch => item(ch.id, ch.name, S.threadCounts.get(ch.id) ?? '', channelTags(ch))).join('')
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
-    ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('starred', 'Starred', starred)
+    ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
       + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('')
       + cowork;
@@ -1119,7 +1119,7 @@
     let rows = listItems().filter(c => {
       if (ch) return true; // S.threads holds only the open Cowork project's threads
       if (S.view === 'none') return !c.project_uuid;
-      if (S.view === 'starred') return c.is_starred;
+      if (S.view === 'pinned') return isPinned(c);
       if (S.view !== 'all') return c.project_uuid === S.view;
       return true;
     });
@@ -1145,7 +1145,7 @@
     // Threads can't be moved, so they don't drag.
     return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
-      + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${c.is_starred ? '<span class="star" title="Starred">★</span>' : ''}${esc(t)}</div>`
+      + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${isPinned(c) ? '<span class="star" title="Pinned">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${project}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
       + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
   }
@@ -1167,14 +1167,14 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, star: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const threads = !!viewChannel(); // threads can't be moved or imported
-    for (const act of ['move', 'unproject', 'star', 'archive']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
+    for (const act of ['move', 'unproject', 'pin', 'archive']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
     for (const act of ['resolve', 'reopen']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = !threads;
     ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
-    ui.app.querySelector('.selbar [data-act=star]').textContent = starLabel(items);
+    ui.app.querySelector('.selbar [data-act=pin]').textContent = pinLabel(items);
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
     ui.org.disabled = S.busy;
@@ -1258,7 +1258,7 @@
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
       case 'import': return guard(() => importChats(chats, null));
       case 'rename': return guard(() => renameOne(chats[0]));
-      case 'star': return guard(() => starChats(chats));
+      case 'pin': return guard(() => pinChats(chats));
       case 'resolve': return guard(() => resolveThreads(chats.filter(resolvable), true));
       case 'reopen': return guard(() => resolveThreads(chats.filter(isResolved), false));
       case 'export': return guard(() => exportChats(chats));
@@ -1581,17 +1581,17 @@
     ], run));
   }
 
-  // Stars chats, or unstars them when all of them are starred, as the button
-  // says. claude.ai's own menu calls it Pin.
-  async function starChats(chats) {
-    assert(chats.length > 0 && !chats[0].thread, 'starring needs chats');
-    const starred = !allStarred(chats);
-    await changeEach(chats.filter(c => c.is_starred !== starred), {
-      doing: starred ? 'Starring' : 'Unstarring',
-      did: starred ? 'starred' : 'unstarred',
-      work: c => api.star(S.org, c.uuid, starred),
-      holds: c => !c || c.is_starred === starred,
-      apply: c => { c.is_starred = starred; },
+  // Pins chats, or unpins them when all of them are pinned, as the button
+  // says. claude.ai's API calls a pinned chat starred.
+  async function pinChats(chats) {
+    assert(chats.length > 0 && !chats[0].thread, 'this pins chats');
+    const pin = !allPinned(chats);
+    await changeEach(chats.filter(c => isPinned(c) !== pin), {
+      doing: pin ? 'Pinning' : 'Unpinning',
+      did: pin ? 'pinned' : 'unpinned',
+      work: c => api.star(S.org, c.uuid, pin),
+      holds: c => !c || isPinned(c) === pin,
+      apply: c => { c.is_starred = pin; },
     });
   }
 
@@ -2526,12 +2526,16 @@
     return THREAD_STATUS[t.status] ?? t.status;
   }
 
-  function allStarred(chats) {
-    return chats.length > 0 && chats.every(c => c.is_starred);
+  function isPinned(c) {
+    return !!c.is_starred;
   }
 
-  function starLabel(chats) {
-    return allStarred(chats) ? 'Unstar' : 'Star';
+  function allPinned(items) {
+    return items.length > 0 && items.every(isPinned);
+  }
+
+  function pinLabel(items) {
+    return allPinned(items) ? 'Unpin' : 'Pin';
   }
 
   function allUnread(items) {
