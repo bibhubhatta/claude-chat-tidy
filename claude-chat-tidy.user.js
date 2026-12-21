@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.5.0
-// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats, and convert or delete projects.
+// @version      0.6.0
+// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats and Cowork threads, and manage projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
@@ -18,6 +18,7 @@
   'use strict';
 
   const PAGE_SIZE = 100;          // list endpoints page size (limit=100 is accepted)
+  const THREAD_PAGE = 200;        // messages per page of a thread, as the web app asks
   const MOVE_BATCH = 20;          // chats per move_many call
   const WRITE_GAP_MS = 400;       // pause between write calls
   const READ_GAP_MS = 200;        // pause between conversation reads
@@ -30,6 +31,10 @@
   // Cowork projects live behind claude.ai's Claude Code API, which wants these
   // headers on top of the signed-in session, as the web app sends them.
   const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
+  // The statuses claude.ai sorts threads into, with the tag each one gets.
+  const THREAD_STATUS = {
+    needs_input: 'Needs input', failed: 'Failed', working: 'Working', idle: '', resolved: 'Resolved', archived: 'Archived',
+  };
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
   // its import check answers with. Others show their code.
   const IMPORT_REFUSALS = {
@@ -107,6 +112,12 @@
     projects: [],
     channels: [],         // Cowork projects; claude.ai's API calls them channels
     channelsError: '',    // why the Cowork projects didn't load, if they didn't
+    threads: [],          // the threads of one Cowork project, read when it's opened
+    threadsOf: null,      // the id of that Cowork project
+    threadsLoading: false,
+    threadsError: '',     // why its threads didn't load, if they didn't
+    threadsSeq: 0,
+    pickedThreads: new Set(), // selected threads; S.selected holds selected chats
     loading: false,
     busy: false,
     view: 'all',          // 'all' | 'none' | 'starred' | a project uuid | a Cowork project id
@@ -138,6 +149,13 @@
     // claude.ai deletes the project's chats, instructions and knowledge with it.
     deleteProject: (org, id) => request('DELETE', `/api/organizations/${org}/projects/${id}`),
     channels: org => code(org, 'GET', '/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200'),
+    // Without a status, the first threads of every status at once.
+    threads: (org, channelId, status, cursor) =>
+      code(org, 'GET', `${channelApi(channelId)}/threads?limit=${PAGE_SIZE}${status ? `&status=${status}` : ''}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+    thread: (org, t, cursor) =>
+      code(org, 'GET', `${threadApi(t)}?limit=${THREAD_PAGE}&newest_first=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+    renameThread: (org, t, name) => code(org, 'PATCH', threadApi(t), { display_name: name }),
+    removeThread: (org, t) => code(org, 'DELETE', threadApi(t)),
     importCheck: (org, id) => code(org, 'POST', '/v1/code/channels/thread_import_check', { source: { type: 'chat', conversation_id: id } }),
     // claude.ai turns the chat into a thread, archives the original at once and
     // deletes it after the days its import check gave, which go in the request.
@@ -262,6 +280,7 @@
       await loadChannels();
       const known = ['all', 'none', 'starred'].includes(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
       if (!known) S.view = 'all';
+      if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
     } catch (e) {
       setStatus('');
@@ -276,7 +295,7 @@
     S.chats = await fetchChats(S.org, n => setStatus(`Loading chats… ${n}`));
     const ids = new Set(S.chats.map(c => c.uuid));
     S.selected = new Set([...S.selected].filter(id => ids.has(id)));
-    if (S.previewId && !ids.has(S.previewId)) closePreview();
+    if (S.previewId && !itemById(S.previewId)) closePreview();
     const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
     setStatus(`${plural(S.chats.length, 'chat')} · ${plural(S.projects.length, 'project')} · loaded ${time}`);
   }
@@ -292,6 +311,49 @@
       S.channels = [];
       S.channelsError = e.message;
     }
+  }
+
+  // Opens a sidebar entry. A Cowork project's threads are read each time it's opened.
+  function openView(view) {
+    S.view = view;
+    if (S.previewId && !chatById(S.previewId)) closePreview(); // a thread's preview belongs to its project
+    const ch = viewChannel();
+    if (ch) loadThreads(ch);
+    renderAll();
+  }
+
+  // Reads a Cowork project's threads. A failure shows in the list, and the
+  // rest of the organizer works as before.
+  async function loadThreads(ch) {
+    if (S.threadsOf !== ch.id) {
+      S.threads = [];
+      S.pickedThreads.clear();
+    }
+    S.threadsOf = ch.id;
+    S.threadsLoading = true;
+    S.threadsError = '';
+    const seq = ++S.threadsSeq;
+    let threads = [];
+    let error = '';
+    try {
+      threads = await fetchThreads(S.org, ch.id);
+    } catch (e) {
+      error = e.message;
+    }
+    if (seq !== S.threadsSeq) return; // another read started since
+    showThreads(ch.id, threads, error);
+  }
+
+  function showThreads(channelId, threads, error = '') {
+    S.threadsSeq++; // a read still under way is out of date
+    const ids = new Set(threads.map(t => t.uuid));
+    S.threads = threads;
+    S.threadsOf = channelId;
+    S.threadsLoading = false;
+    S.threadsError = error;
+    S.pickedThreads = new Set([...S.pickedThreads].filter(id => ids.has(id)));
+    if (S.previewId && !itemById(S.previewId)) closePreview();
+    renderAll();
   }
 
   // ---------------------------------------------------------------- claude.ai API
@@ -352,7 +414,111 @@
       disabled: !!ch.disabled_at,
       // Other people can see it if it's open beyond its members or has more than one.
       shared: (!!ch.visibility && ch.visibility !== 'private') || (Array.isArray(ch.members) && ch.members.length > 1),
+      me: ch.membership?.account_id || null,
     };
+  }
+
+  // Every thread of a Cowork project, resolved and archived ones included. One
+  // read covers most projects; where it leaves threads out, each status is
+  // read page by page.
+  async function fetchThreads(org, channelId) {
+    const sectionsOf = page => {
+      if (!page || !Array.isArray(page.sections) || page.sections.some(s => !Array.isArray(s?.data))) {
+        throw new ApiError(200, 'The thread list came back in an unexpected shape.');
+      }
+      return page.sections;
+    };
+    const first = await api.threads(org, channelId);
+    let sections = sectionsOf(first);
+    if (first.truncated || sections.some(s => s.next_cursor || Number(s.count) > s.data.length)) {
+      sections = [];
+      for (const status of Object.keys(THREAD_STATUS)) {
+        let cursor = '';
+        do {
+          const [section] = sectionsOf(await api.threads(org, channelId, status, cursor));
+          if (section) sections.push({ ...section, status });
+          cursor = nextCursor(section, cursor);
+        } while (cursor);
+      }
+    }
+    return dedupe(sections.flatMap(s => s.data.filter(t => typeof t?.id === 'string').map(t => normalizeThread(t, s.status, channelId))));
+  }
+
+  // A thread in the shape the list uses for chats, so both share one list.
+  function normalizeThread(t, status, channelId) {
+    const named = t.display_name || (Array.isArray(t.bound_sessions) && t.bound_sessions.find(s => s?.title)?.title);
+    return {
+      uuid: t.id,
+      thread: true,
+      channel: channelId,
+      status: status || '',
+      name: named || clip(threadText(t.body).trim().split('\n')[0], 120) || 'Untitled thread',
+      created_at: t.created_at || '',
+      updated_at: t.last_reply_at || t.created_at || '',
+      raw: t,
+    };
+  }
+
+  // A thread with all of its messages, oldest first, as claude.ai returns them.
+  async function fetchThread(t) {
+    const messages = new Map();
+    const earlier = [];
+    let cursor = '';
+    do {
+      const page = await api.thread(S.org, t, cursor);
+      if (!page || !Array.isArray(page.data)) throw new ApiError(200, 'The thread came back in an unexpected shape.');
+      for (const m of page.data) messages.set(m.id, m);
+      if (Array.isArray(page.earlier_turns)) earlier.push(...page.earlier_turns);
+      cursor = nextCursor(page, cursor);
+    } while (cursor);
+    return {
+      thread: t.raw,
+      messages: [...messages.values()].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at))),
+      ...(earlier.length && { earlier_turns: earlier }),
+    };
+  }
+
+  // The cursor of the page after this one, or '' after the last.
+  function nextCursor(page, cursor) {
+    const next = page?.next_cursor || '';
+    if (next && next === cursor) throw new ApiError(200, 'claude.ai sent the same page twice.');
+    return next;
+  }
+
+  // A thread in the shape of a chat, for the preview and the Markdown export.
+  function threadAsChat({ messages }, t) {
+    const me = S.channels.find(ch => ch.id === t.channel)?.me;
+    return {
+      name: t.name, created_at: t.created_at, updated_at: t.updated_at,
+      chat_messages: messages.map(m => ({
+        uuid: m.id,
+        sender: m.author_account_id ? 'human' : 'assistant',
+        other: !!me && !!m.author_account_id && m.author_account_id !== me,
+        created_at: m.created_at,
+        text: threadText(m.body),
+        files: [m.attachments, m.attached_outputs].flatMap(list => (Array.isArray(list) ? list : [])).map(f => ({ file_name: f?.filename || f?.file_name })),
+      })),
+    };
+  }
+
+  // Claude's progress notes arrive as JSON with the text inside.
+  function threadText(body) {
+    if (typeof body !== 'string') return '';
+    if (!body.startsWith('{"kind":"status"')) return body;
+    try {
+      const { text } = JSON.parse(body);
+      return typeof text === 'string' ? text : body;
+    } catch {
+      return body;
+    }
+  }
+
+  function channelApi(id) {
+    return `/v1/code/channels/${encodeURIComponent(id)}`;
+  }
+
+  function threadApi(t) {
+    return `${channelApi(t.channel)}/threads/${encodeURIComponent(t.uuid)}`;
   }
 
   // A call to claude.ai's Claude Code API, which serves Cowork projects.
@@ -496,17 +662,14 @@
     refs.age.addEventListener('change', () => { S.ageDays = Number(refs.age.value); renderList(); });
     refs.sort.addEventListener('change', () => { S.sort = refs.sort.value; renderList(); });
     refs.all.addEventListener('change', () => {
-      for (const id of S.visible) refs.all.checked ? S.selected.add(id) : S.selected.delete(id);
+      for (const id of S.visible) refs.all.checked ? picked().add(id) : picked().delete(id);
       renderSelection();
     });
     refs.side.addEventListener('click', e => {
       const act = e.target.closest('[data-act]');
       if (act) return void action(act.dataset.act);
       const nav = e.target.closest('[data-view]');
-      if (!nav) return;
-      S.view = nav.dataset.view;
-      renderSide();
-      renderList();
+      if (nav) openView(nav.dataset.view);
     });
     for (const bar of [app.querySelector('.selbar'), refs.pbar]) {
       bar.addEventListener('click', e => {
@@ -537,7 +700,8 @@
     refs.list.addEventListener('contextmenu', e => {
       const row = e.target.closest('.row');
       if (!row || e.target.closest('a') || S.busy) return; // the ↗ link keeps the browser's own menu
-      openMenu(e, chatMenu(gestureChats(row.dataset.id)), row);
+      const items = gestureChats(row.dataset.id);
+      openMenu(e, items[0].thread ? threadMenu(items) : chatMenu(items), row);
     });
     refs.side.addEventListener('contextmenu', e => {
       const nav = e.target.closest('.nav[data-view]');
@@ -564,7 +728,7 @@
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
       if (btn.dataset.act === 'close-preview') closePreview();
-      else if (btn.dataset.act === 'rename-preview') guard(() => renameOne(chatById(S.previewId)));
+      else if (btn.dataset.act === 'rename-preview') guard(() => renameOne(itemById(S.previewId)));
     });
     app.addEventListener('keydown', e => {
       e.stopPropagation(); // keep claude.ai's own shortcuts from reacting while the organizer is open
@@ -588,7 +752,7 @@
     const id = row.dataset.id;
     if (e.target.matches('input[type=checkbox]')) return toggle(id, e.target.checked, e.shiftKey);
     if (e.target.closest('a')) return; // the open-in-new-tab link
-    if (e.ctrlKey || e.metaKey) return toggle(id, !S.selected.has(id), false);
+    if (e.ctrlKey || e.metaKey) return toggle(id, !picked().has(id), false);
     if (e.shiftKey) return toggle(id, true, true);
     openPreview(id);
   }
@@ -598,9 +762,9 @@
       const a = S.visible.indexOf(S.anchor);
       const b = S.visible.indexOf(id);
       assert(b >= 0, 'clicked chat must be visible');
-      for (const x of S.visible.slice(Math.min(a, b), Math.max(a, b) + 1)) on ? S.selected.add(x) : S.selected.delete(x);
+      for (const x of S.visible.slice(Math.min(a, b), Math.max(a, b) + 1)) on ? picked().add(x) : picked().delete(x);
     } else {
-      on ? S.selected.add(id) : S.selected.delete(id);
+      on ? picked().add(id) : picked().delete(id);
     }
     S.anchor = id;
     renderSelection();
@@ -610,12 +774,12 @@
   // does. On any other chat it acts on that chat alone and leaves the
   // selection as it is.
   function gestureChats(id) {
-    if (!S.selected.has(id)) {
-      const c = chatById(id);
+    if (!picked().has(id)) {
+      const c = itemById(id);
       assert(c, 'a chat in the list must be loaded');
       return [c];
     }
-    return S.chats.filter(c => S.selected.has(c.uuid));
+    return pickedItems();
   }
 
   // ---------------------------------------------------------------- drag and drop
@@ -723,6 +887,21 @@
     ];
   }
 
+  // claude.ai has no released way to move a thread to another Cowork project,
+  // so the menu has no move.
+  function threadMenu(threads) {
+    const one = threads.length === 1;
+    const hidden = threads.filter(t => !S.visible.includes(t.uuid)).length;
+    return [
+      { head: one ? title(threads[0]) : `${plural(threads.length, 'selected thread')}${hidden ? ` (${hidden} not shown)` : ''}` },
+      one && { label: 'Open in new tab ↗', href: itemPath(threads[0]) },
+      { label: 'Rename…', run: () => renameOne(threads[0]), disabled: !one },
+      { label: 'Export…', run: () => exportChats(threads) },
+      'sep',
+      { label: one ? 'Delete…' : `Delete ${plural(threads.length, 'thread')}…`, run: () => deleteChats(threads), danger: true },
+    ];
+  }
+
   function openMenu(e, items, mark) {
     e.preventDefault();
     closeMenu();
@@ -792,13 +971,13 @@
       else none++;
       if (c.is_starred) starred++;
     }
-    // n is null for Cowork projects: their chats become threads, which this list doesn't hold.
+    // n is null for Cowork projects: the thread count claude.ai lists for them can be wrong.
     const item = (view, label, n, tags = '') =>
       `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}${n === null ? '' : `<span class="nc">${n}</span>`}</button>`;
     const projects = [...S.projects].sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
     const channels = [...S.channels].sort((a, b) => (closed(a) - closed(b)) || a.name.localeCompare(b.name));
     const cowork = channels.length || S.channelsError
-      ? '<div class="navhead"><span>Cowork projects</span></div>'
+      ? `<div class="navhead"><span>Cowork projects</span></div>`
         + channels.map(ch => item(ch.id, ch.name, null, channelTags(ch))).join('')
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
@@ -814,8 +993,10 @@
     const ch = viewChannel();
     if (ch) {
       ui.pbar.hidden = false;
-      ui.pbar.innerHTML = `<strong class="pname">${esc(ch.name)}</strong><span class="tag">Cowork</span>${channelTags(ch)}<span class="grow"></span>`
-        + `<a href="${esc(channelPath(ch.id))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`;
+      const read = S.threadsOf === ch.id && !S.threadsLoading && !S.threadsError;
+      ui.pbar.innerHTML = `<strong class="pname">${esc(ch.name)}</strong><span class="tag">Cowork</span>${channelTags(ch)}`
+        + `${read ? `<span class="muted">${plural(S.threads.length, 'thread')}</span>` : ''}<span class="grow"></span>`
+        + `<a href="${esc(channelPath(ch.id))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`
       return;
     }
     const p = S.projects.find(x => x.uuid === S.view);
@@ -843,8 +1024,8 @@
     const q = S.query.trim().toLowerCase();
     const cutoff = S.ageDays ? Date.now() - S.ageDays * 864e5 : 0;
     const ch = viewChannel();
-    let rows = S.chats.filter(c => {
-      if (ch) return false; // a Cowork project holds threads, not chats
+    let rows = listItems().filter(c => {
+      if (ch) return true; // S.threads holds only the open Cowork project's threads
       if (S.view === 'none') return !c.project_uuid;
       if (S.view === 'starred') return c.is_starred;
       if (S.view !== 'all') return c.project_uuid === S.view;
@@ -856,43 +1037,48 @@
     assert(sorter, `unknown sort ${S.sort}`);
     rows.sort(sorter);
     S.visible = rows.map(c => c.uuid);
-    const empty = S.loading ? 'Loading…'
-      : ch ? 'A Cowork project holds threads, not chats, so nothing from your chat list shows here. Open it in claude.ai to see its threads.'
-        + (closed(ch) ? '' : ' To import chats into it, drag them onto it in the sidebar, or right-click them.')
-      : 'No chats match.';
+    const empty = S.loading || (ch && S.threadsLoading) ? 'Loading…'
+      : !ch ? 'No chats match.'
+      : S.threadsError ? `Couldn't load its threads. ${S.threadsError}`
+      : S.threads.length ? 'No threads match.'
+      : 'This Cowork project has no threads.' + (closed(ch) ? '' : ' To import chats into it, drag them onto it in the sidebar, or right-click them.');
     ui.list.innerHTML = rows.length ? rows.map(rowHtml).join('') : `<p class="empty">${esc(empty)}</p>`;
     renderSelection();
   }
 
   function rowHtml(c) {
     const t = title(c);
-    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : '';
-    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="true">`
+    const status = c.thread && threadStatus(c);
+    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : '';
+    // Threads can't be moved, so they don't drag.
+    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
       + `<div class="cell"><div class="t">${c.is_starred ? '<span class="star" title="Starred">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${project}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
-      + `<a class="open" href="/chat/${esc(c.uuid)}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
+      + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
   }
 
   function renderSelection() {
     for (const row of ui.list.querySelectorAll('.row')) {
-      const on = S.selected.has(row.dataset.id);
+      const on = picked().has(row.dataset.id);
       row.classList.toggle('sel', on);
       row.firstElementChild.checked = on;
     }
-    const n = S.selected.size;
-    const shownSelected = S.visible.filter(id => S.selected.has(id)).length;
+    const n = picked().size;
+    const shownSelected = S.visible.filter(id => picked().has(id)).length;
     ui.all.checked = S.visible.length > 0 && shownSelected === S.visible.length;
     ui.all.indeterminate = shownSelected > 0 && shownSelected < S.visible.length;
     ui.allLabel.textContent = `Select all ${S.visible.length} shown`;
     const hidden = n - shownSelected;
     ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
-    const anyInProject = n > 0 && [...S.selected].some(id => chatById(id)?.project_uuid);
+    const anyInProject = n > 0 && [...picked()].some(id => chatById(id)?.project_uuid);
     const enabled = {
       move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, export: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
-    ui.app.querySelector('.selbar [data-act=import]').hidden = !S.channels.some(ch => !closed(ch));
+    const threads = !!viewChannel(); // threads can't be moved or imported
+    for (const act of ['move', 'unproject']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
+    ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
     ui.org.disabled = S.busy;
@@ -914,7 +1100,7 @@
   // ---------------------------------------------------------------- preview
 
   async function openPreview(id) {
-    const c = chatById(id);
+    const c = itemById(id);
     assert(c, 'previewed chat must be loaded');
     S.previewId = id;
     const seq = ++S.previewSeq;
@@ -922,14 +1108,14 @@
     ui.preview.hidden = false;
     ui.preview.innerHTML = previewHead(c) + '<p class="muted">Loading…</p>';
     try {
-      const conv = await api.chat(S.org, id);
+      const conv = c.thread ? threadAsChat(await fetchThread(c), c) : await api.chat(S.org, id);
       if (seq !== S.previewSeq) return;
       const msgs = currentBranch(conv);
       ui.preview.innerHTML = previewHead(c, msgs.length)
         + msgs.slice(0, PREVIEW_MESSAGES).map(m => `<div class="msg ${m.sender === 'human' ? 'you' : 'claude'}">`
-          + `<div class="who">${m.sender === 'human' ? 'You' : 'Claude'}${m.created_at ? ' · ' + esc(fmtStamp(m.created_at)) : ''}</div>`
+          + `<div class="who">${speaker(m)}${m.created_at ? ' · ' + esc(fmtStamp(m.created_at)) : ''}</div>`
           + `<div class="txt">${esc(clip(messageMarkdown(m), PREVIEW_CHARS)) || '<span class="muted">(empty)</span>'}</div></div>`).join('')
-        + (msgs.length > PREVIEW_MESSAGES ? `<p class="muted">${msgs.length - PREVIEW_MESSAGES} more messages. Open the chat to read them.</p>` : '');
+        + (msgs.length > PREVIEW_MESSAGES ? `<p class="muted">${msgs.length - PREVIEW_MESSAGES} more messages. Open the ${c.thread ? 'thread' : 'chat'} to read them.</p>` : '');
     } catch (e) {
       if (seq !== S.previewSeq) return;
       ui.preview.innerHTML = previewHead(c) + `<p class="err">${esc(e.message)}</p>`;
@@ -938,13 +1124,14 @@
 
   function previewHead(c, count) {
     const meta = [
-      c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
+      c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
+      c.thread ? threadStatus(c) : '',
       `Started ${fmtDate(c.created_at)}`,
       `Last used ${fmtDate(c.updated_at)}`,
       count === undefined ? '' : `${count} message${count === 1 ? '' : 's'}`,
     ].filter(Boolean);
     return `<div class="phead"><h2>${esc(title(c))}</h2><div class="pbtns">`
-      + `<a class="btn" href="/chat/${esc(c.uuid)}" target="_blank" rel="noopener">Open ↗</a>`
+      + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ↗</a>`
       + `<button type="button" data-act="rename-preview">Rename</button>`
       + `<button type="button" data-act="close-preview" aria-label="Close preview">✕</button></div></div>`
       + `<p class="muted pmeta">${meta.map(esc).join(' · ')}</p>`;
@@ -969,7 +1156,7 @@
   // ---------------------------------------------------------------- actions
 
   function action(act) {
-    const chats = S.chats.filter(c => S.selected.has(c.uuid));
+    const chats = pickedItems(); // threads, while a Cowork project is open
     switch (act) {
       case 'move': return guard(() => moveChats(chats));
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
@@ -977,7 +1164,7 @@
       case 'rename': return guard(() => renameOne(chats[0]));
       case 'export': return guard(() => exportChats(chats));
       case 'delete': return guard(() => deleteChats(chats));
-      case 'clear': S.selected.clear(); return renderSelection();
+      case 'clear': picked().clear(); return renderSelection();
       case 'newproject': return guard(() => newProject());
       case 'deleteproject': return guard(() => deleteProject(S.projects.find(p => p.uuid === S.view)));
       case 'convertproject': return guard(() => convertProject(S.projects.find(p => p.uuid === S.view)));
@@ -1217,9 +1404,21 @@
 
   async function renameOne(c) {
     assert(c, 'rename needs a chat');
-    const name = await showDialog({
-      title: 'Rename chat',
-      html: `<input class="full" data-f="name" maxlength="500" value="${esc(c.name)}" autofocus aria-label="New name">`,
+    const name = await askName(`Rename ${c.thread ? 'thread' : 'chat'}`, c.name);
+    if (!name || name === c.name) return;
+    begin();
+    if (c.thread) await api.renameThread(S.org, c, name);
+    else await api.rename(S.org, c.uuid, name);
+    c.name = name;
+    renderList();
+    if (S.previewId === c.uuid) openPreview(c.uuid);
+  }
+
+  // Asks for a new name. Answers null when cancelled.
+  function askName(heading, current) {
+    return showDialog({
+      title: heading,
+      html: `<input class="full" data-f="name" maxlength="500" value="${esc(current)}" autofocus aria-label="New name">`,
       confirmLabel: 'Rename',
       wire: (d, ok) => {
         const input = d.querySelector('[data-f=name]');
@@ -1231,12 +1430,6 @@
         return () => input.value.trim() || null;
       },
     });
-    if (!name || name === c.name) return;
-    begin();
-    await api.rename(S.org, c.uuid, name);
-    c.name = name;
-    renderList();
-    if (S.previewId === c.uuid) openPreview(c.uuid);
   }
 
   async function newProject() {
@@ -1263,8 +1456,9 @@
 
   async function exportChats(chats) {
     assert(chats.length > 0, 'export needs a selection');
+    const noun = nounFor(chats);
     const format = await showDialog({
-      title: `Export ${plural(chats.length, 'chat')}`,
+      title: `Export ${plural(chats.length, noun)}`,
       html: `<p>Downloads one .zip file.</p>
         <label class="check"><input type="radio" name="fmt" value="both" checked> Markdown and JSON</label>
         <label class="check"><input type="radio" name="fmt" value="md"> Markdown only (easy to read)</label>
@@ -1274,20 +1468,26 @@
     });
     if (!format) return;
     begin();
-    const run = await fetchConversations(chats, `Exporting ${plural(chats.length, 'chat')}`);
-    if (run.ok.length) download(buildZip(run.ok, format, run.failed), `claude-chats-${fileStamp()}.zip`);
+    const run = await fetchConversations(chats, `Exporting ${plural(chats.length, noun)}`);
+    if (run.ok.length) download(buildZip(run.ok, format, run.failed), `claude-${noun}s-${fileStamp()}.zip`);
     await run.ui.finish(summaryHtml([
-      run.ok.length ? `Exported ${plural(run.ok.length, 'chat')}. Check your downloads.` : 'Nothing was exported.',
+      run.ok.length ? `Exported ${plural(run.ok.length, noun)}. Check your downloads.` : 'Nothing was exported.',
     ], run));
   }
 
   async function deleteChats(chats) {
     assert(chats.length > 0, 'delete needs a selection');
+    const noun = nounFor(chats);
+    const ch = noun === 'thread' ? S.channels.find(x => x.id === chats[0].channel) : null;
+    const working = chats.filter(c => c.status === 'working').length;
     const choice = await showDialog({
-      title: `Delete ${plural(chats.length, 'chat')}?`,
-      html: `<p>Deleted chats can't be recovered from claude.ai.</p>${titleList(chats)}
-        <label class="check"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON). Chats that can't be backed up aren't deleted.</label>`,
-      confirmLabel: `Delete ${plural(chats.length, 'chat')}`,
+      title: `Delete ${plural(chats.length, noun)}?`,
+      html: `<p>Deleted ${noun}s can't be recovered from claude.ai.</p>`
+        + (ch?.shared ? '<p class="warn" data-f="sharedwarn">This Cowork project has other members. Deleting a thread deletes it for everyone.</p>' : '')
+        + (working ? `<p class="warn">Claude is still working in ${plural(working, 'thread')}.</p>` : '')
+        + `${titleList(chats)}
+        <label class="check"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON${ch ? ' of the messages, not of attached files' : ''}). ${ch ? 'Threads' : 'Chats'} that can't be backed up aren't deleted.</label>`,
+      confirmLabel: `Delete ${plural(chats.length, noun)}`,
       danger: true,
       wire: d => () => ({ backup: d.querySelector('[data-f=backup]').checked }),
     });
@@ -1296,41 +1496,42 @@
     let toDelete = chats;
     const notes = [];
     if (choice.backup) {
-      const backup = await fetchConversations(chats, `Backing up ${plural(chats.length, 'chat')}`);
+      const backup = await fetchConversations(chats, `Backing up ${plural(chats.length, noun)}`);
       if (backup.cancelled || backup.stopReason) {
         await backup.ui.finish(summaryHtml(['Nothing was deleted.'], backup));
         return;
       }
-      if (backup.ok.length) download(buildZip(backup.ok, 'both', backup.failed), `claude-chats-backup-${fileStamp()}.zip`);
+      if (backup.ok.length) download(buildZip(backup.ok, 'both', backup.failed), `claude-${noun}s-backup-${fileStamp()}.zip`);
       const saved = new Set(backup.ok.map(r => r.step.uuid));
       toDelete = chats.filter(c => saved.has(c.uuid));
-      notes.push(`Backup of ${plural(toDelete.length, 'chat')} downloaded.`);
-      if (backup.failed.length) notes.push(`${plural(backup.failed.length, 'chat')} couldn't be backed up, so ${backup.failed.length === 1 ? 'it was' : 'they were'} left alone.`);
+      notes.push(`Backup of ${plural(toDelete.length, noun)} downloaded.`);
+      if (backup.failed.length) notes.push(`${plural(backup.failed.length, noun)} couldn't be backed up, so ${backup.failed.length === 1 ? 'it was' : 'they were'} left alone.`);
     }
     const run = await runSteps({
-      title: `Deleting ${plural(toDelete.length, 'chat')}`,
+      title: `Deleting ${plural(toDelete.length, noun)}`,
       steps: toDelete,
       label: c => title(c),
       gap: WRITE_GAP_MS,
       work: async c => {
         try {
-          await api.remove(S.org, c.uuid);
+          await (c.thread ? api.removeThread(S.org, c) : api.remove(S.org, c.uuid));
         } catch (e) {
-          if (e.status !== 404) throw e; // already gone counts as deleted
+          if (!isGone(e)) throw e; // already gone counts as deleted
         }
       },
     });
     run.ui.note('Checking the result with claude.ai…');
-    await loadChats();
+    if (ch) showThreads(ch.id, await fetchThreads(S.org, ch.id));
+    else await loadChats();
     renderAll();
     const attempted = run.ok.map(r => r.step);
-    const still = attempted.filter(c => chatById(c.uuid));
-    for (const c of attempted) S.selected.delete(c.uuid);
+    const still = attempted.filter(c => itemById(c.uuid));
+    for (const c of attempted) picked().delete(c.uuid);
     renderSelection();
     await run.ui.finish(summaryHtml([
-      `${plural(attempted.length - still.length, 'chat')} deleted.`,
+      `${plural(attempted.length - still.length, noun)} deleted.`,
       ...notes,
-    ], run, still.length ? `${plural(still.length, 'chat')} still ${still.length === 1 ? 'shows' : 'show'} in claude.ai's list:` : '', still));
+    ], run, still.length ? `${plural(still.length, noun)} still ${still.length === 1 ? 'shows' : 'show'} in claude.ai's list:` : '', still));
   }
 
   // claude.ai deletes a project together with every chat in it at that moment.
@@ -1616,6 +1817,7 @@
       label: c => title(c),
       gap: READ_GAP_MS,
       work: async c => {
+        if (c.thread) return fetchThread(c);
         const conv = await api.chat(S.org, c.uuid);
         if (!conv || !Array.isArray(conv.chat_messages)) throw new Error('The chat came back in an unexpected shape.');
         return conv;
@@ -1812,7 +2014,7 @@
     const files = [];
     for (const { step: chat, result: conv } of conversations) {
       const base = fileBase(chat);
-      if (format !== 'json') files.push({ name: (format === 'both' ? 'markdown/' : '') + base + '.md', data: conversationMarkdown(conv, chat) });
+      if (format !== 'json') files.push({ name: (format === 'both' ? 'markdown/' : '') + base + '.md', data: conversationMarkdown(chat.thread ? threadAsChat(conv, chat) : conv, chat) });
       if (format !== 'md') files.push({ name: (format === 'both' ? 'json/' : '') + base + '.json', data: JSON.stringify(conv, null, 2) });
     }
     if (failed.length) {
@@ -1824,8 +2026,8 @@
   function conversationMarkdown(conv, chat) {
     const lines = [`# ${conv.name || title(chat)}`, ''];
     const meta = [
-      ['Link', CHAT_URL + conv.uuid],
-      ['Project', chat.project_uuid ? projectName(chat) : ''],
+      ['Link', 'https://claude.ai' + itemPath(chat)],
+      chat.thread ? ['Cowork project', channelName(chat)] : ['Project', chat.project_uuid ? projectName(chat) : ''],
       ['Started', fmtStamp(conv.created_at)],
       ['Last used', fmtStamp(conv.updated_at)],
       ['Model', conv.model],
@@ -1833,7 +2035,7 @@
     for (const [k, v] of meta) if (v) lines.push(`- ${k}: ${v}`);
     lines.push('', '---', '');
     for (const m of currentBranch(conv)) {
-      lines.push(`### ${m.sender === 'human' ? 'You' : 'Claude'}${m.created_at ? ' · ' + fmtStamp(m.created_at) : ''}`, '');
+      lines.push(`### ${speaker(m)}${m.created_at ? ' · ' + fmtStamp(m.created_at) : ''}`, '');
       lines.push(messageMarkdown(m) || '_(empty)_', '');
     }
     return lines.join('\n');
@@ -1894,7 +2096,9 @@
 
   function fileBase(chat) {
     const name = title(chat).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Untitled';
-    return `${(chat.created_at || '').slice(0, 10)} ${name} ${chat.uuid.slice(0, 8)}`.trim();
+    // Thread ids in one Cowork project all start alike, so theirs is told apart by its end.
+    const id = chat.thread ? chat.uuid.slice(-8) : chat.uuid.slice(0, 8);
+    return `${(chat.created_at || '').slice(0, 10)} ${name} ${id}`.trim();
   }
 
   function download(blob, filename) {
@@ -1978,6 +2182,51 @@
 
   function chatById(id) {
     return S.chats.find(c => c.uuid === id);
+  }
+
+  // The list shows chats, or the open Cowork project's threads, which have a
+  // selection of their own. These four answer for whichever is showing.
+  function listItems() {
+    return viewChannel() ? S.threads : S.chats;
+  }
+
+  function picked() {
+    return viewChannel() ? S.pickedThreads : S.selected;
+  }
+
+  function pickedItems() {
+    return listItems().filter(c => picked().has(c.uuid));
+  }
+
+  function itemById(id) {
+    return listItems().find(c => c.uuid === id) || chatById(id);
+  }
+
+  function itemPath(c) {
+    return c.thread ? `${channelPath(c.channel)}?thread=${encodeURIComponent(c.uuid)}` : `/chat/${c.uuid}`;
+  }
+
+  function nounFor(items) {
+    return items[0].thread ? 'thread' : 'chat';
+  }
+
+  // The tag for a thread's status. One this script doesn't know shows as claude.ai names it.
+  function threadStatus(t) {
+    return THREAD_STATUS[t.status] ?? t.status;
+  }
+
+  function channelName(t) {
+    return S.channels.find(ch => ch.id === t.channel)?.name || 'Unknown Cowork project';
+  }
+
+  function speaker(m) {
+    return m.sender !== 'human' ? 'Claude' : m.other ? 'Another member' : 'You';
+  }
+
+  // Whether an error means the thing is already gone. The Claude Code API
+  // answers 400 with a reason for a thread it can't find.
+  function isGone(e) {
+    return e.status === 404 || e.reason === 'message_not_found';
   }
 
   function title(c) {

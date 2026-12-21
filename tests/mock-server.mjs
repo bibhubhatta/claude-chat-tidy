@@ -43,6 +43,11 @@ export const CHANNEL = {
   team: 'chan_01TestTeamLaunch00000000',     // "Team launch", private but with 3 members
   archived: 'chan_01TestOldCowork000000000', // "Old Cowork project", archived
 };
+// Who writes in Cowork projects: the signed-in person, another member, and Claude.
+const ME = 'acct-0';
+const COLLEAGUE = 'acct-1';
+const AGENT = 'agent';
+const THREAD_STATUSES = ['needs_input', 'failed', 'working', 'idle', 'resolved', 'archived'];
 // Headers the Claude Code API needs, beyond the session cookie.
 const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -74,6 +79,7 @@ export async function startMockServer({ port = 0 } = {}) {
   const log = [];
   const faults = [];
   const delays = [];
+  const pageSize = { threads: 100, messages: 200 }; // the most a page holds; tests lower these
   let projectCounter = 100;
   let conversionCounter = 0;
 
@@ -139,9 +145,14 @@ export async function startMockServer({ port = 0 } = {}) {
         // As on claude.ai: the chat becomes a thread, and the original is archived.
         chat.archived = true;
         chat.moved_to = channel.id;
-        const thread = { id: `cmsg_test${String(channel.threads.length + 1).padStart(4, '0')}`, conversation_id: chat.uuid };
-        channel.threads.push(thread);
+        const thread = makeThread(channel, { title: chat.name, body: `Question for chat ${chat.n}`, replies: [[AGENT, `Answer for chat ${chat.n}.`]], conversation_id: chat.uuid });
         return reply(200, { thread_id: thread.id, channel_id: channel.id });
+      }
+      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(threads)(?:\/([^/]+))?)?$/);
+      if (ch) {
+        const channel = org.channels.get(ch[1]);
+        if (!channel) return reply(404, notFound(`channel ${ch[1]} not found`));
+        return channelCall(req, reply, u, body, org, channel, ch[2], ch[3]);
       }
       if (u.pathname === '/v1/code/project-conversions' && req.method === 'POST') {
         if (typeof body?.validate_only !== 'boolean') return reply(400, badRequest('validate_only must be a boolean'));
@@ -256,9 +267,48 @@ export async function startMockServer({ port = 0 } = {}) {
     return reply(404, notFound('Not found'));
   }
 
+  // Calls on one Cowork project, its thread list, or one of its threads.
+  function channelCall(req, reply, u, body, org, channel, part, threadId) {
+    const call = `${req.method} ${part || ''}${threadId ? '/id' : ''}`;
+    const cursor = Number(u.searchParams.get('cursor') || 0);
+    if (call === 'GET threads') {
+      const status = u.searchParams.get('status');
+      if (status && !THREAD_STATUSES.includes(status)) return reply(400, badRequest(`status: "${status}" is not a valid value`));
+      const limit = Math.min(Number(u.searchParams.get('limit')), pageSize.threads);
+      const sections = (status ? [status] : THREAD_STATUSES).map(s => {
+        const all = channel.threads.filter(t => t.status === s);
+        const more = cursor + limit < all.length;
+        return { count: String(all.length), data: all.slice(cursor, cursor + limit).map(t => threadRow(channel, t)), status: s, ...(status && more && { next_cursor: String(cursor + limit) }) };
+      });
+      return reply(200, { sections, truncated: !status && sections.some(s => Number(s.count) > s.data.length) });
+    }
+    const thread = threadId && channel.threads.find(t => t.id === threadId);
+    if (threadId && !thread) {
+      return reply(400, { type: 'error', error: { type: 'invalid_request_error', reason: 'message_not_found', message: 'channel message not found' } });
+    }
+    if (call === 'GET threads/id') {
+      // Newest page first, each page oldest message first, always with the message that started it.
+      const limit = Math.min(Number(u.searchParams.get('limit')), pageSize.messages);
+      const [root, ...replies] = thread.messages;
+      const end = replies.length - cursor;
+      const page = replies.slice(Math.max(0, end - limit), end);
+      return reply(200, { data: [root, ...page], earlier_turns: [], linked_sessions: [], ...(end > limit && { next_cursor: String(cursor + limit) }) });
+    }
+    if (call === 'PATCH threads/id') {
+      thread.display_name = body.display_name;
+      return reply(200, threadRow(channel, thread));
+    }
+    if (call === 'DELETE threads/id') {
+      channel.threads.splice(channel.threads.indexOf(thread), 1);
+      return reply(200, {});
+    }
+    return reply(404, notFound('Not found'));
+  }
+
   return {
     url,
     log,
+    pageSize,
     org: uuid => orgs.get(uuid),
     // Make the next `times` requests matching method and path fail with `status`.
     fail({ method, path, status, times = 1, retryAfter, body }) {
@@ -268,6 +318,8 @@ export async function startMockServer({ port = 0 } = {}) {
     delay({ method, path, ms }) {
       delays.push({ method, path, ms });
     },
+    // Add a thread to a Cowork project, as if from another tab.
+    addThread: (channelId, thread) => makeThread(orgs.get(TEAM_ORG).channels.get(channelId), thread),
     writes: () => log.filter(e => e.method !== 'GET'),
     close: () => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }),
   };
@@ -300,6 +352,7 @@ function createOrgs() {
     const project = n % 10 === 0 ? PROJECT.private : n % 10 === 1 ? PROJECT.shared : n % 37 === 3 ? PROJECT.archived : null;
     addChat(team, n, project);
   }
+  addThreads(team);
   const personal = {
     uuid: PERSONAL_ORG, name: 'Personal', capabilities: ['chat'],
     projects: new Map([['b1000000-0000-4000-8000-000000000001', makeProject('b1000000-0000-4000-8000-000000000001', 'Home projects', true)]]),
@@ -324,6 +377,50 @@ function addChat(org, n, project) {
     is_starred: n % 25 === 0,
     project_uuid: project,
   });
+}
+
+function addThreads(org) {
+  const research = org.channels.get(CHANNEL.research);
+  makeThread(research, {
+    title: 'Compare floor plans', body: 'Compare these floor plans', status: 'needs_input', age: 1, files: ['plans.pdf'],
+    replies: [
+      [AGENT, JSON.stringify({ kind: 'status', text: 'Floor plans\n\n✓ Read the PDF' })],
+      [AGENT, 'Plan B wastes less space. Should I go on?'],
+      [ME, 'Yes, go on.'],
+    ],
+  });
+  makeThread(research, { body: 'Summarize the site visit\nand list open questions', age: 200, replies: [[AGENT, 'Three questions are open.']] });
+  makeThread(research, { title: 'Draft the schedule', body: 'Draft it', status: 'working', age: 2 });
+  makeThread(research, { title: 'Old vendor list', body: 'List vendors', status: 'resolved', age: 40 });
+  makeThread(org.channels.get(CHANNEL.team), { title: 'Launch checklist', body: 'Write a checklist', author: COLLEAGUE, age: 3, replies: [[AGENT, 'Done.'], [ME, 'Thanks.']] });
+}
+
+// Adds a thread to a Cowork project. Replies are [author, text] pairs.
+function makeThread(channel, { title, body, author = ME, status = 'idle', age = 0, files = [], replies = [], conversation_id }) {
+  const id = n => `cmsg_${channel.id.slice(5)}T${String(++channel.messageCount).padStart(4, '0')}M${n}`;
+  const start = BASE_TIME - age * DAY;
+  const rootId = id(0);
+  const messages = [[author, body], ...replies].map(([by, text], i) => ({
+    id: i ? id(i) : rootId, thread_root_id: rootId, channel_id: channel.id, body: text,
+    created_at: new Date(start + i * 60_000).toISOString(),
+    ...(by === AGENT ? { author_agent_id: 'cagt_test' } : { author_account_id: by }),
+    attachments: i ? [] : files.map(filename => ({ filename })), attached_outputs: [],
+  }));
+  const thread = { id: rootId, title, status, messages, conversation_id };
+  channel.threads.push(thread);
+  return thread;
+}
+
+// A thread as claude.ai lists it: the message that started it, plus how it's going.
+function threadRow(channel, t) {
+  return {
+    ...t.messages[0],
+    ...(t.display_name && { display_name: t.display_name }),
+    bound_sessions: t.title ? [{ id: `cse_${t.id.slice(5)}`, title: t.title, status: 'active' }] : [],
+    last_reply_at: t.messages.length > 1 ? t.messages.at(-1).created_at : null,
+    reply_count: String(t.messages.length - 1), thread_status: t.status,
+    thread_url: `https://claude.ai/code/project/${channel.id}?thread=${t.id}`,
+  };
 }
 
 function makeProject(uuid, name, isPrivate, { owner = true, docs = 0, files = 0 } = {}) {
@@ -392,9 +489,9 @@ function fromTaggedId(prefix, id) {
   return hex.length === 32 ? `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}` : null;
 }
 
-function makeChannel(id, name, { members = 1, archived = false } = {}) {
+function makeChannel(id, name, { members = 1, archived = false, owner = true } = {}) {
   return {
-    id, name, members, threads: [],
+    id, name, members, owner, threads: [], messageCount: 0,
     archived_at: archived ? '2026-09-01T00:00:00Z' : null,
     created_at: new Date(BASE_TIME - 30 * DAY).toISOString(),
   };
@@ -421,7 +518,8 @@ function channelItem(ch, withMembers) {
   return {
     id: ch.id, name: ch.name, icon: null, color: null, visibility: 'private', topic: '',
     archived_at: ch.archived_at, disabled_at: null, created_at: ch.created_at, updated_at: ch.created_at,
-    caller_relations: ['owner', 'member'], caller_own_project: true, unavailable_actions: [],
+    caller_relations: ch.owner ? ['owner', 'member'] : ['member'], caller_own_project: ch.owner, unavailable_actions: [],
+    membership: { account_id: ME, role: ch.owner ? 'owner' : 'member' },
     thread_count: '0', // claude.ai sends it as a string, and it lags behind imports
     ...(withMembers && { members: Array.from({ length: ch.members }, (_, i) => member(i)) }),
   };
