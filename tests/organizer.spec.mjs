@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
-  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, DELETE_DAYS, chatId,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, chatId,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -1362,7 +1362,7 @@ test('58. the thread menu offers no move, and threads do not drag', async ({ pag
   const [a, b] = channel(CHANNEL.research).threads;
   await expect(row(page, a.id)).toHaveAttribute('draggable', 'false');
   await row(page, a.id).click({ button: 'right' });
-  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Resolve', 'Export…', 'Delete…']);
+  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Mark as unread', 'Resolve', 'Export…', 'Delete…']);
   await page.keyboard.press('Escape');
 
   await selectChats(page, [a.id, b.id]);
@@ -1745,4 +1745,96 @@ test('80. a chat that could not be starred is reported', async ({ page }) => {
 test('81. threads have no star', async ({ page }) => {
   await openChannel(page, CHANNEL.research);
   await expect(action(page, 'star')).toBeHidden();
+});
+
+// ---------------------------------------------------------------- reading state and the More button
+
+const calls = () => mock.writes().map(w => [w.method, w.path.split('/').slice(-2).join('/'), w.body]);
+const dot = (page, id) => row(page, id).locator('.dot');
+
+async function more(page, name) {
+  await action(page, 'more').click();
+  await menuItem(page, name).click();
+}
+
+test('82. mark one chat as unread and read again', async ({ page }) => {
+  const id = chatId(12);
+  await expect(page.locator('.row .dot')).toHaveCount(0);
+  await expect(action(page, 'more')).toBeDisabled();
+  await check(page, id);
+  await more(page, 'Mark as unread');
+  await expect(dot(page, id)).toBeVisible();
+  await expect(page.locator('#modal')).toBeHidden(); // nothing to confirm or close
+  await page.locator('#reload').click(); // and claude.ai's list agrees
+  await expect(dot(page, id)).toBeVisible();
+  await row(page, id).click({ button: 'right' });
+  await menuItem(page, 'Mark as read').click();
+  await expect(dot(page, id)).toHaveCount(0);
+  expect(calls()).toEqual([['POST', `${id}/read_state`, { state: 'unread' }], ['POST', `${id}/read_state`, { state: 'read' }]]);
+});
+
+test('83. a chat with a new star is not shown as unread', async ({ page }) => {
+  const id = chatId(12);
+  mock.org(TEAM_ORG).chats.get(id).updated_at = new Date().toISOString(); // as starring and moving do
+  await page.locator('#reload').click();
+  await expect(page.locator('.row').first()).toHaveAttribute('data-id', id);
+  await expect(page.locator('.row .dot')).toHaveCount(0);
+});
+
+test('84. mark a selection as unread, leaving out chats that cannot be marked', async ({ page }) => {
+  const never = chatId(NEVER_ANSWERED);
+  await row(page, never).click({ button: 'right' });
+  await expect(menuItem(page, 'Mark as unread')).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  const ids = [12, 13].map(n => chatId(n));
+  await selectChats(page, [...ids, never]);
+  await more(page, 'Mark as unread');
+  await expect(body(page)).toContainText('2 chats marked as unread.');
+  await finishDialog(page);
+  await expect(page.locator('.row .dot')).toHaveCount(2);
+  expect(calls().map(([, path]) => path).sort()).toEqual(ids.map(id => `${id}/read_state`).sort());
+
+  await selectChats(page, ids);
+  await more(page, 'Mark as read'); // all that can be marked are unread
+  await expect(body(page)).toContainText('2 chats marked as read.');
+  await finishDialog(page);
+  await expect(page.locator('.row .dot')).toHaveCount(0);
+});
+
+test('85. mark threads as unread', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const [plans, draft, old] = ['Compare', 'Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
+  await row(page, plans.id).click({ button: 'right' });
+  await menuItem(page, 'Mark as unread').click();
+  await expect(dot(page, plans.id)).toBeVisible();
+  const [write] = mock.writes();
+  expect([write.method, write.path]).toEqual(['POST', `/v1/code/channels/${CHANNEL.research}/mark_read`]);
+  expect(write.body).toEqual({ thread_id: plans.id, last_read_message_id: plans.id, allow_rewind: true });
+  await row(page, plans.id).click({ button: 'right' });
+  await menuItem(page, 'Mark as read').click();
+  await expect(dot(page, plans.id)).toHaveCount(0);
+  expect(mock.writes().at(-1).body).toEqual({ thread_id: plans.id });
+
+  await selectChats(page, [old.id, draft.id]); // Draft has no replies, so it can't be unread
+  await more(page, 'Mark as unread');
+  await expect(body(page)).toContainText('1 thread marked as unread.');
+  await expect(body(page)).toContainText("Draft the schedule: claude.ai didn't mark this thread.");
+  await finishDialog(page);
+  await expect(dot(page, old.id)).toBeVisible();
+  await expect(page.locator('#count')).toHaveText('1 selected');
+});
+
+test('86. the More button opens the menu for the whole selection', async ({ page }) => {
+  await selectChats(page, [12, 13].map(n => chatId(n)));
+  await action(page, 'more').focus();
+  await page.keyboard.press('Enter');
+  await expect(menu(page).locator('.mhead')).toHaveText('2 selected chats');
+  await expect(menuItem(page, 'Move to project…')).toBeFocused();
+  const box = await menu(page).boundingBox();
+  const btn = await action(page, 'more').boundingBox();
+  expect(Math.abs(box.y - (btn.y + btn.height))).toBeLessThan(10);
+  await page.keyboard.press('Escape');
+  await expect(menu(page)).toBeHidden();
+  expect(mock.writes()).toEqual([]);
 });

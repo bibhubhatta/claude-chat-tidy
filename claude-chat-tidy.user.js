@@ -147,6 +147,7 @@
     chat: (org, id) => request('GET', `/api/organizations/${org}/chat_conversations/${id}?tree=True&rendering_mode=messages`),
     rename: (org, id, name) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { name }),
     star: (org, id, starred) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { is_starred: starred }),
+    markChat: (org, id, unread) => request('POST', `/api/organizations/${org}/chat_conversations/${id}/read_state`, { state: unread ? 'unread' : 'read' }),
     remove: (org, id) => request('DELETE', `/api/organizations/${org}/chat_conversations/${id}`),
     move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
     createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
@@ -166,6 +167,9 @@
       code(org, 'GET', `${threadApi(t)}?limit=${THREAD_PAGE}&newest_first=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
     renameThread: (org, t, name) => code(org, 'PATCH', threadApi(t), { display_name: name }),
     resolveThread: (org, t, resolved) => code(org, 'PATCH', threadApi(t), { resolved }),
+    // Unread means read only up to the message that started the thread.
+    markThread: (org, t, unread) => code(org, 'POST', `${channelApi(t.channel)}/mark_read`,
+      { thread_id: t.uuid, ...(unread && { last_read_message_id: t.uuid, allow_rewind: true }) }),
     removeThread: (org, t) => code(org, 'DELETE', threadApi(t)),
     importCheck: (org, id) => code(org, 'POST', '/v1/code/channels/thread_import_check', { source: { type: 'chat', conversation_id: id } }),
     // claude.ai turns the chat into a thread, archives the original at once and
@@ -499,6 +503,8 @@
       name: named || clip(threadText(t.body).trim().split('\n')[0], 120) || 'Untitled thread',
       created_at: t.created_at || '',
       updated_at: t.last_reply_at || t.created_at || '',
+      markable: true,
+      unread: !!t.has_unread,
       raw: t,
     };
   }
@@ -625,6 +631,10 @@
       project_uuid: c.project_uuid || c.project?.uuid || null,
       project_name: c.project?.name || '',
       is_starred: !!c.is_starred,
+      // claude.ai compares when Claude last finished replying with when the chat
+      // was last read. A chat it has no reply time for can't be marked.
+      markable: !!c.last_settled_at,
+      unread: !!c.last_read_at && Date.parse(c.last_settled_at) > Date.parse(c.last_read_at),
       model: c.model || '',
     };
   }
@@ -678,6 +688,7 @@
             <button type="button" data-act="resolve" hidden>Resolve</button>
             <button type="button" data-act="reopen" hidden>Reopen</button>
             <button type="button" data-act="export">Export</button>
+            <button type="button" data-act="more" aria-haspopup="menu">More ▾</button>
             <button type="button" data-act="delete" class="danger-outline">Delete</button>
             <button type="button" data-act="clear">Clear</button>
           </div>
@@ -722,7 +733,9 @@
     for (const bar of [app.querySelector('.selbar'), refs.pbar]) {
       bar.addEventListener('click', e => {
         const btn = e.target.closest('button[data-act]');
-        if (btn && !btn.disabled) action(btn.dataset.act);
+        if (!btn || btn.disabled) return;
+        if (btn.dataset.act === 'more') openSelectionMenu(btn);
+        else action(btn.dataset.act);
       });
     }
     refs.list.addEventListener('click', onListClick);
@@ -749,15 +762,17 @@
       const row = e.target.closest('.row');
       if (!row || e.target.closest('a') || S.busy) return; // the ↗ link keeps the browser's own menu
       const items = gestureChats(row.dataset.id);
-      openMenu(e, items[0].thread ? threadMenu(items) : chatMenu(items), row);
+      e.preventDefault();
+      openMenu(e.clientX, e.clientY, itemMenu(items), row);
     });
     refs.side.addEventListener('contextmenu', e => {
       const nav = e.target.closest('.nav[data-view]');
       if (!nav || S.busy) return;
       const p = S.projects.find(x => x.uuid === nav.dataset.view);
       const ch = S.channels.find(x => x.id === nav.dataset.view);
-      if (p) openMenu(e, projectMenu(p), nav);
-      else if (ch) openMenu(e, channelMenu(ch), nav);
+      if (!p && !ch) return;
+      e.preventDefault();
+      openMenu(e.clientX, e.clientY, p ? projectMenu(p) : channelMenu(ch), nav);
     });
     refs.menu.addEventListener('click', e => {
       if (e.target.closest('a')) return void closeMenu(); // the browser opens the link
@@ -897,6 +912,17 @@
 
   // ---------------------------------------------------------------- context menu
 
+  // The toolbar's More button: everything the selection's own menu offers.
+  function openSelectionMenu(btn) {
+    const { left, bottom } = btn.getBoundingClientRect();
+    openMenu(left, bottom + 4, itemMenu(pickedItems()), btn);
+  }
+
+  function itemMenu(items) {
+    assert(items.length > 0, 'a menu needs chats or threads');
+    return items[0].thread ? threadMenu(items) : chatMenu(items);
+  }
+
   // Menu items: { label, run, disabled?, danger?, why? } runs an action,
   // { label, href } opens a link in a new tab, { head } is a heading and
   // 'sep' a divider. Falsy entries are skipped.
@@ -912,6 +938,7 @@
       S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
       { label: starLabel(chats), run: () => starChats(chats) },
+      { label: markLabel(chats), run: () => markItems(chats), disabled: !chats.some(c => c.markable), why: 'claude.ai can mark only chats Claude has replied in.' },
       { label: 'Export…', run: () => exportChats(chats) },
       'sep',
       { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteChats(chats), danger: true },
@@ -952,6 +979,7 @@
       { head: one ? title(threads[0]) : `${plural(threads.length, 'selected thread')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: itemPath(threads[0]) },
       { label: 'Rename…', run: () => renameOne(threads[0]), disabled: !one },
+      { label: markLabel(threads), run: () => markItems(threads) },
       open.length && { label: one ? 'Resolve' : `Resolve ${plural(open.length, 'thread')}`, run: () => resolveThreads(open, true) },
       resolved.length && { label: one ? 'Reopen' : `Reopen ${plural(resolved.length, 'thread')}`, run: () => resolveThreads(resolved, false) },
       { label: 'Export…', run: () => exportChats(threads) },
@@ -960,8 +988,7 @@
     ];
   }
 
-  function openMenu(e, items, mark) {
-    e.preventDefault();
+  function openMenu(left, top, items, mark) {
     closeMenu();
     const m = ui.menu;
     menuRuns = [];
@@ -982,8 +1009,8 @@
     m.style.left = m.style.top = '0px';
     m.hidden = false;
     const { width, height } = m.getBoundingClientRect();
-    const x = e.clientX + width + 4 <= innerWidth ? e.clientX : e.clientX - width;
-    const y = e.clientY + height + 4 <= innerHeight ? e.clientY : e.clientY - height;
+    const x = left + width + 4 <= innerWidth ? left : left - width;
+    const y = top + height + 4 <= innerHeight ? top : top - height;
     m.style.left = `${Math.max(4, x)}px`;
     m.style.top = `${Math.max(4, y)}px`;
     menuItems()[0]?.focus({ preventScroll: true });
@@ -1114,7 +1141,7 @@
     // Threads can't be moved, so they don't drag.
     return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
-      + `<div class="cell"><div class="t">${c.is_starred ? '<span class="star" title="Starred">★</span>' : ''}${esc(t)}</div>`
+      + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${c.is_starred ? '<span class="star" title="Starred">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${project}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
       + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
   }
@@ -1136,7 +1163,7 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, star: n > 0, export: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, star: n > 0, export: n > 0, more: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const threads = !!viewChannel(); // threads can't be moved or imported
@@ -1560,6 +1587,23 @@
       work: c => api.star(S.org, c.uuid, starred),
       holds: c => !c || c.is_starred === starred,
       apply: c => { c.is_starred = starred; },
+    });
+  }
+
+  // Marks chats or threads unread, or read when all of them are unread
+  // already, as the menu says.
+  async function markItems(items) {
+    const unread = !allUnread(items);
+    await changeEach(items.filter(c => c.markable && c.unread !== unread), {
+      doing: 'Marking',
+      did: `marked as ${unread ? 'unread' : 'read'}`,
+      work: async c => {
+        const res = await (c.thread ? api.markThread(S.org, c, unread) : api.markChat(S.org, c.uuid, unread));
+        const refused = c.thread ? res?.thread_has_unread === !unread : res?.written === false;
+        if (refused) throw new Error(`claude.ai didn't mark this ${nounFor([c])}. It may have no replies.`);
+      },
+      holds: c => !c || c.unread === unread,
+      apply: c => { c.unread = unread; },
     });
   }
 
@@ -2469,6 +2513,15 @@
     return allStarred(chats) ? 'Unstar' : 'Star';
   }
 
+  function allUnread(items) {
+    const markable = items.filter(c => c.markable);
+    return markable.length > 0 && markable.every(c => c.unread);
+  }
+
+  function markLabel(items) {
+    return allUnread(items) ? 'Mark as read' : 'Mark as unread';
+  }
+
   function isResolved(t) {
     return t.status === 'resolved';
   }
@@ -2712,7 +2765,8 @@
     }
     .cell { flex: 1; min-width: 0; }
     .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
-    .star { color: var(--acc); margin-right: 4px; }
+    .star, .dot { color: var(--acc); margin-right: 4px; }
+    .dot { font-size: 10px; vertical-align: 1px; }
     .m { display: flex; gap: 10px; color: var(--muted); font-size: 12px; min-width: 0; }
     .ptag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 50%; }
     .open { color: var(--muted); text-decoration: none; padding: 4px 8px; border-radius: 6px; }
