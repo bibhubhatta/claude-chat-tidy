@@ -842,7 +842,7 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
   });
   const entries = page.locator('#side .navhead:has-text("Cowork projects") ~ .nav');
   await expect(entries.locator('.nl')).toHaveText(['Research notes', 'Team launch', 'Old Cowork project']);
-  await expect(entries.locator('.nc')).toHaveCount(0);
+  await expect(entries.locator('.nc')).toHaveText(['4', '1', '0']); // their threads, counted
   await expect(nav(page, CHANNEL.team).locator('.tag.shared')).toHaveText('Shared');
   await expect(nav(page, CHANNEL.research).locator('.tag')).toHaveCount(0);
   await expect(nav(page, CHANNEL.archived).locator('.tag')).toHaveText('Archived');
@@ -1232,12 +1232,17 @@ const threadPath = (channelId, t) => `/v1/code/channels/${channelId}/threads/${t
 const threadLists = () => mock.log.filter(e => e.method === 'GET' && /\/channels\/[^/]+\/threads$/.test(e.path));
 const threadRows = async page => (await page.locator('.row .t').allTextContents()).map(t => t.trim());
 
+// Wait for the counts in the sidebar, which are read in the background.
+const counted = page => expect(page.locator('#side .nc', { hasText: /^$/ })).toHaveCount(0);
+
 async function openChannel(page, id) {
   await nav(page, id).click();
   await expect(page.locator('.row')).toHaveCount(channel(id).threads.length);
 }
 
 test('51. a Cowork project lists its threads', async ({ page }) => {
+  await counted(page);
+  mock.log.length = 0;
   await openChannel(page, CHANNEL.research);
   expect(await threadRows(page)).toEqual(['Compare floor plans', 'Draft the schedule', 'Old vendor list', 'Summarize the site visit']);
   await expect(page.locator('#pbar')).toContainText('4 threads');
@@ -1269,6 +1274,8 @@ test('51. a Cowork project lists its threads', async ({ page }) => {
 });
 
 test('52. a long thread list is read page by page', async ({ page }) => {
+  await counted(page);
+  mock.log.length = 0;
   mock.pageSize.threads = 2;
   for (let n = 1; n <= 5; n++) mock.addThread(CHANNEL.research, { title: `Extra ${n}`, body: 'Hi' });
   await openChannel(page, CHANNEL.research); // 9 threads, 6 of them idle
@@ -1278,6 +1285,7 @@ test('52. a long thread list is read page by page', async ({ page }) => {
 });
 
 test('53. a thread list failure shows in the list', async ({ page }) => {
+  await counted(page);
   mock.fail({ method: 'GET', path: `${CHANNEL.research}/threads`, status: 500 });
   await nav(page, CHANNEL.research).click();
   await expect(page.locator('#list .empty')).toHaveText("Couldn't load its threads. claude.ai answered 500: Injected 500.");
@@ -1287,6 +1295,7 @@ test('53. a thread list failure shows in the list', async ({ page }) => {
 });
 
 test('54. a slow answer for one Cowork project never shows in another', async ({ page }) => {
+  await counted(page);
   mock.delay({ method: 'GET', path: `${CHANNEL.research}/threads`, ms: 600 });
   const late = page.waitForResponse(r => r.url().includes(`${CHANNEL.research}/threads`));
   await nav(page, CHANNEL.research).click();
@@ -1545,4 +1554,69 @@ test('69. an empty Cowork project is deleted without a backup', async ({ page })
   await confirm(page).click();
   await expect(body(page)).toContainText('Cowork project “Old Cowork project” deleted.');
   expect(channel(CHANNEL.archived)).toBeUndefined();
+});
+
+// ---------------------------------------------------------------- thread counts in the sidebar
+
+const count = (page, id) => nav(page, id).locator('.nc');
+
+test('71. thread counts follow deletes, new projects and imports', async ({ page }) => {
+  await expect(count(page, CHANNEL.research)).toHaveText('4');
+  await openChannel(page, CHANNEL.research);
+  await check(page, threadNamed(CHANNEL.research, 'Old').id);
+  await action(page, 'delete').click();
+  await page.locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await finishDialog(page);
+  await expect(count(page, CHANNEL.research)).toHaveText('3');
+
+  await page.getByRole('button', { name: 'New Cowork project' }).click();
+  await page.locator('[data-f=name]').fill('Garden');
+  await confirm(page).click();
+  await expect(page.locator('#side .nav', { hasText: 'Garden' }).locator('.nc')).toHaveText('0');
+
+  await nav(page, 'all').click();
+  await row(page, importable()[0].uuid).dragTo(nav(page, CHANNEL.team));
+  await page.locator('[data-f=backup]').uncheck();
+  await confirm(page).click();
+  await finishDialog(page);
+  await expect(count(page, CHANNEL.team)).toHaveText('2');
+});
+
+test('72. a long thread list is counted in full', async ({ page }) => {
+  await counted(page);
+  mock.pageSize.threads = 2;
+  for (let n = 1; n <= 5; n++) mock.addThread(CHANNEL.research, { title: `Extra ${n}`, body: 'Hi' });
+  await page.locator('#reload').click();
+  await expect(count(page, CHANNEL.research)).toHaveText('9');
+});
+
+test('73. a count that fails stays blank and the others still show', async ({ page }) => {
+  await counted(page);
+  mock.fail({ method: 'GET', path: `${CHANNEL.research}/threads`, status: 403 });
+  await page.locator('#reload').click();
+  await expect(count(page, CHANNEL.team)).toHaveText('1');
+  await expect(count(page, CHANNEL.archived)).toHaveText('0');
+  await expect(count(page, CHANNEL.research)).toHaveText('');
+  await expect(page.locator('#banner')).toBeHidden();
+  await openChannel(page, CHANNEL.research); // opening it reads it again
+  await expect(count(page, CHANNEL.research)).toHaveText('4');
+});
+
+test('74. counting waits while chats are being changed', async ({ page }) => {
+  await counted(page);
+  mock.delay({ method: 'GET', path: `${CHANNEL.research}/threads`, ms: 700 }); // the second one counted
+  await page.locator('#reload').click();
+  await expect(page.locator('#status')).toContainText('loaded');
+  await openDelete(page, [12, 13, 14].map(n => chatId(n)));
+  await page.locator('[data-f=backup]').uncheck();
+  mock.log.length = 0;
+  await confirm(page).click();
+  await expect(body(page)).toContainText('3 chats deleted.');
+  const during = threadLists().length;
+  expect(during).toBeLessThanOrEqual(1); // at most the read already under way
+  await page.waitForTimeout(500);
+  expect(threadLists()).toHaveLength(during);
+  await finishDialog(page);
+  await counted(page);
 });
