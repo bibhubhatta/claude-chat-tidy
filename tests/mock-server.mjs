@@ -261,6 +261,7 @@ export async function startMockServer({ port = 0 } = {}) {
       if (req.method === 'GET') return reply(200, conversation(org, chat, u.searchParams.get('tree') === 'True'));
       if (req.method === 'PUT') {
         if (body && typeof body.name === 'string') chat.name = body.name;
+        if (body && typeof body.is_starred === 'boolean') chat.is_starred = body.is_starred;
         return reply(202, conversation(org, chat, false));
       }
       if (req.method === 'DELETE') {
