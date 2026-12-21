@@ -274,6 +274,7 @@ export async function startMockServer({ port = 0 } = {}) {
       if (req.method === 'PUT') {
         if (body && typeof body.name === 'string') chat.name = body.name;
         if (body && typeof body.is_starred === 'boolean') chat.is_starred = body.is_starred;
+        if (body && typeof body.is_archived === 'boolean') chat.archived = body.is_archived;
         return reply(202, conversation(org, chat, false));
       }
       if (req.method === 'DELETE') {

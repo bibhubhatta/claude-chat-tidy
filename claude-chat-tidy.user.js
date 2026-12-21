@@ -147,6 +147,8 @@
     chat: (org, id) => request('GET', `/api/organizations/${org}/chat_conversations/${id}?tree=True&rendering_mode=messages`),
     rename: (org, id, name) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { name }),
     star: (org, id, starred) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { is_starred: starred }),
+    // Archived chats leave the list this script reads (archived=false).
+    archive: (org, id) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { is_archived: true }),
     markChat: (org, id, unread) => request('POST', `/api/organizations/${org}/chat_conversations/${id}/read_state`, { state: unread ? 'unread' : 'read' }),
     remove: (org, id) => request('DELETE', `/api/organizations/${org}/chat_conversations/${id}`),
     move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
@@ -689,6 +691,7 @@
             <button type="button" data-act="reopen" hidden>Reopen</button>
             <button type="button" data-act="export">Export</button>
             <button type="button" data-act="more" aria-haspopup="menu">More ▾</button>
+            <button type="button" data-act="archive">Archive</button>
             <button type="button" data-act="delete" class="danger-outline">Delete</button>
             <button type="button" data-act="clear">Clear</button>
           </div>
@@ -941,6 +944,7 @@
       { label: markLabel(chats), run: () => markItems(chats), disabled: !chats.some(c => c.markable), why: 'claude.ai can mark only chats Claude has replied in.' },
       { label: 'Export…', run: () => exportChats(chats) },
       'sep',
+      { label: one ? 'Archive…' : `Archive ${plural(chats.length, 'chat')}…`, run: () => archiveChats(chats) },
       { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteChats(chats), danger: true },
     ];
   }
@@ -1163,11 +1167,11 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, star: n > 0, export: n > 0, more: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, star: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const threads = !!viewChannel(); // threads can't be moved or imported
-    for (const act of ['move', 'unproject', 'star']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
+    for (const act of ['move', 'unproject', 'star', 'archive']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
     for (const act of ['resolve', 'reopen']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = !threads;
     ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
     ui.app.querySelector('.selbar [data-act=star]').textContent = starLabel(items);
@@ -1258,6 +1262,7 @@
       case 'resolve': return guard(() => resolveThreads(chats.filter(resolvable), true));
       case 'reopen': return guard(() => resolveThreads(chats.filter(isResolved), false));
       case 'export': return guard(() => exportChats(chats));
+      case 'archive': return guard(() => archiveChats(chats));
       case 'delete': return guard(() => deleteChats(chats));
       case 'clear': picked().clear(); return renderSelection();
       case 'newchannel': return guard(() => newChannel());
@@ -1616,6 +1621,22 @@
       did: resolved ? 'resolved' : 'reopened',
       work: t => api.resolveThread(S.org, t, resolved),
       holds: t => !t || isResolved(t) === resolved,
+    });
+  }
+
+  // The organizer doesn't list archived chats, so the dialog says where to find them.
+  async function archiveChats(chats) {
+    const ok = await showDialog({
+      title: `Archive ${plural(chats.length, 'chat')}?`,
+      html: `<p>${chats.length === 1 ? 'It leaves' : 'They leave'} your chat list and ${chats.length === 1 ? 'isn’t' : 'aren’t'} deleted. To bring one back, open <b>Your library</b> in claude.ai and change <b>Active</b> to <b>Archived</b>.</p>${titleList(chats)}`,
+      confirmLabel: `Archive ${plural(chats.length, 'chat')}`,
+    });
+    if (!ok) return;
+    await changeEach(chats, {
+      doing: 'Archiving',
+      did: 'archived',
+      work: c => api.archive(S.org, c.uuid),
+      holds: c => !c,
     });
   }
 
