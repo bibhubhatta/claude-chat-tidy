@@ -2024,14 +2024,16 @@
         resolve(value);
       };
       closeModal = () => finish(null);
-      d.querySelector('[data-d=cancel]').addEventListener('click', () => finish(null));
+      const cancel = d.querySelector('[data-d=cancel]');
+      cancel.addEventListener('click', () => finish(null));
       const getValue = wire ? wire(d, ok) : null;
       ok.addEventListener('click', () => {
         if (ok.disabled) return;
         const value = getValue ? getValue() : true;
         if (value !== null && value !== undefined) finish(value);
       });
-      (d.querySelector('[autofocus]') || ok).focus();
+      // A key press meant for something else must not confirm a delete.
+      (d.querySelector('[autofocus]') || (danger ? cancel : ok)).focus();
     });
   }
 

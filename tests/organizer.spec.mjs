@@ -349,6 +349,17 @@ test('13. delete with backup', async ({ page }) => {
   await expect(page.locator('#status')).toContainText('226 chats');
 });
 
+test('70. a stray Enter or Space does not confirm a delete', async ({ page }) => {
+  await openDelete(page, [12, 13].map(n => chatId(n)));
+  for (const key of ['Enter', 'Space']) {
+    await expect(page.locator('#modal [data-d=cancel]')).toBeFocused();
+    await page.keyboard.press(key);
+    await expect(page.locator('#modal')).toBeHidden();
+    await action(page, 'delete').click();
+  }
+  expect(mock.writes()).toEqual([]);
+});
+
 test('14. backup failure leaves the chat alone', async ({ page }) => {
   const ids = [12, 13, 14].map(n => chatId(n));
   mock.fail({ method: 'GET', path: ids[1], status: 500 });
