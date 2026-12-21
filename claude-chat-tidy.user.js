@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.6.1
+// @version      0.7.0
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats and Cowork threads, and manage projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -113,6 +113,8 @@
     projects: [],
     channels: [],         // Cowork projects; claude.ai's API calls them channels
     channelsError: '',    // why the Cowork projects didn't load, if they didn't
+    threadCounts: new Map(), // Cowork project id -> how many threads it has, once read
+    countSeq: 0,
     threads: [],          // the threads of one Cowork project, read when it's opened
     threadsOf: null,      // the id of that Cowork project
     threadsLoading: false,
@@ -280,6 +282,8 @@
   async function loadAll() {
     hideBanner();
     S.loading = true;
+    S.countSeq++; // counts still being read are for the old list
+    S.threadCounts.clear();
     renderAll();
     try {
       setStatus('Loading projects…');
@@ -289,6 +293,7 @@
       if (!known) S.view = 'all';
       if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
+      countThreads();
     } catch (e) {
       setStatus('');
       throw e;
@@ -351,6 +356,33 @@
     showThreads(ch.id, threads, error);
   }
 
+  // Fills in the sidebar's missing thread counts, one Cowork project at a time
+  // and never during a bulk run. The count claude.ai lists with each project can
+  // be wrong, so this reads the threads. One that can't be read stays blank.
+  async function countThreads() {
+    const seq = ++S.countSeq;
+    for (const ch of S.channels.filter(x => !S.threadCounts.has(x.id))) {
+      while (S.busy) await sleep(READ_GAP_MS);
+      if (seq !== S.countSeq) return;
+      if (S.threadCounts.has(ch.id)) continue; // opened since
+      try {
+        const threads = await fetchThreads(S.org, ch.id);
+        if (seq !== S.countSeq) return;
+        showCount(ch.id, threads.length);
+      } catch (e) {
+        if (e.status === 401) return; // signed out, so the rest would fail too
+      }
+      await sleep(READ_GAP_MS);
+    }
+  }
+
+  // Changes only the number, so a drag over the sidebar isn't interrupted.
+  function showCount(channelId, n) {
+    S.threadCounts.set(channelId, n);
+    const el = ui.side.querySelector(`.nav[data-view="${CSS.escape(channelId)}"] .nc`);
+    if (el) el.textContent = n;
+  }
+
   function showThreads(channelId, threads, error = '') {
     S.threadsSeq++; // a read still under way is out of date
     const ids = new Set(threads.map(t => t.uuid));
@@ -358,6 +390,7 @@
     S.threadsOf = channelId;
     S.threadsLoading = false;
     S.threadsError = error;
+    if (!error) S.threadCounts.set(channelId, threads.length);
     S.pickedThreads = new Set([...S.pickedThreads].filter(id => ids.has(id)));
     if (S.previewId && !itemById(S.previewId)) closePreview();
     renderAll();
@@ -986,14 +1019,13 @@
       else none++;
       if (c.is_starred) starred++;
     }
-    // n is null for Cowork projects: the thread count claude.ai lists for them can be wrong.
     const item = (view, label, n, tags = '') =>
-      `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}${n === null ? '' : `<span class="nc">${n}</span>`}</button>`;
+      `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}<span class="nc">${n}</span></button>`;
     const projects = [...S.projects].sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
     const channels = [...S.channels].sort((a, b) => (closed(a) - closed(b)) || a.name.localeCompare(b.name));
     const cowork = channels.length || S.channelsError
       ? `<div class="navhead"><span>Cowork projects</span>${channels.length ? '<button type="button" class="link" data-act="newchannel" aria-label="New Cowork project">+ New</button>' : ''}</div>`
-        + channels.map(ch => item(ch.id, ch.name, null, channelTags(ch))).join('')
+        + channels.map(ch => item(ch.id, ch.name, S.threadCounts.get(ch.id) ?? '', channelTags(ch))).join('')
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('starred', 'Starred', starred)
@@ -1395,6 +1427,8 @@
     });
     run.ui.note('Checking the result with claude.ai…');
     await loadChats();
+    S.threadCounts.delete(target.id);
+    countThreads();
     renderAll();
     const sent = run.ok.map(r => r.step);
     const still = sent.filter(c => chatById(c.uuid));
@@ -1694,6 +1728,7 @@
     const res = await api.createChannel(S.org, name);
     if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
     S.channels.push(normalizeChannel(res.channel));
+    S.threadCounts.set(res.channel.id, 0);
     renderSide();
   }
 
@@ -1839,6 +1874,7 @@
     prog.note('Checking the result with claude.ai…');
     S.projects = await fetchProjects(S.org);
     await loadChannels();
+    countThreads();
     renderAll();
     await prog.finish(conversionSummary(p, outcome, S.projects.find(x => x.uuid === p.uuid)));
   }
