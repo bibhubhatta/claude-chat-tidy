@@ -842,8 +842,7 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
   await expect(page.locator('#pbar .pname')).toHaveText('Research notes');
   await expect(page.locator('#pbar').getByRole('link', { name: 'Open in claude.ai' })).toHaveAttribute('href', `/code/project/${CHANNEL.research}`);
   await expect(page.locator('#pbar [data-act=deleteproject]')).toHaveCount(0);
-  await expect(page.locator('.row')).toHaveCount(0);
-  await expect(page.locator('#list .empty')).toContainText('A Cowork project holds threads, not chats');
+  await expect(page.locator('.row')).toHaveCount(4); // its threads, not chats
 
   // Reload keeps the Cowork project open.
   await page.locator('#reload').click();
@@ -853,7 +852,6 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
   await nav(page, CHANNEL.team).click({ button: 'right' });
   await expect(menu(page).locator('.mhead')).toHaveText('Team launch');
   await expect(menuItem(page, 'Open in claude.ai')).toHaveAttribute('href', `/code/project/${CHANNEL.team}`);
-  await expect(menu(page).locator('button')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
   expect(mock.writes()).toEqual([]);
@@ -943,7 +941,7 @@ test('43. import chats into a Cowork project from the toolbar', async ({ page })
   const lastBackupRead = mock.log.findLastIndex(e => e.method === 'GET' && e.path.includes('/chat_conversations/'));
   expect(mock.log.indexOf(imports()[0])).toBeGreaterThan(lastBackupRead);
   expect(mock.log.some(e => e.path.includes('thread_import_report'))).toBe(false);
-  expect(mock.org(TEAM_ORG).channels.get(CHANNEL.research).threads.map(t => t.conversation_id)).toEqual(plain.map(c => c.uuid));
+  expect(mock.org(TEAM_ORG).channels.get(CHANNEL.research).threads.map(t => t.conversation_id).filter(Boolean)).toEqual(plain.map(c => c.uuid));
 
   await finishDialog(page);
   await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT - 2} chats`);
@@ -977,9 +975,11 @@ test('44. dropping chats onto a Cowork project imports them after confirming', a
   await finishDialog(page);
   await expect(row(page, id)).toHaveCount(0);
 
+  // The chat is a thread there now.
   await nav(page, CHANNEL.research).click();
-  await expect(page.locator('#list .empty')).toContainText('To import chats into it, drag them onto it');
+  await expect(page.locator('.row .t', { hasText: titleOf(mock.org(TEAM_ORG).chats.get(id)) })).toHaveCount(1);
   await nav(page, CHANNEL.archived).click();
+  await expect(page.locator('#list .empty')).toContainText('This Cowork project has no threads.');
   await expect(page.locator('#list .empty')).not.toContainText('To import chats');
 });
 
@@ -1211,4 +1211,216 @@ test('50. conversion problems are reported', async ({ page }) => {
   await expect(body(page).locator('.warn')).toHaveText('claude.ai finished with warnings. These parts failed: memory (memory_copy_failed). Check the Cowork project in claude.ai.');
   await finishDialog(page);
   await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveText('Moved to Cowork');
+});
+
+// ---------------------------------------------------------------- threads in Cowork projects
+
+const channel = id => mock.org(TEAM_ORG).channels.get(id);
+const threadNamed = (channelId, text) => channel(channelId).threads.find(t => (t.title || t.messages[0].body).startsWith(text));
+const threadPath = (channelId, t) => `/v1/code/channels/${channelId}/threads/${t.id}`;
+const threadLists = () => mock.log.filter(e => e.method === 'GET' && /\/channels\/[^/]+\/threads$/.test(e.path));
+const threadRows = async page => (await page.locator('.row .t').allTextContents()).map(t => t.trim());
+
+async function openChannel(page, id) {
+  await nav(page, id).click();
+  await expect(page.locator('.row')).toHaveCount(channel(id).threads.length);
+}
+
+test('51. a Cowork project lists its threads', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  expect(await threadRows(page)).toEqual(['Compare floor plans', 'Draft the schedule', 'Old vendor list', 'Summarize the site visit']);
+  await expect(page.locator('#pbar')).toContainText('4 threads');
+  expect(threadLists()).toHaveLength(1); // one read covers every status
+  expect(threadLists()[0].headers).toEqual(CODE_HEADERS);
+
+  const plans = threadNamed(CHANNEL.research, 'Compare');
+  await expect(row(page, plans.id).locator('.tag')).toHaveText('Needs input');
+  await expect(row(page, threadNamed(CHANNEL.research, 'Draft').id).locator('.tag')).toHaveText('Working');
+  await expect(row(page, threadNamed(CHANNEL.research, 'Old').id).locator('.tag')).toHaveText('Resolved');
+  await expect(row(page, threadNamed(CHANNEL.research, 'Summarize').id).locator('.tag')).toHaveCount(0);
+  await expect(row(page, plans.id).locator('a.open')).toHaveAttribute('href', `/code/project/${CHANNEL.research}?thread=${plans.id}`);
+
+  // The filters above the list work on threads too.
+  await page.locator('#q').fill('schedule');
+  await expect(page.locator('.row')).toHaveCount(1);
+  await page.locator('#q').fill('nothing like this');
+  await expect(page.locator('#list .empty')).toHaveText('No threads match.');
+  await page.locator('#q').fill('');
+  await page.locator('#age').selectOption('180');
+  await expect(page.locator('.row .t')).toHaveText(['Summarize the site visit']);
+  await page.locator('#age').selectOption('0');
+
+  await nav(page, CHANNEL.archived).click();
+  await expect(page.locator('#list .empty')).toHaveText('This Cowork project has no threads.');
+  await nav(page, 'all').click();
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('52. a long thread list is read page by page', async ({ page }) => {
+  mock.pageSize.threads = 2;
+  for (let n = 1; n <= 5; n++) mock.addThread(CHANNEL.research, { title: `Extra ${n}`, body: 'Hi' });
+  await openChannel(page, CHANNEL.research); // 9 threads, 6 of them idle
+  const idle = threadLists().filter(e => e.query.status === 'idle');
+  expect(idle.map(e => e.query.cursor)).toEqual([undefined, '2', '4']);
+  expect(new Set(threadLists().map(e => e.query.status))).toEqual(new Set([undefined, 'needs_input', 'failed', 'working', 'idle', 'resolved', 'archived']));
+});
+
+test('53. a thread list failure shows in the list', async ({ page }) => {
+  mock.fail({ method: 'GET', path: `${CHANNEL.research}/threads`, status: 500 });
+  await nav(page, CHANNEL.research).click();
+  await expect(page.locator('#list .empty')).toHaveText("Couldn't load its threads. claude.ai answered 500: Injected 500.");
+  await expect(page.locator('#pbar')).not.toContainText('0 threads');
+  await openChannel(page, CHANNEL.team);
+  await openChannel(page, CHANNEL.research); // opening it again reads it again
+});
+
+test('54. a slow answer for one Cowork project never shows in another', async ({ page }) => {
+  mock.delay({ method: 'GET', path: `${CHANNEL.research}/threads`, ms: 600 });
+  const late = page.waitForResponse(r => r.url().includes(`${CHANNEL.research}/threads`));
+  await nav(page, CHANNEL.research).click();
+  await expect(page.locator('#list .empty')).toHaveText('Loading…');
+  await openChannel(page, CHANNEL.team);
+  await late;
+  await expect(page.locator('.row .t')).toHaveText(['Launch checklist']);
+});
+
+test('55. chats and threads have separate selections', async ({ page }) => {
+  await selectChats(page, [chatId(12), chatId(13)]);
+  await openChannel(page, CHANNEL.research);
+  await expect(page.locator('#count')).toHaveText('');
+  await expect(action(page, 'delete')).toBeDisabled();
+  await check(page, threadNamed(CHANNEL.research, 'Old').id);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  for (const act of ['move', 'unproject', 'import']) await expect(action(page, act)).toBeHidden();
+  for (const act of ['rename', 'export', 'delete']) await expect(action(page, act)).toBeVisible();
+
+  await nav(page, 'all').click();
+  await expect(page.locator('#count')).toHaveText('2 selected');
+  await expect(action(page, 'move')).toBeVisible();
+  await openChannel(page, CHANNEL.team);
+  await expect(page.locator('#count')).toHaveText('');
+});
+
+test('56. preview a thread', async ({ page }) => {
+  mock.pageSize.messages = 2; // the thread takes two pages
+  await openChannel(page, CHANNEL.research);
+  await row(page, threadNamed(CHANNEL.research, 'Compare').id).locator('.t').click();
+  const preview = page.locator('#preview');
+  await expect(preview.locator('.pmeta')).toContainText('Cowork project: Research notes · Needs input');
+  await expect(preview.locator('.pmeta')).toContainText('4 messages');
+  await expect(preview.locator('.who')).toHaveText([/^You/, /^Claude/, /^Claude/, /^You/]);
+  await expect(preview.locator('.txt').nth(0)).toContainText('plans.pdf');
+  await expect(preview.locator('.txt').nth(1)).toContainText('✓ Read the PDF');
+  await expect(preview).not.toContainText('"kind"');
+
+  // Opening another project closes it.
+  await openChannel(page, CHANNEL.team);
+  await expect(preview).toBeHidden();
+  await page.locator('.row .t').click();
+  await expect(preview.locator('.who')).toHaveText([/^Another member/, /^Claude/, /^You/]);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('57. rename a thread', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const t = threadNamed(CHANNEL.research, 'Summarize');
+  await row(page, t.id).click({ button: 'right' });
+  await menuItem(page, 'Rename…').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Rename thread');
+  await expect(page.locator('[data-f=name]')).toHaveValue('Summarize the site visit');
+  await page.locator('[data-f=name]').fill('Site visit');
+  await confirm(page).click();
+  await expect(row(page, t.id).locator('.t')).toHaveText('Site visit');
+  expect(mock.writes().map(w => [w.method, w.path, w.body])).toEqual([['PATCH', threadPath(CHANNEL.research, t), { display_name: 'Site visit' }]]);
+  await page.locator('#reload').click();
+  await expect(row(page, t.id).locator('.t')).toHaveText('Site visit');
+});
+
+test('58. the thread menu offers no move, and threads do not drag', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const [a, b] = channel(CHANNEL.research).threads;
+  await expect(row(page, a.id)).toHaveAttribute('draggable', 'false');
+  await row(page, a.id).click({ button: 'right' });
+  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Export…', 'Delete…']);
+  await page.keyboard.press('Escape');
+
+  await selectChats(page, [a.id, b.id]);
+  await row(page, a.id).click({ button: 'right' });
+  await expect(menu(page).locator('.mhead')).toHaveText('2 selected threads');
+  await expect(menuItem(page, 'Rename…')).toBeDisabled();
+  await expect(menuItem(page, 'Delete 2 threads…')).toBeEnabled();
+});
+
+test('59. export threads', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  await page.locator('#all').click();
+  await action(page, 'export').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Export 4 threads');
+  const dl = page.waitForEvent('download');
+  await confirm(page).click();
+  const download = await dl;
+  expect(download.suggestedFilename()).toMatch(/^claude-threads-.*\.zip$/);
+  const entries = await readDownloadZip(download);
+  expect(entries.filter(e => e.name.startsWith('markdown/'))).toHaveLength(4);
+  expect(entries.filter(e => e.name.startsWith('json/'))).toHaveLength(4);
+  expect(new Set(entries.map(e => e.name)).size).toBe(entries.length);
+  const t = threadNamed(CHANNEL.research, 'Compare');
+  const md = entries.find(e => e.name.startsWith('markdown/') && e.name.includes('Compare floor plans')).text;
+  expect(md).toContain('Research notes');
+  expect(md).toContain(`https://claude.ai/code/project/${CHANNEL.research}?thread=${t.id}`);
+  expect(md).toContain('plans.pdf');
+  expect(md).toContain('Plan B wastes less space.');
+  const json = JSON.parse(entries.find(e => e.name.startsWith('json/') && e.name.includes('Compare floor plans')).text);
+  expect(json.messages.map(m => m.id)).toEqual(t.messages.map(m => m.id));
+  await expect(body(page)).toContainText('Exported 4 threads.');
+  expect(mock.writes()).toEqual([]);
+});
+
+test('60. delete threads with a backup', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const doomed = ['Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
+  await selectChats(page, doomed.map(t => t.id));
+  await action(page, 'delete').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Delete 2 threads?');
+  await expect(dialog(page).locator('.titles li')).toHaveCount(2);
+  await expect(body(page)).toContainText('Claude is still working in 1 thread.');
+  await expect(page.locator('[data-f=sharedwarn]')).toHaveCount(0);
+  const dl = page.waitForEvent('download');
+  await confirm(page).click();
+  const download = await dl;
+  expect(download.suggestedFilename()).toMatch(/^claude-threads-backup-.*\.zip$/);
+  expect(await readDownloadZip(download)).toHaveLength(4);
+  await expect(body(page)).toContainText('2 threads deleted.');
+  expect(mock.writes().map(w => [w.method, w.path]).sort()).toEqual(doomed.map(t => ['DELETE', threadPath(CHANNEL.research, t)]).sort());
+  await finishDialog(page);
+  await expect(page.locator('.row')).toHaveCount(2);
+  await expect(page.locator('#pbar')).toContainText('2 threads');
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats`);
+});
+
+test('61. a thread whose backup fails is not deleted', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const [kept, doomed] = ['Compare', 'Old'].map(name => threadNamed(CHANNEL.research, name));
+  mock.fail({ method: 'GET', path: kept.id, status: 500 });
+  await selectChats(page, [kept.id, doomed.id]);
+  await action(page, 'delete').click();
+  await confirm(page).click();
+  await expect(body(page)).toContainText("1 thread couldn't be backed up, so it was left alone.");
+  expect(deletes().map(d => d.path)).toEqual([threadPath(CHANNEL.research, doomed)]);
+});
+
+test('62. a thread deleted elsewhere counts as deleted', async ({ page }) => {
+  await openChannel(page, CHANNEL.team);
+  const [t] = channel(CHANNEL.team).threads;
+  await check(page, t.id);
+  await action(page, 'delete').click();
+  await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
+  await page.locator('[data-f=backup]').uncheck();
+  channel(CHANNEL.team).threads.length = 0;
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 thread deleted.');
+  await expect(body(page).locator('.err')).toHaveCount(0);
+  await finishDialog(page);
+  await expect(page.locator('.row')).toHaveCount(0);
 });
