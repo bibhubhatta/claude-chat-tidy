@@ -148,7 +148,13 @@ export async function startMockServer({ port = 0 } = {}) {
         const thread = makeThread(channel, { title: chat.name, body: `Question for chat ${chat.n}`, replies: [[AGENT, `Answer for chat ${chat.n}.`]], conversation_id: chat.uuid });
         return reply(200, { thread_id: thread.id, channel_id: channel.id });
       }
-      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(threads)(?:\/([^/]+))?)?$/);
+      if (u.pathname === '/v1/code/channels' && req.method === 'POST') {
+        if (typeof body?.name !== 'string' || !body.name.trim()) return reply(400, badRequest('name is required'));
+        const channel = makeChannel(`chan_01TestCreated${String(org.channels.size).padStart(10, '0')}`, body.name);
+        org.channels.set(channel.id, channel);
+        return reply(200, { channel: channelItem(channel, true) });
+      }
+      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|threads)(?:\/([^/]+))?)?$/);
       if (ch) {
         const channel = org.channels.get(ch[1]);
         if (!channel) return reply(404, notFound(`channel ${ch[1]} not found`));
@@ -271,6 +277,18 @@ export async function startMockServer({ port = 0 } = {}) {
   function channelCall(req, reply, u, body, org, channel, part, threadId) {
     const call = `${req.method} ${part || ''}${threadId ? '/id' : ''}`;
     const cursor = Number(u.searchParams.get('cursor') || 0);
+    if (call === 'PATCH ') {
+      channel.name = body.name;
+      return reply(200, { channel: channelItem(channel, true) });
+    }
+    if (call === 'DELETE ') {
+      org.channels.delete(channel.id);
+      return reply(200, {});
+    }
+    if (call === 'POST archive' || call === 'POST unarchive') {
+      channel.archived_at = part === 'archive' ? new Date().toISOString() : null;
+      return reply(200, { channel: channelItem(channel, true) });
+    }
     if (call === 'GET threads') {
       const status = u.searchParams.get('status');
       if (status && !THREAD_STATUSES.includes(status)) return reply(400, badRequest(`status: "${status}" is not a valid value`));
@@ -318,8 +336,12 @@ export async function startMockServer({ port = 0 } = {}) {
     delay({ method, path, ms }) {
       delays.push({ method, path, ms });
     },
-    // Add a thread to a Cowork project, as if from another tab.
+    // Add a thread to a Cowork project, or a reply from Claude to a thread, as if from another tab.
     addThread: (channelId, thread) => makeThread(orgs.get(TEAM_ORG).channels.get(channelId), thread),
+    addReply(thread, text) {
+      const [root] = thread.messages;
+      thread.messages.push({ ...root, id: `${root.id}R${thread.messages.length}`, body: text, created_at: new Date().toISOString(), author_account_id: undefined, author_agent_id: 'cagt_test', attachments: [] });
+    },
     writes: () => log.filter(e => e.method !== 'GET'),
     close: () => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }),
   };

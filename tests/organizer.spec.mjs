@@ -1424,3 +1424,110 @@ test('62. a thread deleted elsewhere counts as deleted', async ({ page }) => {
   await finishDialog(page);
   await expect(page.locator('.row')).toHaveCount(0);
 });
+
+// ---------------------------------------------------------------- managing Cowork projects
+
+const channelWrites = () => mock.writes().map(w => [w.method, w.path, w.body]);
+const pbarButton = (page, act) => page.locator(`#pbar button[data-act=${act}]`);
+
+async function openChannelDelete(page, id) {
+  await openChannel(page, id);
+  await pbarButton(page, 'deletechannel').click();
+  await expect(dialog(page).locator('h2')).toHaveText(`Delete Cowork project “${channel(id).name}”?`);
+}
+
+test('63. create, rename, archive and restore a Cowork project', async ({ page }) => {
+  await page.getByRole('button', { name: 'New Cowork project' }).click();
+  await expect(confirm(page)).toBeDisabled();
+  await page.locator('[data-f=name]').fill('  Garden plans ');
+  await confirm(page).click();
+  const entry = page.locator('#side .nav', { hasText: 'Garden plans' });
+  await expect(entry).toBeVisible();
+  const id = await entry.getAttribute('data-view');
+
+  await entry.click();
+  await pbarButton(page, 'renamechannel').click();
+  await page.locator('[data-f=name]').fill('Garden');
+  await confirm(page).click();
+  await expect(page.locator('#pbar .pname')).toHaveText('Garden');
+
+  await pbarButton(page, 'archivechannel').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Archive “Garden”?');
+  await confirm(page).click();
+  await expect(nav(page, id).locator('.tag')).toHaveText('Archived');
+  await nav(page, id).click({ button: 'right' });
+  await menuItem(page, 'Restore').click();
+  await expect(nav(page, id).locator('.tag')).toHaveCount(0);
+
+  const path = `/v1/code/channels/${id}`;
+  expect(channelWrites()).toEqual([
+    ['POST', '/v1/code/channels', { name: 'Garden plans', visibility: 'private' }],
+    ['PATCH', path, { name: 'Garden' }],
+    ['POST', `${path}/archive`, {}],
+    ['POST', `${path}/unarchive`, {}],
+  ]);
+});
+
+test('64. delete a Cowork project with a backup of its threads', async ({ page }) => {
+  await openChannelDelete(page, CHANNEL.research);
+  await expect(dialog(page).locator('.titles li')).toHaveCount(4);
+  await expect(confirm(page)).toHaveText('Delete project and 4 threads');
+  const dl = page.waitForEvent('download');
+  await confirm(page).click();
+  expect(await readDownloadZip(await dl)).toHaveLength(8);
+  await expect(body(page)).toContainText('Cowork project “Research notes” deleted.');
+  expect(mock.writes().map(w => [w.method, w.path])).toEqual([['DELETE', `/v1/code/channels/${CHANNEL.research}`]]);
+  await finishDialog(page);
+  await expect(nav(page, CHANNEL.research)).toHaveCount(0);
+  await expect(nav(page, 'all')).toHaveClass(/\bon\b/);
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+});
+
+test('65. a failed thread backup keeps the Cowork project', async ({ page }) => {
+  mock.fail({ method: 'GET', path: threadNamed(CHANNEL.research, 'Old').id, status: 500 });
+  await openChannelDelete(page, CHANNEL.research);
+  await confirm(page).click();
+  await expect(body(page)).toContainText("The Cowork project wasn't deleted, because 1 thread couldn't be backed up. Nothing was deleted.");
+  expect(mock.writes()).toEqual([]);
+});
+
+for (const [n, what, change] of [
+  [66, 'added', () => mock.addThread(CHANNEL.research, { title: 'Just added', body: 'Hi' })],
+  [67, 'answered', () => mock.addReply(threadNamed(CHANNEL.research, 'Draft'), 'Here is the schedule.')],
+]) {
+  test(`${n}. a thread ${what} since confirming stops the delete of its Cowork project`, async ({ page }) => {
+    await openChannelDelete(page, CHANNEL.research);
+    await page.locator('[data-f=backup]').uncheck();
+    change();
+    await confirm(page).click();
+    await expect(body(page)).toContainText("The Cowork project wasn't deleted.");
+    await expect(body(page)).toContainText("1 thread changed since you confirmed, so it wasn't deleted.");
+    await expect(body(page).locator('.titles').last()).toContainText(what === 'added' ? 'Just added' : 'Draft the schedule');
+    expect(mock.writes()).toEqual([]);
+    await finishDialog(page);
+    await expect(nav(page, CHANNEL.research)).toBeVisible();
+  });
+}
+
+test('68. shared Cowork projects warn, and only owners can change them', async ({ page }) => {
+  await openChannelDelete(page, CHANNEL.team);
+  await expect(page.locator('[data-f=sharedwarn]')).toContainText('deletes it for everyone');
+  await page.locator('#modal [data-d=cancel]').click();
+
+  channel(CHANNEL.team).owner = false;
+  await page.locator('#reload').click();
+  for (const act of ['renamechannel', 'archivechannel', 'deletechannel']) await expect(pbarButton(page, act)).toBeDisabled();
+  await nav(page, CHANNEL.team).click({ button: 'right' });
+  for (const name of ['Rename…', 'Archive…', 'Delete Cowork project…']) await expect(menuItem(page, name)).toBeDisabled();
+  await expect(menuItem(page, 'Open in claude.ai')).toBeEnabled();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('69. an empty Cowork project is deleted without a backup', async ({ page }) => {
+  await openChannelDelete(page, CHANNEL.archived);
+  await expect(body(page)).toContainText('It has no threads.');
+  await expect(page.locator('[data-f=backup]')).toHaveCount(0);
+  await confirm(page).click();
+  await expect(body(page)).toContainText('Cowork project “Old Cowork project” deleted.');
+  expect(channel(CHANNEL.archived)).toBeUndefined();
+});
