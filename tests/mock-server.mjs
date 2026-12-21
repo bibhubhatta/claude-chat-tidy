@@ -313,7 +313,8 @@ export async function startMockServer({ port = 0 } = {}) {
       return reply(200, { data: [root, ...page], earlier_turns: [], linked_sessions: [], ...(end > limit && { next_cursor: String(cursor + limit) }) });
     }
     if (call === 'PATCH threads/id') {
-      thread.display_name = body.display_name;
+      if ('display_name' in body) thread.display_name = body.display_name;
+      if ('resolved' in body) thread.status = body.resolved ? 'resolved' : 'idle';
       return reply(200, threadRow(channel, thread));
     }
     if (call === 'DELETE threads/id') {

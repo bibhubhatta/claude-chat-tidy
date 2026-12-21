@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.7.0
+// @version      0.8.0
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats and Cowork threads, and manage projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -164,6 +164,7 @@
     thread: (org, t, cursor) =>
       code(org, 'GET', `${threadApi(t)}?limit=${THREAD_PAGE}&newest_first=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
     renameThread: (org, t, name) => code(org, 'PATCH', threadApi(t), { display_name: name }),
+    resolveThread: (org, t, resolved) => code(org, 'PATCH', threadApi(t), { resolved }),
     removeThread: (org, t) => code(org, 'DELETE', threadApi(t)),
     importCheck: (org, id) => code(org, 'POST', '/v1/code/channels/thread_import_check', { source: { type: 'chat', conversation_id: id } }),
     // claude.ai turns the chat into a thread, archives the original at once and
@@ -672,6 +673,8 @@
             <button type="button" data-act="unproject">Remove from project</button>
             <button type="button" data-act="import" hidden>Import to Cowork</button>
             <button type="button" data-act="rename">Rename</button>
+            <button type="button" data-act="resolve" hidden>Resolve</button>
+            <button type="button" data-act="reopen" hidden>Reopen</button>
             <button type="button" data-act="export">Export</button>
             <button type="button" data-act="delete" class="danger-outline">Delete</button>
             <button type="button" data-act="clear">Clear</button>
@@ -940,10 +943,14 @@
   function threadMenu(threads) {
     const one = threads.length === 1;
     const hidden = threads.filter(t => !S.visible.includes(t.uuid)).length;
+    const open = threads.filter(resolvable);
+    const resolved = threads.filter(isResolved);
     return [
       { head: one ? title(threads[0]) : `${plural(threads.length, 'selected thread')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: itemPath(threads[0]) },
       { label: 'Rename…', run: () => renameOne(threads[0]), disabled: !one },
+      open.length && { label: one ? 'Resolve' : `Resolve ${plural(open.length, 'thread')}`, run: () => resolveThreads(open, true) },
+      resolved.length && { label: one ? 'Reopen' : `Reopen ${plural(resolved.length, 'thread')}`, run: () => resolveThreads(resolved, false) },
       { label: 'Export…', run: () => exportChats(threads) },
       'sep',
       { label: one ? 'Delete…' : `Delete ${plural(threads.length, 'thread')}…`, run: () => deleteChats(threads), danger: true },
@@ -1123,12 +1130,15 @@
     const hidden = n - shownSelected;
     ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
     const anyInProject = n > 0 && [...picked()].some(id => chatById(id)?.project_uuid);
+    const items = pickedItems();
     const enabled = {
+      resolve: items.some(resolvable), reopen: items.some(isResolved),
       move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, export: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const threads = !!viewChannel(); // threads can't be moved or imported
     for (const act of ['move', 'unproject']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
+    for (const act of ['resolve', 'reopen']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = !threads;
     ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
@@ -1213,6 +1223,8 @@
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
       case 'import': return guard(() => importChats(chats, null));
       case 'rename': return guard(() => renameOne(chats[0]));
+      case 'resolve': return guard(() => resolveThreads(chats.filter(resolvable), true));
+      case 'reopen': return guard(() => resolveThreads(chats.filter(isResolved), false));
       case 'export': return guard(() => exportChats(chats));
       case 'delete': return guard(() => deleteChats(chats));
       case 'clear': picked().clear(); return renderSelection();
@@ -1530,6 +1542,31 @@
     await run.ui.finish(summaryHtml([
       run.ok.length ? `Exported ${plural(run.ok.length, noun)}. Check your downloads.` : 'Nothing was exported.',
     ], run));
+  }
+
+  // Marks threads resolved, or reopens them. Either can be undone with the
+  // other, and Claude finishes work it has under way, so nothing asks first.
+  async function resolveThreads(threads, resolved) {
+    assert(threads.length > 0 && threads.every(resolved ? resolvable : isResolved), 'only threads this would change');
+    begin();
+    const run = await runSteps({
+      title: `${resolved ? 'Resolving' : 'Reopening'} ${plural(threads.length, 'thread')}`,
+      steps: threads,
+      label: t => title(t),
+      gap: WRITE_GAP_MS,
+      work: t => api.resolveThread(S.org, t, resolved),
+    });
+    run.ui.note('Checking the result with claude.ai…');
+    const channelId = threads[0].channel;
+    showThreads(channelId, await fetchThreads(S.org, channelId));
+    const sent = run.ok.map(r => r.step);
+    const still = sent.filter(t => itemById(t.uuid) && isResolved(itemById(t.uuid)) !== resolved);
+    for (const t of sent) picked().delete(t.uuid);
+    renderSelection();
+    if (sent.some(t => t.uuid === S.previewId)) openPreview(S.previewId);
+    await run.ui.finish(summaryHtml([
+      `${plural(sent.length - still.length, 'thread')} ${resolved ? 'resolved' : 'reopened'}.`,
+    ], run, still.length ? `${plural(still.length, 'thread')} still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list:` : '', still));
   }
 
   async function deleteChats(chats) {
@@ -2382,6 +2419,14 @@
   // The tag for a thread's status. One this script doesn't know shows as claude.ai names it.
   function threadStatus(t) {
     return THREAD_STATUS[t.status] ?? t.status;
+  }
+
+  function isResolved(t) {
+    return t.status === 'resolved';
+  }
+
+  function resolvable(t) {
+    return !!t.thread && !isResolved(t) && t.status !== 'archived';
   }
 
   function channelName(t) {
