@@ -61,6 +61,7 @@ export const UNTITLED_CHAT = 5;   // chat number with an empty name
 export const DUPLICATE_TITLE_CHATS = [6, 7];
 export const FILES_LEFT_OUT_CHAT = 4;  // chat number whose import check says 2 files would be left out
 export const ROUTINES_CHAT = 8;        // chat number whose import check says its routines would be turned off
+export const NEVER_ANSWERED = 9;       // chat number Claude never replied in
 export const DELETE_DAYS = 14;         // days until claude.ai deletes an imported chat's original
 
 export function chatId(n, org = TEAM_ORG) {
@@ -154,7 +155,7 @@ export async function startMockServer({ port = 0 } = {}) {
         org.channels.set(channel.id, channel);
         return reply(200, { channel: channelItem(channel, true) });
       }
-      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|threads)(?:\/([^/]+))?)?$/);
+      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|mark_read|threads)(?:\/([^/]+))?)?$/);
       if (ch) {
         const channel = org.channels.get(ch[1]);
         if (!channel) return reply(404, notFound(`channel ${ch[1]} not found`));
@@ -254,6 +255,17 @@ export async function startMockServer({ port = 0 } = {}) {
       }
       return reply(200, { moved, failed, failed_reasons: reasons });
     }
+    const rs = rest.match(/^chat_conversations\/([^/]+)\/read_state$/);
+    if (rs && req.method === 'POST') {
+      const chat = org.chats.get(rs[1]);
+      if (!chat) return reply(404, notFound('Not found'));
+      if (!['read', 'unread'].includes(body?.state)) return reply(400, badRequest("state: Input should be 'read' or 'unread'"));
+      // A chat Claude never replied in can't be marked, and claude.ai says so with a 200.
+      if (!chat.last_settled_at) return reply(200, { last_read_at: null, revision: null, written: false });
+      const at = Date.parse(chat.last_settled_at) - (body.state === 'unread' ? 1000 : 0);
+      chat.last_read_at = new Date(at).toISOString();
+      return reply(200, { last_read_at: chat.last_read_at, revision: null, written: true });
+    }
     const c = rest.match(/^chat_conversations\/([^/]+)$/);
     if (c) {
       const chat = org.chats.get(c[1]);
@@ -300,6 +312,13 @@ export async function startMockServer({ port = 0 } = {}) {
         return { count: String(all.length), data: all.slice(cursor, cursor + limit).map(t => threadRow(channel, t)), status: s, ...(status && more && { next_cursor: String(cursor + limit) }) };
       });
       return reply(200, { sections, truncated: !status && sections.some(s => Number(s.count) > s.data.length) });
+    }
+    if (call === 'POST mark_read') {
+      const marked = channel.threads.find(t => t.id === body?.thread_id);
+      if (!marked) return reply(404, notFound('Thread not found'));
+      const rewind = body.last_read_message_id === marked.id && body.allow_rewind === true;
+      marked.unread = rewind && marked.messages.length > 1;
+      return reply(200, { read_state: { thread_id: marked.id }, thread_has_unread: marked.unread });
     }
     const thread = threadId && channel.threads.find(t => t.id === threadId);
     if (threadId && !thread) {
@@ -398,6 +417,9 @@ function addChat(org, n, project) {
     uuid, n, name, model: 'claude-opus-4-7',
     created_at: new Date(created).toISOString(),
     updated_at: new Date(created + 3_600_000 + (n % 3) * DAY).toISOString(),
+    // Chat NEVER_ANSWERED has no reply time, so it can't be marked read or unread.
+    last_settled_at: n === NEVER_ANSWERED ? null : new Date(created + 3_600_000).toISOString(),
+    last_read_at: n === NEVER_ANSWERED ? null : new Date(created + 3_600_000).toISOString(),
     is_starred: n % 25 === 0,
     project_uuid: project,
   });
@@ -448,7 +470,7 @@ function threadRow(channel, t) {
     ...(t.display_name && { display_name: t.display_name }),
     bound_sessions: t.title ? [{ id: `cse_${t.id.slice(5)}`, title: t.title, status: 'active' }] : [],
     last_reply_at: t.messages.length > 1 ? t.messages.at(-1).created_at : null,
-    reply_count: String(t.messages.length - 1), thread_status: t.status,
+    reply_count: String(t.messages.length - 1), thread_status: t.status, has_unread: !!t.unread,
     thread_url: `https://claude.ai/code/project/${channel.id}?thread=${t.id}`,
   };
 }
@@ -559,7 +581,8 @@ function listItem(org, c) {
   const p = c.project_uuid ? org.projects.get(c.project_uuid) : null;
   return {
     uuid: c.uuid, name: c.name, summary: '', model: c.model, created_at: c.created_at, updated_at: c.updated_at,
-    is_starred: c.is_starred, is_archived: !!c.archived, is_temporary: false, current_leaf_message_uuid: leafOf(c),
+    is_starred: c.is_starred, is_archived: !!c.archived, last_settled_at: c.last_settled_at, last_read_at: c.last_read_at,
+    is_temporary: false, current_leaf_message_uuid: leafOf(c),
     project_uuid: c.project_uuid, project: p ? { uuid: p.uuid, name: p.name } : null, settings: {},
   };
 }
