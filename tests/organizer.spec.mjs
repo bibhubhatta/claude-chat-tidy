@@ -1838,3 +1838,42 @@ test('86. the More button opens the menu for the whole selection', async ({ page
   await expect(menu(page)).toBeHidden();
   expect(mock.writes()).toEqual([]);
 });
+
+// ---------------------------------------------------------------- archiving chats
+
+test('87. archive chats', async ({ page }) => {
+  const ids = [12, 13].map(n => chatId(n));
+  await row(page, ids[0]).locator('.t').click();
+  await expect(page.locator('#preview')).toBeVisible();
+  await selectChats(page, ids);
+  await action(page, 'archive').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Archive 2 chats?');
+  await expect(dialog(page)).toContainText('Your library');
+  await page.locator('#modal [data-d=cancel]').click();
+  expect(mock.writes()).toEqual([]);
+
+  await action(page, 'archive').click();
+  await confirm(page).click();
+  await expect(body(page)).toContainText('2 chats archived.');
+  await finishDialog(page);
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT - 2);
+  await expect(page.locator('#preview')).toBeHidden();
+  await expect(page.locator('#count')).toHaveText('');
+  expect(calls().sort()).toEqual(ids.map(id => ['PUT', `chat_conversations/${id}`, { is_archived: true }]).sort());
+  expect(ids.every(id => mock.org(TEAM_ORG).chats.get(id).archived)).toBe(true); // archived, not deleted
+});
+
+test('88. a chat that could not be archived stays selected, and threads have no archive', async ({ page }) => {
+  const ids = [12, 13].map(n => chatId(n));
+  mock.fail({ method: 'PUT', path: ids[0], status: 500 });
+  await selectChats(page, ids);
+  await row(page, ids[0]).click({ button: 'right' });
+  await menuItem(page, 'Archive 2 chats…').click();
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 chat archived.');
+  await expect(body(page)).toContainText('1 step failed');
+  await finishDialog(page);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  await openChannel(page, CHANNEL.research);
+  await expect(action(page, 'archive')).toBeHidden();
+});
