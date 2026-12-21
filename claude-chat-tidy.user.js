@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.6.0
+// @version      0.6.1
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats and Cowork threads, and manage projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -510,13 +510,14 @@
     };
   }
 
-  // Claude's progress notes arrive as JSON with the text inside.
+  // Claude's progress and activity notes ("Resolved this thread") arrive as
+  // JSON with the text inside.
   function threadText(body) {
     if (typeof body !== 'string') return '';
-    if (!body.startsWith('{"kind":"status"')) return body;
+    if (!body.startsWith('{')) return body;
     try {
-      const { text } = JSON.parse(body);
-      return typeof text === 'string' ? text : body;
+      const { kind, text } = JSON.parse(body);
+      return (kind === 'status' || kind === 'activity') && typeof text === 'string' ? text : body;
     } catch {
       return body;
     }
