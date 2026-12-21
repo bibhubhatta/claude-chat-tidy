@@ -55,6 +55,7 @@ const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const CONVERSION_STEPS = [
   'PREFLIGHT', 'CREATE_CHANNEL', 'COPY_CONFIG', 'COPY_FILES', 'COPY_MEMORY', 'ATTACH_SESSIONS', 'ATTACH_CHATS', 'COPY_OUTPUTS', 'FINALIZE',
 ].map(s => `PROJECT_CONVERSION_STEP_NAME_${s}`);
+export const SIDEBAR = 'ccd/dframe-store'; // the settings entry with the sidebar's sections
 export const TEAM_CHAT_COUNT = 230;
 export const BRANCHED_CHAT = 2;   // chat number whose messages branch (an edited reply)
 export const UNTITLED_CHAT = 5;   // chat number with an empty name
@@ -198,6 +199,22 @@ export async function startMockServer({ port = 0 } = {}) {
 
     if (u.pathname === '/api/organizations' && req.method === 'GET') {
       return reply(200, [...orgs.values()].map(o => ({ uuid: o.uuid, name: o.name, capabilities: o.capabilities })));
+    }
+    const us = u.pathname.match(/^\/api\/claude_code\/organizations\/([^/]+)\/user_settings$/);
+    if (us) {
+      const org = orgs.get(us[1]);
+      if (!org?.settings) return reply(404, notFound('No settings'));
+      const checksum = () => `sha256:${org.settings.version}`;
+      if (req.method === 'GET') {
+        return reply(200, { userId: 'user-1', version: org.settings.version, lastModified: new Date().toISOString(), checksum: checksum(), content: { entries: org.settings.entries } });
+      }
+      if (req.method === 'PUT') {
+        entry.headers = pick(req.headers, ['if-match']);
+        if (req.headers['if-match'] !== checksum()) return reply(412, badRequest('Precondition failed: ETag mismatch'));
+        Object.assign(org.settings.entries, body.entries); // entries left out stay as they are
+        org.settings.version++;
+        return reply(200, { checksum: checksum(), lastModified: new Date().toISOString() });
+      }
     }
     const m = u.pathname.match(/^\/api\/organizations\/([^/]+)\/(.+)$/);
     if (!m) return reply(404, notFound('Not found'));
@@ -364,6 +381,15 @@ export async function startMockServer({ port = 0 } = {}) {
       const [root] = thread.messages;
       thread.messages.push({ ...root, id: `${root.id}R${thread.messages.length}`, body: text, created_at: new Date().toISOString(), author_account_id: undefined, author_agent_id: 'cagt_test', attachments: [] });
     },
+    // One entry of the synced settings behind claude.ai's sidebar, and a change
+    // to it as if from claude.ai in another tab.
+    setting: key => JSON.parse(orgs.get(TEAM_ORG).settings.entries[key]),
+    changeSetting(key, change) {
+      const { settings } = orgs.get(TEAM_ORG);
+      const entry = JSON.parse(settings.entries[key]);
+      settings.entries[key] = JSON.stringify({ ...entry, state: { ...entry.state, ...change } });
+      settings.version++;
+    },
     writes: () => log.filter(e => e.method !== 'GET'),
     close: () => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }),
   };
@@ -389,6 +415,7 @@ function createOrgs() {
     //   reject     a reason only the conversion refuses with
     //   polls      how many reads report it running before it settles
     //   state, error_code, failedStep ([name, error_code])  how it settles
+    settings: { version: 1, entries: sidebarSettings() },
     conversion: new Map([[PROJECT.private, { preflight: { instructions_bytes: 1200, memory_present: true } }]]),
     conversions: new Map(),
   };
@@ -402,11 +429,25 @@ function createOrgs() {
     projects: new Map([['b1000000-0000-4000-8000-000000000001', makeProject('b1000000-0000-4000-8000-000000000001', 'Home projects', true)]]),
     chats: new Map(),
     channels: new Map(),
+    settings: null, // an account whose sidebar was never changed
     conversion: new Map(),
     conversions: new Map(),
   };
   for (let n = 1; n <= 3; n++) addChat(personal, n, null);
   return new Map([[team.uuid, team], [personal.uuid, personal]]);
+}
+
+// The settings claude.ai syncs for its sidebar: JSON texts, by name.
+function sidebarSettings() {
+  const entry = (state, version) => JSON.stringify({ state, version, updatedAt: BASE_TIME });
+  return {
+    [SIDEBAR]: entry({
+      pinnedOrder: [], homeProjectsPinnedOrder: [], groupByByMode: { code: 'custom' }, recentsStatusFilter: 'active',
+      sidebarSections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'sessions', kind: 'sessions', order: 1 }],
+      customGroups: [], customGroupAssignments: {}, customGroupOrder: {},
+    }, 1),
+    'ccd/dframe-starred-code': entry({ starredIds: [] }, 0),
+  };
 }
 
 function addChat(org, n, project) {

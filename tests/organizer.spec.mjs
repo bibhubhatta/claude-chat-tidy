@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
-  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, chatId,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, chatId,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -785,6 +785,8 @@ test('38. closing the context menu', async ({ page }) => {
   await page.keyboard.press('ArrowDown');
   await expect(menuItem(page, 'Move to project…')).toBeFocused();
   await page.keyboard.press('ArrowDown'); // skips the disabled Remove from project
+  await expect(menuItem(page, 'Move to section…')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
   await expect(menuItem(page, 'Import into Cowork project…')).toBeFocused();
   await page.keyboard.press('ArrowDown');
   await expect(menuItem(page, 'Rename…')).toBeFocused();
@@ -1876,4 +1878,175 @@ test('88. a chat that could not be archived stays selected, and threads have no 
   await expect(page.locator('#count')).toHaveText('1 selected');
   await openChannel(page, CHANNEL.research);
   await expect(action(page, 'archive')).toBeHidden();
+});
+
+// ---------------------------------------------------------------- sections of claude.ai's sidebar
+
+const sidebar = () => mock.setting(SIDEBAR).state;
+const starredNow = id => mock.org(TEAM_ORG).chats.get(id).is_starred;
+const sectionNav = (page, name) => page.locator('#side .nav[data-view^="cg-"]', { hasText: name });
+const starPuts = () => mock.writes().filter(w => w.method === 'PUT' && w.body.is_starred !== undefined).map(w => [w.path.split('/').pop(), w.body.is_starred]);
+
+// Move the chats to a section, new or not, through the More menu.
+async function intoSection(page, ids, name) {
+  await selectChats(page, ids);
+  await more(page, 'Move to section…');
+  const existing = page.locator('label.pick', { hasText: name });
+  if (await existing.count()) await existing.locator('input').check();
+  else {
+    await page.locator('label.pick', { hasText: 'New section…' }).locator('input').check();
+    await page.locator('[data-f=newname]').fill(name);
+  }
+  await confirm(page).click();
+}
+
+test('89. move chats into a new section, then another, then out', async ({ page }) => {
+  const ids = [12, 13].map(n => chatId(n));
+  const before = mock.setting(SIDEBAR);
+  const others = mock.org(TEAM_ORG).settings.entries['ccd/dframe-starred-code'];
+  await expect(page.locator('#side')).not.toContainText('Sections');
+  await intoSection(page, ids, 'Taxes');
+  await expect(body(page)).toContainText('2 chats moved to “Taxes”.');
+  await finishDialog(page);
+  await expect(page.locator('#count')).toHaveText('');
+  await expect(sectionNav(page, 'Taxes').locator('.nc')).toHaveText('2');
+  await expect(row(page, ids[0]).locator('.tag')).toHaveText('Taxes');
+  // As claude.ai stores it: the chats are starred, noted as starred by filing, and not shown as pinned.
+  const [group] = sidebar().customGroups;
+  expect(group).toEqual({ id: expect.stringMatching(/^cg-[0-9a-f-]{36}$/), name: 'Taxes', mode: 'cowork' });
+  const keys = ids.map(id => `chat:${id}`);
+  expect(sidebar().customGroupAssignments).toEqual({ [keys[0]]: group.id, [keys[1]]: group.id });
+  expect(sidebar().customGroupOrder[group.id].toSorted()).toEqual(keys);
+  expect(sidebar().customGroupFilingStars.toSorted()).toEqual(keys);
+  expect(ids.map(starredNow)).toEqual([true, true]);
+  await expect(row(page, ids[0]).locator('.star')).toHaveCount(0);
+  // Everything else in the settings is as it was.
+  const { customGroups, customGroupAssignments, customGroupOrder, customGroupFilingStars, ...rest } = sidebar();
+  expect({ ...rest, customGroups: [], customGroupAssignments: {}, customGroupOrder: {} }).toEqual(before.state);
+  expect(mock.setting(SIDEBAR).version).toBe(before.version);
+  expect(mock.org(TEAM_ORG).settings.entries['ccd/dframe-starred-code']).toBe(others);
+
+  await sectionNav(page, 'Taxes').click();
+  await expect(page.locator('.row')).toHaveCount(2);
+  mock.log.length = 0;
+  await intoSection(page, [ids[0]], 'House');
+  await expect(body(page)).toContainText('1 chat moved to “House”.');
+  await finishDialog(page);
+  expect(starPuts()).toEqual([]); // starred already
+  await expect(page.locator('.row')).toHaveCount(1);
+  expect(sidebar().customGroupOrder).toEqual({ [group.id]: [keys[1]], [sidebar().customGroups[1].id]: [keys[0]] });
+
+  await nav(page, 'all').click();
+  await selectChats(page, ids);
+  await more(page, 'Remove from section');
+  await expect(body(page)).toContainText('2 chats removed from their sections.');
+  await finishDialog(page);
+  expect(starPuts().sort()).toEqual(ids.map(id => [id, false]).sort());
+  expect(sidebar()).toMatchObject({ customGroupAssignments: {}, customGroupOrder: {}, customGroupFilingStars: [] });
+  expect(sidebar().customGroups).toHaveLength(2); // the sections stay
+  await expect(sectionNav(page, 'Taxes').locator('.nc')).toHaveText('0');
+});
+
+test('90. drag chats onto a section', async ({ page }) => {
+  const [a, b] = [12, 13].map(n => chatId(n));
+  await intoSection(page, [a], 'Taxes');
+  await finishDialog(page);
+  await row(page, b).dragTo(sectionNav(page, 'Taxes'));
+  await expect(body(page)).toContainText('1 chat moved to “Taxes”.');
+  await finishDialog(page);
+  mock.log.length = 0;
+  await row(page, a).dragTo(sectionNav(page, 'Taxes')); // already there
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('91. a chat is pinned or in a section, not both', async ({ page }) => {
+  const pinned = ordered(c => c.is_starred)[0].uuid;
+  await intoSection(page, [pinned], 'Taxes');
+  await finishDialog(page);
+  await expect(row(page, pinned).locator('.star')).toHaveCount(0);
+  expect(sidebar().customGroupFilingStars).toEqual([]); // it was starred before
+
+  await row(page, pinned).click({ button: 'right' });
+  await menuItem(page, 'Pin').click();
+  await expect(row(page, pinned).locator('.star')).toBeVisible();
+  await expect(row(page, pinned).locator('.tag')).toHaveCount(0);
+  expect(sidebar().customGroupAssignments).toEqual({});
+  expect(starredNow(pinned)).toBe(true);
+
+  await intoSection(page, [pinned], 'Taxes');
+  await finishDialog(page);
+  await selectChats(page, [pinned, chatId(12)]);
+  await action(page, 'pin').click();
+  await expect(body(page)).toContainText('2 chats pinned.');
+  await finishDialog(page);
+  expect(sidebar().customGroupAssignments).toEqual({});
+  await expect(row(page, pinned).locator('.star')).toBeVisible();
+});
+
+test('92. a change made meanwhile in claude.ai is kept', async ({ page }) => {
+  mock.delay({ method: 'PUT', path: 'user_settings', ms: 400 });
+  await selectChats(page, [chatId(12)]);
+  await more(page, 'Move to section…');
+  await page.locator('[data-f=newname]').fill('Taxes'); // with no sections yet, a new one is picked
+  await confirm(page).click();
+  await expect.poll(() => mock.writes().filter(w => w.path.endsWith('user_settings')).length, { intervals: [20] }).toBe(1);
+  mock.changeSetting(SIDEBAR, { recentsStatusFilter: 'all', customGroups: [{ id: 'cg-other', name: 'From claude.ai' }], customGroupAssignments: { 'chat:other': 'cg-other' } });
+  await expect(body(page)).toContainText('1 chat moved to “Taxes”.');
+  await finishDialog(page);
+  expect(mock.writes().filter(w => w.path.endsWith('user_settings')).map(w => w.status)).toEqual([412, 200]);
+  expect(sidebar().recentsStatusFilter).toBe('all');
+  expect(sidebar().customGroups.map(g => g.name)).toEqual(['From claude.ai', 'Taxes']);
+  expect(sidebar().customGroupAssignments['chat:other']).toBe('cg-other');
+});
+
+test('93. when the sidebar cannot be saved, nothing changes', async ({ page }) => {
+  mock.fail({ method: 'PUT', path: 'user_settings', status: 500 });
+  const before = mock.setting(SIDEBAR);
+  await intoSection(page, [chatId(12), chatId(13)], 'Taxes');
+  await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.setting(SIDEBAR)).toEqual(before);
+  expect([12, 13].map(n => starredNow(chatId(n)))).toEqual([false, false]);
+  await expect(page.locator('#count')).toHaveText('2 selected');
+});
+
+test('94. a chat that could not be starred stays out of the section', async ({ page }) => {
+  const ids = [12, 13].map(n => chatId(n));
+  mock.fail({ method: 'PUT', path: ids[0], status: 500 });
+  await intoSection(page, ids, 'Taxes');
+  await expect(body(page)).toContainText('1 chat moved to “Taxes”.');
+  await expect(body(page)).toContainText('1 step failed');
+  await finishDialog(page);
+  expect(Object.keys(sidebar().customGroupAssignments)).toEqual([`chat:${ids[1]}`]);
+});
+
+test('95. sections of the Code sidebar are left alone', async ({ page }) => {
+  mock.changeSetting(SIDEBAR, { customGroups: [{ id: 'cg-code', name: 'Repos', mode: 'code' }, { id: 'cg-chat', name: 'Shared one' }], customGroupAssignments: { 'code:s1': 'cg-code' }, customGroupOrder: { 'cg-code': ['code:s1'] } });
+  await page.locator('#reload').click();
+  await expect(sectionNav(page, 'Shared one')).toBeVisible();
+  await expect(page.locator('#side')).not.toContainText('Repos');
+  await intoSection(page, [chatId(12)], 'Shared one');
+  await finishDialog(page);
+  expect(sidebar().customGroups).toHaveLength(2);
+  expect(sidebar().customGroupAssignments).toEqual({ 'code:s1': 'cg-code', [`chat:${chatId(12)}`]: 'cg-chat' });
+  expect(sidebar().customGroupOrder['cg-code']).toEqual(['code:s1']);
+});
+
+test('96. without readable sidebar settings, only sections are off', async ({ page }) => {
+  mock.fail({ method: 'GET', path: 'user_settings', status: 500 });
+  await page.locator('#reload').click();
+  await expect(page.locator('.navnote')).toContainText("Couldn't load the sections of claude.ai's sidebar.");
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  await row(page, chatId(12)).click({ button: 'right' });
+  await expect(menuItem(page, 'Move to section…')).toBeDisabled();
+  await menuItem(page, 'Pin').click();
+  await expect(row(page, chatId(12)).locator('.star')).toBeVisible();
+
+  await page.locator('#org').selectOption(PERSONAL_ORG); // never had settings saved
+  await expect(page.locator('#status')).toContainText('3 chats');
+  await expect(page.locator('.navnote')).toHaveCount(0);
+  await page.locator('.row').first().click({ button: 'right' });
+  await expect(menuItem(page, 'Move to section…')).toBeDisabled();
+  await expect(menuItem(page, 'Move to section…')).toHaveAttribute('title', /Make a section in claude\.ai once/);
 });
