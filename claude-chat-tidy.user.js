@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.9.0
-// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, rename, export and delete chats and Cowork threads, and manage projects.
+// @version      0.10.0
+// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
@@ -38,6 +38,8 @@
   // claude.ai keeps its sidebar in synced settings, one JSON text per entry.
   // This entry holds the sections and which chats are in them.
   const SIDEBAR_ENTRY = 'ccd/dframe-store';
+  // And this one the pinned threads, as "<Cowork project id>:thread:<thread id>".
+  const PINS_ENTRY = 'ccd/dframe-pinned-project-outputs';
   const SETTINGS_TRIES = 4;       // reads and writes when something else keeps changing the settings
   const OWNER_ONLY = 'Only the Cowork project’s owner can do this.';
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
@@ -118,7 +120,7 @@
     projects: [],
     channels: [],         // Cowork projects; claude.ai's API calls them channels
     channelsError: '',    // why the Cowork projects didn't load, if they didn't
-    sidebar: readSidebar({}), // sections of claude.ai's own sidebar
+    sidebar: readSidebar({}), // sections and pinned threads, from claude.ai's own sidebar
     sidebarError: '',     // why they didn't load, if they didn't
     threadCounts: new Map(), // Cowork project id -> how many threads it has, once read
     countSeq: 0,
@@ -161,7 +163,7 @@
     settings: org => request('GET', `/api/claude_code/organizations/${org}/user_settings`),
     // Entries left out stay as they are. With the checksum of the settings as
     // read, claude.ai refuses the change (412) if they changed since.
-    saveSettings: (org, entries, checksum) => request('PUT', `/api/claude_code/organizations/${org}/user_settings`, { entries }, { 'if-match': checksum }),
+    saveSettings: (org, entries, checksum) => request('PUT', `/api/claude_code/organizations/${org}/user_settings`, { entries }, checksum ? { 'if-match': checksum } : {}),
     move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
     createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
     // claude.ai deletes the project's chats, instructions and knowledge with it.
@@ -345,7 +347,7 @@
     }
   }
 
-  // The sections of claude.ai's sidebar. As with Cowork projects, a failure
+  // claude.ai's sidebar settings: sections and pinned threads. As with Cowork projects, a failure
   // shows in the sidebar and leaves the rest working.
   async function loadSidebar() {
     try {
@@ -523,16 +525,18 @@
       sections,
       sectionOf: new Map(Object.entries(state?.customGroupAssignments || {})
         .filter(([key, id]) => key.startsWith('chat:') && ids.has(id)).map(([key, id]) => [key.slice(5), id])),
+      pins: new Set(readEntry(entries, PINS_ENTRY)?.state.starredIds || []),
     };
   }
 
   // Changes one settings entry. `change` gets its state as claude.ai has it now
   // and returns the new one; everything it doesn't touch goes back as it was.
   // If the settings change between the read and the write, both happen again.
-  async function changeSettings(key, change) {
+  // `blank` is the entry to start from when claude.ai has none.
+  async function changeSettings(key, change, blank = null) {
     for (let tries = 1; ; tries++) {
       const { entries, checksum } = await fetchSettings(S.org);
-      const entry = readEntry(entries, key);
+      const entry = readEntry(entries, key) || blank;
       if (!entry) throw new Error(NO_SIDEBAR);
       try {
         await api.saveSettings(S.org, { [key]: JSON.stringify({ ...entry, state: change(entry.state), updatedAt: Date.now() }) }, checksum);
@@ -1088,6 +1092,7 @@
       { head: one ? title(threads[0]) : `${plural(threads.length, 'selected thread')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: itemPath(threads[0]) },
       { label: 'Rename…', run: () => renameOne(threads[0]), disabled: !one },
+      { label: pinLabel(threads), run: () => pinThreads(threads), disabled: !!S.sidebarError, why: noSections() },
       { label: markLabel(threads), run: () => markItems(threads) },
       open.length && { label: one ? 'Resolve' : `Resolve ${plural(open.length, 'thread')}`, run: () => resolveThreads(open, true) },
       resolved.length && { label: one ? 'Reopen' : `Reopen ${plural(resolved.length, 'thread')}`, run: () => resolveThreads(resolved, false) },
@@ -1281,11 +1286,11 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const threads = !!viewChannel(); // threads can't be moved or imported
-    for (const act of ['move', 'unproject', 'pin', 'archive']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
+    for (const act of ['move', 'unproject', 'archive']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
     for (const act of ['resolve', 'reopen']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = !threads;
     ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
     ui.app.querySelector('.selbar [data-act=pin]').textContent = pinLabel(items);
@@ -1373,7 +1378,7 @@
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
       case 'import': return guard(() => importChats(chats, null));
       case 'rename': return guard(() => renameOne(chats[0]));
-      case 'pin': return guard(() => pinChats(chats));
+      case 'pin': return guard(() => (chats[0].thread ? pinThreads(chats) : pinChats(chats)));
       case 'resolve': return guard(() => resolveThreads(chats.filter(resolvable), true));
       case 'reopen': return guard(() => resolveThreads(chats.filter(isResolved), false));
       case 'export': return guard(() => exportChats(chats));
@@ -1796,6 +1801,22 @@
       holds: c => !c || isPinned(c) === pin,
       apply: c => { c.is_starred = pin; },
     });
+  }
+
+  // Pins threads at the top of their Cowork project in claude.ai, or unpins
+  // them when all of them are pinned. One change to the settings covers them all.
+  async function pinThreads(threads) {
+    const pin = !allPinned(threads);
+    begin();
+    await changeSettings(PINS_ENTRY, state => {
+      const ids = new Set(state.starredIds);
+      for (const t of threads) pin ? ids.add(threadPin(t)) : ids.delete(threadPin(t));
+      return { ...state, starredIds: [...ids] };
+    }, { state: { starredIds: [] }, version: 0 });
+    await loadSidebar();
+    for (const t of threads) if (isPinned(t) === pin) picked().delete(t.uuid);
+    renderAll();
+    if (S.sidebarError || threads.some(t => isPinned(t) !== pin)) throw new Error("claude.ai's sidebar doesn't show the change. Reload the organizer to see where things stand.");
   }
 
   // Marks chats or threads unread, or read when all of them are unread
@@ -2748,7 +2769,11 @@
 
   // claude.ai stars the chats in its sections too, but shows only the others as pinned.
   function isPinned(c) {
-    return !!c.is_starred && !sectionOf(c);
+    return c.thread ? S.sidebar.pins.has(threadPin(c)) : !!c.is_starred && !sectionOf(c);
+  }
+
+  function threadPin(t) {
+    return `${t.channel}:thread:${t.uuid}`;
   }
 
   function allPinned(items) {

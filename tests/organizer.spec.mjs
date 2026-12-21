@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
-  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, chatId,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, PINS, chatId,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -1364,7 +1364,7 @@ test('58. the thread menu offers no move, and threads do not drag', async ({ pag
   const [a, b] = channel(CHANNEL.research).threads;
   await expect(row(page, a.id)).toHaveAttribute('draggable', 'false');
   await row(page, a.id).click({ button: 'right' });
-  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Mark as unread', 'Resolve', 'Export…', 'Delete…']);
+  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Pin', 'Mark as unread', 'Resolve', 'Export…', 'Delete…']);
   await page.keyboard.press('Escape');
 
   await selectChats(page, [a.id, b.id]);
@@ -1744,9 +1744,31 @@ test('80. a chat that could not be pinned is reported', async ({ page }) => {
   await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
 });
 
-test('81. the toolbar has no Pin for threads', async ({ page }) => {
+// Kept in claude.ai's sidebar settings, unlike a chat's pin.
+test('81. pin and unpin threads', async ({ page }) => {
   await openChannel(page, CHANNEL.research);
-  await expect(action(page, 'pin')).toBeHidden();
+  const [plans, draft, old] = ['Compare', 'Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
+  const pin = t => `${CHANNEL.research}:thread:${t.id}`;
+  await row(page, plans.id).click({ button: 'right' });
+  await menuItem(page, 'Pin').click(); // the first pin: claude.ai has no entry for them yet
+  await expect(row(page, plans.id).locator('.star')).toBeVisible();
+  expect(mock.setting(PINS)).toMatchObject({ state: { starredIds: [pin(plans)] }, version: 0 });
+
+  mock.changeSetting(PINS, { starredIds: ['chan_other:thread:cmsg_other', pin(plans)] });
+  await selectChats(page, [plans.id, draft.id, old.id]);
+  await action(page, 'pin').click();
+  await expect(pinsShown(page)).toHaveCount(3);
+  await expect(page.locator('#modal')).toBeHidden();
+  await expect(page.locator('#count')).toHaveText('');
+  expect(mock.setting(PINS).state.starredIds.toSorted()).toEqual(['chan_other:thread:cmsg_other', ...[plans, draft, old].map(pin)].toSorted());
+
+  await selectChats(page, [plans.id, draft.id]);
+  await expect(action(page, 'pin')).toHaveText('Unpin');
+  await action(page, 'pin').click();
+  await expect(pinsShown(page)).toHaveCount(1);
+  expect(mock.setting(PINS).state.starredIds).toEqual(['chan_other:thread:cmsg_other', pin(old)]);
+  await page.locator('#reload').click(); // and it's still so when read again
+  await expect(row(page, old.id).locator('.star')).toBeVisible();
 });
 
 // ---------------------------------------------------------------- reading state and the More button
@@ -2049,4 +2071,20 @@ test('96. without readable sidebar settings, only sections are off', async ({ pa
   await page.locator('.row').first().click({ button: 'right' });
   await expect(menuItem(page, 'Move to section…')).toBeDisabled();
   await expect(menuItem(page, 'Move to section…')).toHaveAttribute('title', /Make a section in claude\.ai once/);
+});
+
+test('97. a thread that could not be pinned is reported', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const plans = threadNamed(CHANNEL.research, 'Compare');
+  mock.fail({ method: 'PUT', path: 'user_settings', status: 500 });
+  await check(page, plans.id);
+  await action(page, 'pin').click();
+  await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
+  await expect(pinsShown(page)).toHaveCount(0);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+
+  mock.fail({ method: 'GET', path: 'user_settings', status: 500 });
+  await page.locator('#reload').click();
+  await expect(page.locator('.navnote')).toBeVisible();
+  await expect(action(page, 'pin')).toBeDisabled();
 });
