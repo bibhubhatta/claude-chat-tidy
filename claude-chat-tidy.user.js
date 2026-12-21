@@ -2141,7 +2141,7 @@
     header #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .brand { font-size: 15px; }
     .banner { background: var(--warn-bg); color: var(--warn-ink); padding: 10px 16px; border-bottom: 1px solid var(--line); }
-    .body { display: grid; grid-template-columns: 250px minmax(0, 1fr) auto; min-height: 0; }
+    .body { grid-row: 3; display: grid; grid-template-columns: 250px minmax(0, 1fr) auto; min-height: 0; }
     nav { overflow: auto; overscroll-behavior: contain; border-right: 1px solid var(--line); padding: 10px 8px; }
     .nav {
       width: 100%; border: 0; background: none; border-radius: 8px; padding: 6px 10px; min-height: 32px;
