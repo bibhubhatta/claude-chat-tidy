@@ -56,6 +56,7 @@ const CONVERSION_STEPS = [
   'PREFLIGHT', 'CREATE_CHANNEL', 'COPY_CONFIG', 'COPY_FILES', 'COPY_MEMORY', 'ATTACH_SESSIONS', 'ATTACH_CHATS', 'COPY_OUTPUTS', 'FINALIZE',
 ].map(s => `PROJECT_CONVERSION_STEP_NAME_${s}`);
 export const SIDEBAR = 'ccd/dframe-store'; // the settings entry with the sidebar's sections
+export const PINS = 'ccd/dframe-pinned-project-outputs'; // the settings entry with the pinned threads
 export const TEAM_CHAT_COUNT = 230;
 export const BRANCHED_CHAT = 2;   // chat number whose messages branch (an edited reply)
 export const UNTITLED_CHAT = 5;   // chat number with an empty name
