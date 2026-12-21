@@ -1554,55 +1554,59 @@
   async function starChats(chats) {
     assert(chats.length > 0 && !chats[0].thread, 'starring needs chats');
     const starred = !allStarred(chats);
-    const todo = chats.filter(c => c.is_starred !== starred);
-    begin();
-    if (todo.length === 1) {
-      await api.star(S.org, todo[0].uuid, starred);
-      todo[0].is_starred = starred;
-      S.selected.delete(todo[0].uuid);
-      return renderAll();
-    }
-    const run = await runSteps({
-      title: `${starred ? 'Starring' : 'Unstarring'} ${plural(todo.length, 'chat')}`,
-      steps: todo,
-      label: c => title(c),
-      gap: WRITE_GAP_MS,
+    await changeEach(chats.filter(c => c.is_starred !== starred), {
+      doing: starred ? 'Starring' : 'Unstarring',
+      did: starred ? 'starred' : 'unstarred',
       work: c => api.star(S.org, c.uuid, starred),
+      holds: c => !c || c.is_starred === starred,
+      apply: c => { c.is_starred = starred; },
     });
-    run.ui.note('Checking the result with claude.ai…');
-    await loadChats();
-    const sent = run.ok.map(r => r.step);
-    const still = sent.filter(c => chatById(c.uuid) && chatById(c.uuid).is_starred !== starred);
-    for (const c of sent) S.selected.delete(c.uuid);
-    renderAll();
-    await run.ui.finish(summaryHtml([
-      `${plural(sent.length - still.length, 'chat')} ${starred ? 'starred' : 'unstarred'}.`,
-    ], run, still.length ? `${plural(still.length, 'chat')} still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list:` : '', still));
   }
 
   // Marks threads resolved, or reopens them. Either can be undone with the
   // other, and Claude finishes work it has under way, so nothing asks first.
   async function resolveThreads(threads, resolved) {
-    assert(threads.length > 0 && threads.every(resolved ? resolvable : isResolved), 'only threads this would change');
-    begin();
-    const run = await runSteps({
-      title: `${resolved ? 'Resolving' : 'Reopening'} ${plural(threads.length, 'thread')}`,
-      steps: threads,
-      label: t => title(t),
-      gap: WRITE_GAP_MS,
+    assert(threads.every(resolved ? resolvable : isResolved), 'only threads this would change');
+    await changeEach(threads, {
+      doing: resolved ? 'Resolving' : 'Reopening',
+      did: resolved ? 'resolved' : 'reopened',
       work: t => api.resolveThread(S.org, t, resolved),
+      holds: t => !t || isResolved(t) === resolved,
+    });
+  }
+
+  // Makes one call per chat or thread, then reads the list again and reports
+  // any that claude.ai still lists as before. `holds` tells whether an item as
+  // listed (undefined once it's gone) has the change. With `apply`, which makes
+  // the change to the loaded item, a single one is changed without a dialog.
+  async function changeEach(items, { doing, did, work, holds, apply }) {
+    assert(items.length > 0, 'a change needs something to change');
+    const noun = nounFor(items);
+    begin();
+    if (apply && items.length === 1) {
+      await work(items[0]);
+      apply(items[0]);
+      picked().delete(items[0].uuid);
+      return renderAll();
+    }
+    const run = await runSteps({
+      title: `${doing} ${plural(items.length, noun)}`,
+      steps: items,
+      label: c => title(c),
+      gap: WRITE_GAP_MS,
+      work,
     });
     run.ui.note('Checking the result with claude.ai…');
-    const channelId = threads[0].channel;
-    showThreads(channelId, await fetchThreads(S.org, channelId));
+    if (noun === 'thread') showThreads(items[0].channel, await fetchThreads(S.org, items[0].channel));
+    else await loadChats();
     const sent = run.ok.map(r => r.step);
-    const still = sent.filter(t => itemById(t.uuid) && isResolved(itemById(t.uuid)) !== resolved);
-    for (const t of sent) picked().delete(t.uuid);
-    renderSelection();
-    if (sent.some(t => t.uuid === S.previewId)) openPreview(S.previewId);
+    const still = sent.filter(c => !holds(itemById(c.uuid)));
+    for (const c of sent) picked().delete(c.uuid);
+    renderAll();
+    if (noun === 'thread' && sent.some(t => t.uuid === S.previewId)) openPreview(S.previewId);
     await run.ui.finish(summaryHtml([
-      `${plural(sent.length - still.length, 'thread')} ${resolved ? 'resolved' : 'reopened'}.`,
-    ], run, still.length ? `${plural(still.length, 'thread')} still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list:` : '', still));
+      `${plural(sent.length - still.length, noun)} ${did}.`,
+    ], run, still.length ? `${plural(still.length, noun)} still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list:` : '', still));
   }
 
   async function deleteChats(chats) {
