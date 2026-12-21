@@ -1362,7 +1362,7 @@ test('58. the thread menu offers no move, and threads do not drag', async ({ pag
   const [a, b] = channel(CHANNEL.research).threads;
   await expect(row(page, a.id)).toHaveAttribute('draggable', 'false');
   await row(page, a.id).click({ button: 'right' });
-  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Export…', 'Delete…']);
+  await expect(menu(page).getByRole('menuitem')).toHaveText([/^Open in new tab/, 'Rename…', 'Resolve', 'Export…', 'Delete…']);
   await page.keyboard.press('Escape');
 
   await selectChats(page, [a.id, b.id]);
@@ -1619,4 +1619,65 @@ test('74. counting waits while chats are being changed', async ({ page }) => {
   expect(threadLists()).toHaveLength(during);
   await finishDialog(page);
   await counted(page);
+});
+
+// ---------------------------------------------------------------- resolving threads
+
+const threadPatches = () => mock.writes().map(w => [w.method, w.path, w.body]);
+
+test('75. resolve and reopen threads from the toolbar', async ({ page }) => {
+  await expect(action(page, 'resolve')).toBeHidden(); // chats have no such state
+  await openChannel(page, CHANNEL.research);
+  const [plans, draft, old] = ['Compare', 'Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
+  await expect(action(page, 'resolve')).toBeDisabled();
+  await check(page, old.id);
+  await expect(action(page, 'resolve')).toBeDisabled(); // it's resolved already
+  await expect(action(page, 'reopen')).toBeEnabled();
+  await selectChats(page, [plans.id, draft.id]);
+
+  await action(page, 'resolve').click(); // leaves the one already resolved alone
+  await expect(body(page)).toContainText('2 threads resolved.');
+  expect(threadPatches().sort()).toEqual([plans, draft].map(t => ['PATCH', threadPath(CHANNEL.research, t), { resolved: true }]).sort());
+  await finishDialog(page);
+  await expect(page.locator('.row .tag')).toHaveText(['Resolved', 'Resolved', 'Resolved']);
+  await expect(page.locator('#count')).toHaveText('1 selected');
+
+  await action(page, 'reopen').click();
+  await expect(body(page)).toContainText('1 thread reopened.');
+  expect(threadPatches().at(-1)).toEqual(['PATCH', threadPath(CHANNEL.research, old), { resolved: false }]);
+  await finishDialog(page);
+  await expect(row(page, old.id).locator('.tag')).toHaveCount(0);
+});
+
+test('76. resolve and reopen from the context menu', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const [plans, draft, old] = ['Compare', 'Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
+  await row(page, plans.id).locator('.t').click();
+  await expect(page.locator('#preview .pmeta')).toContainText('Needs input');
+  await row(page, plans.id).click({ button: 'right' });
+  await expect(menuItem(page, 'Reopen')).toHaveCount(0);
+  await menuItem(page, 'Resolve').click();
+  await finishDialog(page);
+  await expect(page.locator('#preview .pmeta')).toContainText('Resolved');
+
+  await selectChats(page, [plans.id, draft.id, old.id]);
+  await row(page, old.id).click({ button: 'right' });
+  await expect(menuItem(page, 'Resolve 1 thread')).toBeVisible();
+  await menuItem(page, 'Reopen 2 threads').click();
+  await expect(body(page)).toContainText('2 threads reopened.');
+  await finishDialog(page);
+  await expect(page.locator('.row .tag')).toHaveText(['Working']);
+});
+
+test('77. a thread that could not be resolved is reported', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  const [plans, draft] = ['Compare', 'Draft'].map(name => threadNamed(CHANNEL.research, name));
+  mock.fail({ method: 'PATCH', path: plans.id, status: 500 });
+  await selectChats(page, [plans.id, draft.id]);
+  await action(page, 'resolve').click();
+  await expect(body(page)).toContainText('1 thread resolved.');
+  await expect(body(page)).toContainText('Compare floor plans: claude.ai answered 500');
+  await finishDialog(page);
+  await expect(row(page, plans.id).locator('.tag')).toHaveText('Needs input');
+  await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
 });
