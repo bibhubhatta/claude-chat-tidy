@@ -35,6 +35,10 @@
   const THREAD_STATUS = {
     needs_input: 'Needs input', failed: 'Failed', working: 'Working', idle: '', resolved: 'Resolved', archived: 'Archived',
   };
+  // claude.ai keeps its sidebar in synced settings, one JSON text per entry.
+  // This entry holds the sections and which chats are in them.
+  const SIDEBAR_ENTRY = 'ccd/dframe-store';
+  const SETTINGS_TRIES = 4;       // reads and writes when something else keeps changing the settings
   const OWNER_ONLY = 'Only the Cowork project’s owner can do this.';
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
   // its import check answers with. Others show their code.
@@ -89,6 +93,7 @@
     archive_not_permitted: 'claude.ai isn’t allowed to archive the original project',
     awaiting_next_release: 'claude.ai will finish it in a later release',
   };
+  const NO_SIDEBAR = 'claude.ai has no saved sidebar for this account yet. Make a section in claude.ai once, then reload the organizer.';
   const NO_SHARED_CONVERT = 'claude.ai converts only private projects.';
   // The parts of a conversion claude.ai reports on, as the summary names them.
   const CONVERT_STEPS = {
@@ -113,6 +118,8 @@
     projects: [],
     channels: [],         // Cowork projects; claude.ai's API calls them channels
     channelsError: '',    // why the Cowork projects didn't load, if they didn't
+    sidebar: readSidebar({}), // sections of claude.ai's own sidebar
+    sidebarError: '',     // why they didn't load, if they didn't
     threadCounts: new Map(), // Cowork project id -> how many threads it has, once read
     countSeq: 0,
     threads: [],          // the threads of one Cowork project, read when it's opened
@@ -123,7 +130,7 @@
     pickedThreads: new Set(), // selected threads; S.selected holds selected chats
     loading: false,
     busy: false,
-    view: 'all',          // 'all' | 'none' | 'pinned' | a project uuid | a Cowork project id
+    view: 'all',          // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id
     query: '',
     ageDays: 0,
     sort: 'updated',
@@ -151,6 +158,10 @@
     archive: (org, id) => request('PUT', `/api/organizations/${org}/chat_conversations/${id}`, { is_archived: true }),
     markChat: (org, id, unread) => request('POST', `/api/organizations/${org}/chat_conversations/${id}/read_state`, { state: unread ? 'unread' : 'read' }),
     remove: (org, id) => request('DELETE', `/api/organizations/${org}/chat_conversations/${id}`),
+    settings: org => request('GET', `/api/claude_code/organizations/${org}/user_settings`),
+    // Entries left out stay as they are. With the checksum of the settings as
+    // read, claude.ai refuses the change (412) if they changed since.
+    saveSettings: (org, entries, checksum) => request('PUT', `/api/claude_code/organizations/${org}/user_settings`, { entries }, { 'if-match': checksum }),
     move: (org, ids, projectId) => request('POST', `/api/organizations/${org}/chat_conversations/move_many`, { conversation_uuids: ids, project_uuid: projectId }),
     createProject: (org, name, isPrivate) => request('POST', `/api/organizations/${org}/projects`, { name, description: '', is_private: isPrivate, is_starred: false }),
     // claude.ai deletes the project's chats, instructions and knowledge with it.
@@ -297,7 +308,8 @@
       setStatus('Loading projects…');
       S.projects = await fetchProjects(S.org);
       await loadChannels();
-      const known = ['all', 'none', 'pinned'].includes(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
+      await loadSidebar();
+      const known = ['all', 'none', 'pinned'].includes(S.view) || sectionById(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
       if (!known) S.view = 'all';
       if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
@@ -330,6 +342,18 @@
     } catch (e) {
       S.channels = [];
       S.channelsError = e.message;
+    }
+  }
+
+  // The sections of claude.ai's sidebar. As with Cowork projects, a failure
+  // shows in the sidebar and leaves the rest working.
+  async function loadSidebar() {
+    try {
+      S.sidebar = readSidebar((await fetchSettings(S.org)).entries);
+      S.sidebarError = '';
+    } catch (e) {
+      S.sidebar = readSidebar({});
+      S.sidebarError = e.message;
     }
   }
 
@@ -465,6 +489,80 @@
       // If an answer leaves the caller's roles out, the buttons stay on and claude.ai decides.
       owned: !Array.isArray(ch.caller_relations) || ch.caller_relations.includes('owner'),
       me: ch.membership?.account_id || null,
+    };
+  }
+
+  async function fetchSettings(org) {
+    let page;
+    try {
+      page = await api.settings(org);
+    } catch (e) {
+      if (e.status === 404) return { entries: {}, checksum: '' }; // nothing saved for this account yet
+      throw e;
+    }
+    if (typeof page?.checksum !== 'string' || !page.content?.entries) throw new ApiError(200, 'The sidebar settings came back in an unexpected shape.');
+    return { entries: page.content.entries, checksum: page.checksum };
+  }
+
+  // One settings entry: { state, version, updatedAt }, or null if it isn't there.
+  function readEntry(entries, key) {
+    if (entries[key] === undefined) return null;
+    let entry;
+    try { entry = JSON.parse(entries[key]); } catch { /* reported below */ }
+    if (!entry?.state || typeof entry.state !== 'object') throw new ApiError(200, 'The sidebar settings came back in an unexpected shape.');
+    return entry;
+  }
+
+  function readSidebar(entries) {
+    const state = readEntry(entries, SIDEBAR_ENTRY)?.state;
+    // Sections of claude.ai's Code sidebar hold sessions, not chats.
+    const sections = (state?.customGroups || []).filter(g => g?.id && g.mode !== 'code').map(g => ({ id: g.id, name: g.name || 'Untitled section' }));
+    const ids = new Set(sections.map(s => s.id));
+    return {
+      saved: !!state,
+      sections,
+      sectionOf: new Map(Object.entries(state?.customGroupAssignments || {})
+        .filter(([key, id]) => key.startsWith('chat:') && ids.has(id)).map(([key, id]) => [key.slice(5), id])),
+    };
+  }
+
+  // Changes one settings entry. `change` gets its state as claude.ai has it now
+  // and returns the new one; everything it doesn't touch goes back as it was.
+  // If the settings change between the read and the write, both happen again.
+  async function changeSettings(key, change) {
+    for (let tries = 1; ; tries++) {
+      const { entries, checksum } = await fetchSettings(S.org);
+      const entry = readEntry(entries, key);
+      if (!entry) throw new Error(NO_SIDEBAR);
+      try {
+        await api.saveSettings(S.org, { [key]: JSON.stringify({ ...entry, state: change(entry.state), updatedAt: Date.now() }) }, checksum);
+        return;
+      } catch (e) {
+        if (![409, 412].includes(e.status) || tries === SETTINGS_TRIES) throw e;
+      }
+    }
+  }
+
+  // The sidebar's state with chats in a section, or in none (null). `starred`
+  // holds the chats starred only because they went in; claude.ai notes those.
+  function fileInState(state, chats, section, starred = []) {
+    const keys = new Set(chats.map(c => `chat:${c.uuid}`));
+    const others = list => (list || []).filter(k => !keys.has(k));
+    const groups = state.customGroups || [];
+    const assignments = Object.fromEntries(Object.entries(state.customGroupAssignments || {}).filter(([k]) => !keys.has(k)));
+    const order = Object.fromEntries(Object.entries(state.customGroupOrder || {}).map(([id, list]) => [id, others(list)]).filter(([, list]) => list.length));
+    const noted = section ? new Set([...(state.customGroupFilingStars || []), ...starred.map(c => `chat:${c.uuid}`)]) : others(state.customGroupFilingStars);
+    if (section) {
+      for (const k of keys) assignments[k] = section.id;
+      order[section.id] = [...(order[section.id] || []), ...keys];
+    }
+    return {
+      ...state,
+      customGroups: !section || groups.some(g => g.id === section.id) ? groups : [...groups, { id: section.id, name: section.name, mode: 'cowork' }],
+      customGroupAssignments: assignments,
+      customGroupOrder: order,
+      customGroupFilingStars: [...noted],
+      ...(!section && state.customGroupFiledApart && { customGroupFiledApart: others(state.customGroupFiledApart) }),
     };
   }
 
@@ -759,7 +857,9 @@
       endDrag();
       if (!drop) return;
       e.preventDefault();
-      guard(() => (drop.channelId ? importChats(drop.chats, drop.channelId) : dropMove(drop.chats, drop.targetId)));
+      guard(() => (drop.channelId ? importChats(drop.chats, drop.channelId)
+        : drop.section ? fileChats(drop.chats, drop.section)
+        : dropMove(drop.chats, drop.targetId)));
     });
     refs.list.addEventListener('contextmenu', e => {
       const row = e.target.closest('.row');
@@ -872,8 +972,8 @@
 
   // The sidebar entry under a drag, if dropping there would do something:
   // No project, or a project the move picker offers (one that isn't archived),
-  // as long as not every dragged chat is already there; or a Cowork project
-  // that isn't archived, which starts an import.
+  // or a section, as long as not every dragged chat is already there; or a
+  // Cowork project that isn't archived, which starts an import.
   function dropTarget(e) {
     if (!S.drag || S.busy) return null;
     const nav = e.target.closest('.nav[data-view]');
@@ -882,6 +982,8 @@
     const chats = S.drag.map(chatById).filter(Boolean);
     const ch = S.channels.find(x => x.id === view);
     if (ch) return closed(ch) || !chats.length ? null : { nav, channelId: ch.id, chats };
+    const section = sectionById(view);
+    if (section) return chats.some(c => sectionOf(c) !== section) ? { nav, section, chats } : null;
     const targetId = view === 'none' ? null : S.projects.find(p => p.uuid === view && !p.archived)?.uuid;
     if (targetId === undefined) return null; // All chats, Pinned, an archived project
     if (!chats.some(c => (c.project_uuid || null) !== targetId)) return null;
@@ -932,12 +1034,15 @@
   function chatMenu(chats) {
     const one = chats.length === 1;
     const inProject = chats.filter(c => c.project_uuid);
+    const inSection = chats.filter(sectionOf);
     const hidden = chats.filter(c => !S.visible.includes(c.uuid)).length;
     return [
       { head: one ? title(chats[0]) : `${plural(chats.length, 'selected chat')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: `/chat/${chats[0].uuid}` },
       { label: 'Move to project…', run: () => moveChats(chats) },
       { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
+      { label: 'Move to section…', run: () => moveToSection(chats), disabled: !!noSections(), why: noSections() },
+      inSection.length && { label: 'Remove from section', run: () => fileChats(inSection, null) },
       S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
       { label: pinLabel(chats), run: () => pinChats(chats) },
@@ -1062,6 +1167,12 @@
     }
     const item = (view, label, n, tags = '') =>
       `<button type="button" class="nav${S.view === view ? ' on' : ''}" data-view="${esc(view)}" title="${esc(label)}"><span class="nl">${esc(label)}</span>${tags}<span class="nc">${n}</span></button>`;
+    const inSection = id => S.chats.filter(c => sectionOf(c)?.id === id).length;
+    const sections = S.sidebar.sections.length || S.sidebarError
+      ? '<div class="navhead"><span>Sections</span></div>'
+        + S.sidebar.sections.map(s => item(s.id, s.name, inSection(s.id))).join('')
+        + (S.sidebarError ? `<p class="navnote">Couldn't load the sections of claude.ai's sidebar. ${esc(S.sidebarError)}</p>` : '')
+      : '';
     const projects = [...S.projects].sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
     const channels = [...S.channels].sort((a, b) => (closed(a) - closed(b)) || a.name.localeCompare(b.name));
     const cowork = channels.length || S.channelsError
@@ -1070,6 +1181,7 @@
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
+      + sections
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
       + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('')
       + cowork;
@@ -1120,6 +1232,7 @@
       if (ch) return true; // S.threads holds only the open Cowork project's threads
       if (S.view === 'none') return !c.project_uuid;
       if (S.view === 'pinned') return isPinned(c);
+      if (sectionById(S.view)) return sectionOf(c)?.id === S.view;
       if (S.view !== 'all') return c.project_uuid === S.view;
       return true;
     });
@@ -1142,11 +1255,12 @@
     const t = title(c);
     const status = c.thread && threadStatus(c);
     const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : '';
+    const section = sectionOf(c) ? `<span class="tag" title="Section">${esc(sectionOf(c).name)}</span>` : '';
     // Threads can't be moved, so they don't drag.
     return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
       + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${isPinned(c) ? '<span class="star" title="Pinned">★</span>' : ''}${esc(t)}</div>`
-      + `<div class="m">${project}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
+      + `<div class="m">${project}${section}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
       + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
   }
 
@@ -1222,6 +1336,7 @@
     const meta = [
       c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
       c.thread ? threadStatus(c) : '',
+      sectionOf(c) ? `Section: ${sectionOf(c).name}` : '',
       `Started ${fmtDate(c.created_at)}`,
       `Last used ${fmtDate(c.updated_at)}`,
       count === undefined ? '' : `${count} message${count === 1 ? '' : 's'}`,
@@ -1581,15 +1696,103 @@
     ], run));
   }
 
+  // Asks for a section of claude.ai's sidebar, or the name of a new one.
+  async function moveToSection(chats) {
+    const { sections } = S.sidebar;
+    const section = await showDialog({
+      title: `Move ${plural(chats.length, 'chat')} to a section`,
+      html: `<p>Sections group chats in claude.ai's own sidebar. A chat is in one section or pinned, not both.</p>
+        <div class="plist">${sections.map((s, i) => `<label class="pick"><input type="radio" name="section" value="${esc(s.id)}"${i ? '' : ' autofocus'}><span class="pn">${esc(s.name)}</span></label>`).join('')}
+        <label class="pick"><input type="radio" name="section" value="__new"${sections.length ? '' : ' checked'}><span class="pn">New section…</span></label></div>
+        <div class="newp"><input class="full" data-f="newname" maxlength="200" placeholder="Section name" aria-label="New section name"${sections.length ? '' : ' autofocus'}></div>`,
+      confirmLabel: 'Move',
+      wire: (d, ok) => {
+        const name = d.querySelector('[data-f=newname]');
+        const chosen = () => {
+          const id = d.querySelector('input[name=section]:checked')?.value;
+          if (id !== '__new') return sectionById(id);
+          // As in claude.ai, a name that's taken means that section.
+          return sections.find(s => s.name === name.value.trim()) || (name.value.trim() && { id: `cg-${crypto.randomUUID()}`, name: name.value.trim() });
+        };
+        const update = () => {
+          d.querySelector('.newp').hidden = d.querySelector('input[name=section]:checked')?.value !== '__new';
+          ok.disabled = !chosen();
+        };
+        d.addEventListener('change', update);
+        name.addEventListener('input', update);
+        name.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) ok.click(); });
+        update();
+        return () => chosen() || null;
+      },
+    });
+    if (section) await fileChats(chats, section);
+  }
+
+  // Puts chats in a section of claude.ai's sidebar, or takes them out (null).
+  // As claude.ai does it, a chat in a section is starred, which keeps it in the
+  // sidebar however old it is, and one taken out is unstarred.
+  async function fileChats(chats, section) {
+    const id = section ? section.id : undefined;
+    const todo = chats.filter(c => sectionOf(c)?.id !== id);
+    assert(todo.length > 0 || section, 'only chats in a section can be taken out');
+    begin();
+    if (!todo.length) {
+      await progressDialog('Nothing to move', 0).finish(`<p>All selected chats are already in “${esc(section.name)}”.</p>`);
+      return;
+    }
+    const starred = [];
+    const run = await runSteps({
+      title: section ? `Moving to ${section.name}` : 'Removing from sections',
+      steps: todo,
+      label: c => title(c),
+      gap: 0,
+      work: async c => {
+        if (c.is_starred === !!section) return;
+        await api.star(S.org, c.uuid, !!section);
+        starred.push(c);
+        await sleep(WRITE_GAP_MS);
+      },
+    });
+    const sent = run.ok.map(r => r.step);
+    run.ui.note('Saving the sidebar and checking the result with claude.ai…');
+    if (sent.length) {
+      try {
+        await changeSettings(SIDEBAR_ENTRY, state => fileInState(state, sent, section, starred));
+      } catch (e) {
+        // The chats didn't move, so their stars go back to what they were.
+        for (const c of starred) await api.star(S.org, c.uuid, !section).catch(() => {});
+        throw e;
+      }
+    }
+    await loadSidebar();
+    await loadChats();
+    const still = sent.filter(c => chatById(c.uuid) && sectionOf(c)?.id !== id);
+    for (const c of sent) if (!still.includes(c)) S.selected.delete(c.uuid);
+    renderAll();
+    const n = sent.length - still.length;
+    const there = chats.length - todo.length;
+    await run.ui.finish(summaryHtml([
+      section ? `${plural(n, 'chat')} moved to “${esc(section.name)}”.` : `${plural(n, 'chat')} removed from ${n === 1 ? 'its section' : 'their sections'}.`,
+      there ? `${plural(there, 'chat')} ${there === 1 ? 'was' : 'were'} already there.` : '',
+    ], run, still.length ? `${plural(still.length, 'chat')} didn't move, according to claude.ai's sidebar:` : '', still));
+  }
+
   // Pins chats, or unpins them when all of them are pinned, as the button
-  // says. claude.ai's API calls a pinned chat starred.
+  // says. claude.ai's API calls a pinned chat starred. Pinning takes a chat out
+  // of its section, as in claude.ai.
   async function pinChats(chats) {
     assert(chats.length > 0 && !chats[0].thread, 'this pins chats');
     const pin = !allPinned(chats);
     await changeEach(chats.filter(c => isPinned(c) !== pin), {
       doing: pin ? 'Pinning' : 'Unpinning',
       did: pin ? 'pinned' : 'unpinned',
-      work: c => api.star(S.org, c.uuid, pin),
+      work: async c => { if (c.is_starred !== pin) await api.star(S.org, c.uuid, pin); },
+      after: async done => {
+        const filed = done.filter(sectionOf);
+        if (!filed.length) return;
+        await changeSettings(SIDEBAR_ENTRY, state => fileInState(state, filed, null));
+        await loadSidebar();
+      },
       holds: c => !c || isPinned(c) === pin,
       apply: c => { c.is_starred = pin; },
     });
@@ -1644,12 +1847,14 @@
   // any that claude.ai still lists as before. `holds` tells whether an item as
   // listed (undefined once it's gone) has the change. With `apply`, which makes
   // the change to the loaded item, a single one is changed without a dialog.
-  async function changeEach(items, { doing, did, work, holds, apply }) {
+  // `after` finishes the change for the items whose call worked.
+  async function changeEach(items, { doing, did, work, after, holds, apply }) {
     assert(items.length > 0, 'a change needs something to change');
     const noun = nounFor(items);
     begin();
     if (apply && items.length === 1) {
       await work(items[0]);
+      await after?.(items);
       apply(items[0]);
       picked().delete(items[0].uuid);
       return renderAll();
@@ -1662,9 +1867,10 @@
       work,
     });
     run.ui.note('Checking the result with claude.ai…');
+    const sent = run.ok.map(r => r.step);
+    await after?.(sent);
     if (noun === 'thread') showThreads(items[0].channel, await fetchThreads(S.org, items[0].channel));
     else await loadChats();
-    const sent = run.ok.map(r => r.step);
     const still = sent.filter(c => !holds(itemById(c.uuid)));
     for (const c of sent) picked().delete(c.uuid);
     renderAll();
@@ -2526,8 +2732,23 @@
     return THREAD_STATUS[t.status] ?? t.status;
   }
 
+  function sectionById(id) {
+    return S.sidebar.sections.find(s => s.id === id);
+  }
+
+  // The section of claude.ai's sidebar a chat is in, if it's in one.
+  function sectionOf(c) {
+    return sectionById(S.sidebar.sectionOf.get(c.uuid));
+  }
+
+  // Why chats can't go into sections, or '' when they can.
+  function noSections() {
+    return S.sidebarError ? `The sidebar settings couldn't be read. ${S.sidebarError}` : S.sidebar.saved ? '' : NO_SIDEBAR;
+  }
+
+  // claude.ai stars the chats in its sections too, but shows only the others as pinned.
   function isPinned(c) {
-    return !!c.is_starred;
+    return !!c.is_starred && !sectionOf(c);
   }
 
   function allPinned(items) {
@@ -2793,6 +3014,7 @@
     .star, .dot { color: var(--acc); margin-right: 4px; }
     .dot { font-size: 10px; vertical-align: 1px; }
     .m { display: flex; gap: 10px; color: var(--muted); font-size: 12px; min-width: 0; }
+    .m .tag { overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
     .ptag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 50%; }
     .open { color: var(--muted); text-decoration: none; padding: 4px 8px; border-radius: 6px; }
     .open:hover { background: var(--line); color: var(--ink); }
