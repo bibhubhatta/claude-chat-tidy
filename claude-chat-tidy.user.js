@@ -27,7 +27,7 @@
   const PREVIEW_MESSAGES = 30;
   const PREVIEW_CHARS = 1500;
   const TOOL_RESULT_CHARS = 2000;
-  const CHAT_URL = 'https://claude.ai/chat/';
+  const CLAUDE_URL = 'https://claude.ai';
   // Cowork projects live behind claude.ai's Claude Code API, which wants these
   // headers on top of the signed-in session, as the web app sends them.
   const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
@@ -130,9 +130,14 @@
     threadsError: '',     // why its threads didn't load, if they didn't
     threadsSeq: 0,
     pickedThreads: new Set(), // selected threads; S.selected holds selected chats
+    artifacts: [],        // the person's own artifacts: docs, sheets, whiteboards, pages and so on
+    artifactsError: '',   // why they didn't load, if they didn't
+    pickedArtifacts: new Set(),
     loading: false,
     busy: false,
-    view: 'all',          // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id
+    // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
+    // 'artifacts' | 'artifacts:type:<type>'
+    view: 'all',
     query: '',
     ageDays: 0,
     sort: 'updated',
@@ -142,6 +147,13 @@
     previewId: null,
     previewSeq: 0,
     drag: null,           // uuids of the chats being dragged
+  };
+
+  // The toolbar buttons for each kind of item the list shows.
+  const TOOLBAR = {
+    chat: ['move', 'unproject', 'import', 'rename', 'pin', 'export', 'more', 'archive', 'delete', 'clear'],
+    thread: ['rename', 'pin', 'resolve', 'reopen', 'export', 'more', 'delete', 'clear'],
+    artifact: ['clear'],
   };
 
   const SORTS = {
@@ -202,6 +214,8 @@
       source: { chat_project_id: taggedId('claude_proj', projectId) }, validate_only: false, options: { shows_paused_tasks: true },
     }),
     conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
+    artifacts: (org, token) => frame(org, 'GET', 'artifacts', undefined,
+      { rel: 'mine', kind: 'page,document', with_last_viewed: 'true', limit: PAGE_SIZE, ...(token && { page_token: token }) }),
   };
 
   class ApiError extends Error {
@@ -311,7 +325,8 @@
       S.projects = await fetchProjects(S.org);
       await loadChannels();
       await loadSidebar();
-      const known = ['all', 'none', 'pinned'].includes(S.view) || sectionById(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel();
+      await loadArtifacts();
+      const known = ['all', 'none', 'pinned'].includes(S.view) || sectionById(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel() || viewsArtifacts();
       if (!known) S.view = 'all';
       if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
@@ -357,6 +372,28 @@
       S.sidebar = readSidebar({});
       S.sidebarError = e.message;
     }
+  }
+
+  // Artifacts also come from an API of their own, so a failure shows in the
+  // sidebar and leaves the rest working.
+  async function loadArtifacts() {
+    setStatus('Loading artifacts…');
+    try {
+      await readArtifacts();
+      S.artifactsError = '';
+    } catch (e) {
+      S.artifacts = [];
+      S.artifactsError = e.message;
+    }
+  }
+
+  async function readArtifacts() {
+    S.artifacts = await fetchArtifacts(S.org);
+    const ids = new Set(S.artifacts.map(a => a.uuid));
+    S.pickedArtifacts = new Set([...S.pickedArtifacts].filter(id => ids.has(id)));
+    // The sidebar lists only types that have artifacts.
+    if (S.view.startsWith('artifacts:type:') && !S.artifacts.some(a => typeView(a) === S.view)) S.view = 'artifacts';
+    if (S.previewId && !itemById(S.previewId)) closePreview();
   }
 
   // Opens a sidebar entry. A Cowork project's threads are read each time it's opened.
@@ -632,6 +669,39 @@
     };
   }
 
+  // Every artifact the person owns. claude.ai's code calls them frames.
+  async function fetchArtifacts(org) {
+    const out = [];
+    let token = '';
+    do {
+      const page = await api.artifacts(org, token);
+      if (!page || !Array.isArray(page.artifacts)) throw new ApiError(200, 'The artifact list came back in an unexpected shape.');
+      out.push(...page.artifacts.filter(a => typeof a?.id === 'string').map(normalizeArtifact));
+      token = nextCursor({ next_cursor: page.next_page_token }, token);
+    } while (token);
+    return dedupe(out);
+  }
+
+  // An artifact in the shape the list uses for chats, so all share one list.
+  function normalizeArtifact(a) {
+    const changed = a.updated_at || a.created_at || '';
+    const opened = a.last_viewed_at || '';
+    return {
+      uuid: a.id,
+      artifact: true,
+      name: a.title || 'Untitled artifact',
+      created_at: a.created_at || '',
+      updated_at: opened > changed ? opened : changed, // last used, as with chats: opened or changed
+      // Docs, Sheets and so on are types. Pages Claude made on its own have none.
+      type: a.type_slug || 'page',
+      typeName: a.type_title || (a.type_slug ? 'Other' : 'Pages'),
+      audience: a.audience || 'owner', // who can open it: 'owner', 'users', 'org' or 'public'
+      description: a.description || '',
+      picture: a.thumbnail_url || '',
+      path: a.open_url ? new URL(a.open_url, location.origin).pathname : `/artifact/${a.id}`,
+    };
+  }
+
   // The cursor of the page after this one, or '' after the last.
   function nextCursor(page, cursor) {
     const next = page?.next_cursor || '';
@@ -679,6 +749,12 @@
   // A call to claude.ai's Claude Code API, which serves Cowork projects.
   function code(org, method, path, body) {
     return request(method, path, body, { ...CODE_HEADERS, 'x-organization-uuid': org });
+  }
+
+  // A call to the API behind claude.ai's artifact library. Without this header
+  // it answers 404.
+  function frame(org, method, path, body, query = {}) {
+    return request(method, `/api/frame/${path}?${new URLSearchParams({ org, ...query })}`, body, { 'x-frame-cp': 'go' });
   }
 
   async function request(method, path, body, extraHeaders = {}) {
@@ -961,7 +1037,7 @@
     S.drag = chats.map(c => c.uuid);
     e.dataTransfer.effectAllowed = 'copyMove';
     // Dropped outside the organizer, the chats arrive as links.
-    e.dataTransfer.setData('text/plain', chats.map(c => CHAT_URL + c.uuid).join('\n'));
+    e.dataTransfer.setData('text/plain', chats.map(c => CLAUDE_URL + itemPath(c)).join('\n'));
     ui.ghost.textContent = chats.length === 1 ? title(chats[0]) : plural(chats.length, 'chat');
     e.dataTransfer.setDragImage(ui.ghost, 14, 14);
     const ids = new Set(S.drag);
@@ -1028,8 +1104,8 @@
   }
 
   function itemMenu(items) {
-    assert(items.length > 0, 'a menu needs chats or threads');
-    return items[0].thread ? threadMenu(items) : chatMenu(items);
+    assert(items.length > 0, 'a menu needs something to act on');
+    return { chat: chatMenu, thread: threadMenu, artifact: artifactMenu }[nounFor(items)](items);
   }
 
   // Menu items: { label, run, disabled?, danger?, why? } runs an action,
@@ -1099,6 +1175,15 @@
       { label: 'Export…', run: () => exportChats(threads) },
       'sep',
       { label: one ? 'Delete…' : `Delete ${plural(threads.length, 'thread')}…`, run: () => deleteChats(threads), danger: true },
+    ];
+  }
+
+  function artifactMenu(artifacts) {
+    const one = artifacts.length === 1;
+    const hidden = artifacts.filter(a => !S.visible.includes(a.uuid)).length;
+    return [
+      { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
+      one && { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) },
     ];
   }
 
@@ -1185,11 +1270,18 @@
         + channels.map(ch => item(ch.id, ch.name, S.threadCounts.get(ch.id) ?? '', channelTags(ch))).join('')
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
+    const types = new Map(S.artifacts.map(a => [typeView(a), a.typeName]));
+    const artifacts = S.artifacts.length || S.artifactsError
+      ? '<div class="navhead"><span>Artifacts</span></div>'
+        + (S.artifactsError ? `<p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>` : item('artifacts', 'All artifacts', S.artifacts.length))
+        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('')
+      : '';
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
       + sections
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
       + projects.map(p => item(p.uuid, p.name, counts.get(p.uuid) || 0, projectTags(p))).join('')
-      + cowork;
+      + cowork
+      + artifacts;
     renderProjectBar(counts.get(S.view) || 0);
   }
 
@@ -1233,8 +1325,10 @@
     const q = S.query.trim().toLowerCase();
     const cutoff = S.ageDays ? Date.now() - S.ageDays * 864e5 : 0;
     const ch = viewChannel();
+    const kind = viewKind();
     let rows = listItems().filter(c => {
       if (ch) return true; // S.threads holds only the open Cowork project's threads
+      if (kind === 'artifact') return S.view === 'artifacts' || typeView(c) === S.view;
       if (S.view === 'none') return !c.project_uuid;
       if (S.view === 'pinned') return isPinned(c);
       if (sectionById(S.view)) return sectionOf(c)?.id === S.view;
@@ -1248,7 +1342,7 @@
     rows.sort(sorter);
     S.visible = rows.map(c => c.uuid);
     const empty = S.loading || (ch && S.threadsLoading) ? 'Loading…'
-      : !ch ? 'No chats match.'
+      : !ch ? `No ${kind}s match.`
       : S.threadsError ? `Couldn't load its threads. ${S.threadsError}`
       : S.threads.length ? 'No threads match.'
       : 'This Cowork project has no threads.' + (closed(ch) ? '' : ' To import chats into it, drag them onto it in the sidebar, or right-click them.');
@@ -1259,14 +1353,19 @@
   function rowHtml(c) {
     const t = title(c);
     const status = c.thread && threadStatus(c);
-    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : '';
+    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : c.artifact ? artifactTags(c) : '';
     const section = sectionOf(c) ? `<span class="tag" title="Section">${esc(sectionOf(c).name)}</span>` : '';
     // Threads can't be moved, so they don't drag.
-    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
+    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread && !c.artifact}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
       + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${isPinned(c) ? '<span class="star" title="Pinned">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${project}${section}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
       + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
+  }
+
+  function artifactTags(a) {
+    const audience = audienceName(a);
+    return `<span class="tag">${esc(a.typeName)}</span>${audience ? `<span class="tag shared">${esc(audience)}</span>` : ''}`;
   }
 
   function renderSelection() {
@@ -1289,10 +1388,8 @@
       move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
-    const threads = !!viewChannel(); // threads can't be moved or imported
-    for (const act of ['move', 'unproject', 'archive']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = threads;
-    for (const act of ['resolve', 'reopen']) ui.app.querySelector(`.selbar [data-act=${act}]`).hidden = !threads;
-    ui.app.querySelector('.selbar [data-act=import]').hidden = threads || !S.channels.some(ch => !closed(ch));
+    const shown = TOOLBAR[viewKind()].filter(act => act !== 'import' || S.channels.some(ch => !closed(ch)));
+    for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.hidden = !shown.includes(btn.dataset.act);
     ui.app.querySelector('.selbar [data-act=pin]').textContent = pinLabel(items);
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
@@ -1321,6 +1418,7 @@
     const seq = ++S.previewSeq;
     for (const row of ui.list.querySelectorAll('.row')) row.classList.toggle('cur', row.dataset.id === id);
     ui.preview.hidden = false;
+    if (c.artifact) return showArtifact(c);
     ui.preview.innerHTML = previewHead(c) + '<p class="muted">Loading…</p>';
     try {
       const conv = c.thread ? threadAsChat(await fetchThread(c), c) : await api.chat(S.org, id);
@@ -1337,12 +1435,22 @@
     }
   }
 
+  // claude.ai keeps a picture of each artifact. The artifact itself runs on a
+  // site of its own that this page can't read.
+  function showArtifact(a) {
+    ui.preview.innerHTML = previewHead(a)
+      + (a.description ? `<p>${esc(a.description)}</p>` : '')
+      + (a.picture ? `<img class="picture" src="${esc(a.picture)}" alt="" referrerpolicy="no-referrer">` : '<p class="muted">claude.ai has no picture of it yet.</p>');
+    ui.preview.querySelector('.picture')?.addEventListener('error', e => e.target.remove()); // its address expires
+  }
+
   function previewHead(c, count) {
     const meta = [
-      c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
+      c.artifact ? c.typeName : c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
+      c.artifact ? audienceName(c) || 'Private' : '',
       c.thread ? threadStatus(c) : '',
       sectionOf(c) ? `Section: ${sectionOf(c).name}` : '',
-      `Started ${fmtDate(c.created_at)}`,
+      `${c.artifact ? 'Created' : 'Started'} ${fmtDate(c.created_at)}`,
       `Last used ${fmtDate(c.updated_at)}`,
       count === undefined ? '' : `${count} message${count === 1 ? '' : 's'}`,
     ].filter(Boolean);
@@ -2564,7 +2672,7 @@
   function conversationMarkdown(conv, chat) {
     const lines = [`# ${conv.name || title(chat)}`, ''];
     const meta = [
-      ['Link', 'https://claude.ai' + itemPath(chat)],
+      ['Link', CLAUDE_URL + itemPath(chat)],
       chat.thread ? ['Cowork project', channelName(chat)] : ['Project', chat.project_uuid ? projectName(chat) : ''],
       ['Started', fmtStamp(conv.created_at)],
       ['Last used', fmtStamp(conv.updated_at)],
@@ -2722,14 +2830,18 @@
     return S.chats.find(c => c.uuid === id);
   }
 
-  // The list shows chats, or the open Cowork project's threads, which have a
-  // selection of their own. These four answer for whichever is showing.
+  // The list shows chats, the open Cowork project's threads, or artifacts, each
+  // with a selection of its own. These five answer for whichever is showing.
+  function viewKind() {
+    return viewChannel() ? 'thread' : viewsArtifacts() ? 'artifact' : 'chat';
+  }
+
   function listItems() {
-    return viewChannel() ? S.threads : S.chats;
+    return { chat: S.chats, thread: S.threads, artifact: S.artifacts }[viewKind()];
   }
 
   function picked() {
-    return viewChannel() ? S.pickedThreads : S.selected;
+    return { chat: S.selected, thread: S.pickedThreads, artifact: S.pickedArtifacts }[viewKind()];
   }
 
   function pickedItems() {
@@ -2741,11 +2853,25 @@
   }
 
   function itemPath(c) {
-    return c.thread ? `${channelPath(c.channel)}?thread=${encodeURIComponent(c.uuid)}` : `/chat/${c.uuid}`;
+    return c.artifact ? c.path : c.thread ? `${channelPath(c.channel)}?thread=${encodeURIComponent(c.uuid)}` : `/chat/${c.uuid}`;
   }
 
   function nounFor(items) {
-    return items[0].thread ? 'thread' : 'chat';
+    return items[0].thread ? 'thread' : items[0].artifact ? 'artifact' : 'chat';
+  }
+
+  function viewsArtifacts() {
+    return S.view === 'artifacts' || S.view.startsWith('artifacts:');
+  }
+
+  // The sidebar entry for an artifact's type.
+  function typeView(a) {
+    return `artifacts:type:${a.type}`;
+  }
+
+  // Who can open an artifact, or '' when only its owner can.
+  function audienceName(a) {
+    return a.audience === 'owner' ? '' : a.audience === 'public' ? 'Public' : 'Shared';
   }
 
   // The tag for a thread's status. One this script doesn't know shows as claude.ai names it.
@@ -3059,6 +3185,7 @@
     .who { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
     .msg.you .who { color: var(--acc); }
     .txt { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+    .picture { width: 100%; border: 1px solid var(--line); border-radius: 8px; }
     .err { color: var(--danger); }
     .warn { background: var(--warn-bg); color: var(--warn-ink); padding: 8px 10px; border-radius: 8px; }
     .modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: grid; place-items: center; z-index: 10; }

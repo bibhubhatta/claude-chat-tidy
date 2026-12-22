@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
-  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, PINS, chatId,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, PINS,
+  ARTIFACT, TYPE, artifactPath, chatId,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -842,7 +843,7 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
     'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01',
     'anthropic-client-feature': 'ccr', 'x-organization-uuid': TEAM_ORG,
   });
-  const entries = page.locator('#side .navhead:has-text("Cowork projects") ~ .nav');
+  const entries = page.locator('#side .navhead:has-text("Cowork projects") ~ .nav:not([data-view^="artifacts"])');
   await expect(entries.locator('.nl')).toHaveText(['Research notes', 'Team launch', 'Old Cowork project']);
   await expect(entries.locator('.nc')).toHaveText(['4', '1', '0']); // their threads, counted
   await expect(nav(page, CHANNEL.team).locator('.tag.shared')).toHaveText('Shared');
@@ -2087,4 +2088,96 @@ test('97. a thread that could not be pinned is reported', async ({ page }) => {
   await page.locator('#reload').click();
   await expect(page.locator('.navnote')).toBeVisible();
   await expect(action(page, 'pin')).toBeDisabled();
+});
+
+// ---------------------------------------------------------------- artifacts
+
+const artifacts = () => mock.org(TEAM_ORG).artifacts;
+const rowTitles = page => page.locator('.row .t').evaluateAll(els => els.map(e => e.textContent.replace(/^★/, '')));
+
+async function openArtifacts(page, view = 'artifacts') {
+  await nav(page, view).click();
+  await expect(page.locator('.row .tag').first()).toBeVisible();
+}
+
+test('98. list artifacts by type', async ({ page }) => {
+  await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('7');
+  await expect(page.locator('#side .nav[data-view^="artifacts:type:"] .nl')).toHaveText(['Docs', 'Pages', 'Sheets', 'Slides', 'Whiteboard']);
+  await openArtifacts(page);
+  // Last opened or changed first.
+  const titles = ['Site visit notes', 'Kitchen budget', 'Floor plan ideas', 'Launch deck', 'Tile calculator', 'Untitled artifact', 'Paint colors'];
+  expect(await rowTitles(page)).toEqual(titles);
+  await expect(row(page, ARTIFACT.budget).locator('.tag')).toHaveText(['Sheets', 'Public']);
+  await expect(row(page, ARTIFACT.deck).locator('.tag')).toHaveText(['Slides', 'Shared']);
+  await expect(row(page, ARTIFACT.tiles).locator('.tag')).toHaveText(['Pages']);
+
+  await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
+  expect(await rowTitles(page)).toEqual(['Site visit notes', 'Paint colors']);
+  await openArtifacts(page, 'artifacts:type:page');
+  expect(await rowTitles(page)).toEqual(['Tile calculator', 'Untitled artifact']);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('99. search, age and sort work on artifacts, and each list keeps its own selection', async ({ page }) => {
+  await check(page, chatId(12));
+  await openArtifacts(page);
+  await expect(page.locator('#count')).toHaveText('');
+  await page.locator('#q').fill('plan');
+  expect(await rowTitles(page)).toEqual(['Floor plan ideas']);
+  await page.locator('#q').fill('nothing like it');
+  await expect(page.locator('#list')).toContainText('No artifacts match.');
+  await page.locator('#q').fill('');
+  await page.locator('#sort').selectOption('title');
+  expect((await rowTitles(page))[0]).toBe('Floor plan ideas');
+  await page.locator('#age').selectOption('180');
+  await expect(page.locator('.row')).toHaveCount([...artifacts().values()].filter(a => Date.parse(a.last_viewed_at || a.updated_at) < Date.now() - 180 * DAY).length);
+  await page.locator('#age').selectOption('0');
+
+  await selectChats(page, [ARTIFACT.paint, ARTIFACT.deck]);
+  await expect(page.locator('#count')).toHaveText('2 selected');
+  for (const act of ['move', 'unproject', 'import', 'export', 'archive', 'resolve', 'reopen']) await expect(action(page, act)).toBeHidden();
+  await nav(page, 'all').click();
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  await expect(action(page, 'move')).toBeVisible();
+});
+
+test('100. preview an artifact and open it from the menu', async ({ page }) => {
+  await openArtifacts(page);
+  await row(page, ARTIFACT.visit).locator('.t').click();
+  await expect(page.locator('#preview')).toContainText('Site visit notes');
+  await expect(page.locator('#preview')).toContainText('What we saw on <site>.');
+  await expect(page.locator('#preview')).toContainText('Docs · Private · Created');
+  await expect(page.locator('#preview .picture')).toBeVisible();
+  await row(page, ARTIFACT.untitled).locator('.t').click();
+  await expect(page.locator('#preview')).toContainText('no picture');
+  await row(page, ARTIFACT.budget).click({ button: 'right' });
+  await expect(menu(page).locator('.mhead')).toHaveText('Kitchen budget');
+  await expect(menuItem(page, 'Open in new tab')).toHaveAttribute('href', artifactPath(ARTIFACT.budget));
+});
+
+test('101. artifacts are read page by page', async ({ page }) => {
+  mock.pageSize.artifacts = 3;
+  await page.locator('#reload').click();
+  await expect.poll(() => mock.log.filter(e => e.path === '/api/frame/artifacts').map(e => e.query.page_token)).toEqual([undefined, undefined, '3', '6']);
+  await openArtifacts(page);
+  await expect(page.locator('.row')).toHaveCount(7);
+});
+
+test('102. artifacts that cannot be read leave the rest working', async ({ page }) => {
+  mock.fail({ method: 'GET', path: '/api/frame/artifacts', status: 404, body: { error: 'not found' } });
+  await page.locator('#reload').click();
+  await expect(page.locator('.navnote')).toContainText("Couldn't load artifacts.");
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  await page.locator('#reload').click();
+  await expect(page.locator('.navnote')).toHaveCount(0);
+
+  // The last doc is gone, so its entry goes too.
+  await openArtifacts(page, `artifacts:type:${TYPE.sheets}`);
+  artifacts().delete(ARTIFACT.budget);
+  await page.locator('#reload').click();
+  await expect(nav(page, `artifacts:type:${TYPE.sheets}`)).toHaveCount(0);
+  await expect(page.locator('.row')).toHaveCount(6);
+  await page.locator('#org').selectOption(PERSONAL_ORG);
+  await expect(page.locator('#status')).toContainText('3 chats');
+  await expect(page.locator('#side')).not.toContainText('Artifacts');
 });

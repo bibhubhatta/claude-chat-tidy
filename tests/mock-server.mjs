@@ -43,6 +43,23 @@ export const CHANNEL = {
   team: 'chan_01TestTeamLaunch00000000',     // "Team launch", private but with 3 members
   archived: 'chan_01TestOldCowork000000000', // "Old Cowork project", archived
 };
+// The kinds of artifact claude.ai offers, by the uuid it uses for each.
+export const TYPE = {
+  docs: 'e0000000-0000-4000-8000-000000000001',
+  sheets: 'e0000000-0000-4000-8000-000000000002',
+  slides: 'e0000000-0000-4000-8000-000000000003',
+  whiteboard: 'e0000000-0000-4000-8000-000000000004',
+};
+const TYPE_TITLES = { [TYPE.docs]: 'Docs', [TYPE.sheets]: 'Sheets', [TYPE.slides]: 'Slides', [TYPE.whiteboard]: 'Whiteboard' };
+export const ARTIFACT = {
+  visit: 'a0000000-0000-4000-8000-000000000001',   // "Site visit notes", a doc opened after its last change
+  budget: 'a0000000-0000-4000-8000-000000000002',  // "Kitchen budget", a sheet anyone with the link can open
+  ideas: 'a0000000-0000-4000-8000-000000000003',   // "Floor plan ideas", a pinned whiteboard
+  deck: 'a0000000-0000-4000-8000-000000000004',    // "Launch deck", slides the organization can open
+  paint: 'a0000000-0000-4000-8000-000000000005',   // "Paint colors", a doc
+  tiles: 'a0000000-0000-4000-8000-000000000006',   // "Tile calculator", a page with no type
+  untitled: 'a0000000-0000-4000-8000-000000000007', // a page with no title or picture
+};
 // Who writes in Cowork projects: the signed-in person, another member, and Claude.
 const ME = 'acct-0';
 const COLLEAGUE = 'acct-1';
@@ -82,7 +99,7 @@ export async function startMockServer({ port = 0 } = {}) {
   const log = [];
   const faults = [];
   const delays = [];
-  const pageSize = { threads: 100, messages: 200 }; // the most a page holds; tests lower these
+  const pageSize = { threads: 100, messages: 200, artifacts: 100 }; // the most a page holds; tests lower these
   let projectCounter = 100;
   let conversionCounter = 0;
 
@@ -120,6 +137,18 @@ export async function startMockServer({ port = 0 } = {}) {
     if (req.method === 'GET' && u.pathname.startsWith('/project/')) return sendHtml(res, '<!doctype html><title>Mock project</title><h1>Mock project page</h1>');
     if (req.method === 'GET' && u.pathname.startsWith('/code/project/')) return sendHtml(res, '<!doctype html><title>Mock Cowork project</title><h1>Mock Cowork project page</h1>');
 
+    if (req.method === 'GET' && u.pathname.startsWith('/artifact/')) return sendHtml(res, '<!doctype html><title>Mock artifact</title><h1>Mock artifact page</h1>');
+    if (req.method === 'GET' && u.pathname === '/picture.svg') {
+      res.writeHead(200, { 'content-type': 'image/svg+xml' });
+      return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630"><rect width="1200" height="630" fill="#cde"/></svg>');
+    }
+
+    if (u.pathname.startsWith('/api/frame/')) {
+      if (req.headers['x-frame-cp'] !== 'go') return reply(404, { error: 'not found' });
+      const org = orgs.get(u.searchParams.get('org'));
+      if (!org) return reply(403, { error: 'forbidden', reason: 'not_member' });
+      return frameCall(req, reply, u, body, org, u.pathname.slice('/api/frame/'.length));
+    }
     if (u.pathname.startsWith('/v1/code/')) {
       for (const [name, value] of Object.entries(CODE_HEADERS)) {
         if (req.headers[name] !== value) return reply(400, badRequest(`${name} header must be ${value}`));
@@ -305,6 +334,20 @@ export async function startMockServer({ port = 0 } = {}) {
     return reply(404, notFound('Not found'));
   }
 
+  // Calls on the artifact library. Refusals name their reason at the top level.
+  function frameCall(req, reply, u, body, org, path) {
+    const call = `${req.method} ${path}`;
+    if (call === 'GET artifacts') {
+      if (u.searchParams.get('rel') !== 'mine') return reply(400, { error: 'bad rel', reason: 'bad_request' });
+      const start = Number(u.searchParams.get('page_token') || 0);
+      const end = start + Math.min(Number(u.searchParams.get('limit')), pageSize.artifacts);
+      const all = [...org.artifacts.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      const viewed = u.searchParams.get('with_last_viewed') === 'true';
+      return reply(200, { artifacts: all.slice(start, end).map(a => artifactItem(url, a, viewed)), ...(end < all.length && { next_page_token: String(end) }) });
+    }
+    return reply(404, { error: 'not_found', reason: 'not_found' });
+  }
+
   // Calls on one Cowork project, its thread list, or one of its threads.
   function channelCall(req, reply, u, body, org, channel, part, threadId) {
     const call = `${req.method} ${part || ''}${threadId ? '/id' : ''}`;
@@ -417,6 +460,7 @@ function createOrgs() {
     //   polls      how many reads report it running before it settles
     //   state, error_code, failedStep ([name, error_code])  how it settles
     settings: { version: 1, entries: sidebarSettings() },
+    artifacts: new Map(),
     conversion: new Map([[PROJECT.private, { preflight: { instructions_bytes: 1200, memory_present: true } }]]),
     conversions: new Map(),
   };
@@ -425,12 +469,14 @@ function createOrgs() {
     addChat(team, n, project);
   }
   addThreads(team);
+  addArtifacts(team);
   const personal = {
     uuid: PERSONAL_ORG, name: 'Personal', capabilities: ['chat'],
     projects: new Map([['b1000000-0000-4000-8000-000000000001', makeProject('b1000000-0000-4000-8000-000000000001', 'Home projects', true)]]),
     chats: new Map(),
     channels: new Map(),
     settings: null, // an account whose sidebar was never changed
+    artifacts: new Map(),
     conversion: new Map(),
     conversions: new Map(),
   };
@@ -488,6 +534,25 @@ function addThreads(org) {
     ],
   });
   makeThread(org.channels.get(CHANNEL.team), { title: 'Launch checklist', body: 'Write a checklist', author: COLLEAGUE, age: 3, replies: [[AGENT, 'Done.'], [ME, 'Thanks.']] });
+}
+
+function addArtifacts(org) {
+  const add = (id, title, type, age, more = {}) => org.artifacts.set(id, makeArtifact(id, title, type, { age, ...more }));
+  add(ARTIFACT.visit, 'Site visit notes', TYPE.docs, 300, { openedAge: 1, description: 'What we saw on <site>.' });
+  add(ARTIFACT.budget, 'Kitchen budget', TYPE.sheets, 4, { openedAge: 9, audience: 'public' });
+  add(ARTIFACT.ideas, 'Floor plan ideas', TYPE.whiteboard, 20, { starred: true });
+  add(ARTIFACT.deck, 'Launch deck', TYPE.slides, 30, { audience: 'org' });
+  add(ARTIFACT.paint, 'Paint colors', TYPE.docs, 200);
+  add(ARTIFACT.tiles, 'Tile calculator', null, 50);
+  add(ARTIFACT.untitled, '', null, 60, { picture: false });
+}
+
+function makeArtifact(id, title, type, { age = 0, openedAge, audience = 'owner', starred = false, description = '', picture = true } = {}) {
+  const at = days => new Date(BASE_TIME - days * DAY).toISOString();
+  return {
+    id, title, type, audience, starred, description, picture, created_at: at(age + 5), updated_at: at(age),
+    last_viewed_at: openedAge === undefined ? undefined : at(openedAge),
+  };
 }
 
 // Adds a thread to a Cowork project. Replies are [author, text] pairs.
@@ -605,6 +670,23 @@ function importCheck(chat) {
   if (chat.n === FILES_LEFT_OUT_CHAT) check.files_left_out = 2;
   if (chat.n === ROUTINES_CHAT) check.turns_off_routines = true;
   return check;
+}
+
+// An artifact as claude.ai's library lists it. Pages without a type leave it out.
+function artifactItem(url, a, viewed) {
+  return {
+    kind: 'page', id: a.id, rel: 'mine', title: a.title, description: a.description, created_at: a.created_at, updated_at: a.updated_at,
+    open_url: `https://claude.ai${artifactPath(a.id)}`, source: 'chat', audience: a.audience, starred: a.starred,
+    duplicable: true, renamable: true, deletable: true, owner_account: ME,
+    ...(a.type && { type_slug: a.type, type_title: TYPE_TITLES[a.type] }),
+    ...(a.picture && { thumbnail_url: `${url}/picture.svg` }),
+    ...(viewed && a.last_viewed_at && { last_viewed_at: a.last_viewed_at }),
+  };
+}
+
+// claude.ai's artifact pages carry a shorter form of the id.
+export function artifactPath(id) {
+  return `/artifact/${taggedId('', id).slice(3)}`;
 }
 
 // The fields of a channel the organizer reads, plus a few it ignores.
