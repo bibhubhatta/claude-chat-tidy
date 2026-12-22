@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.10.0
-// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects.
+// @version      0.11.0
+// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
 // @inject-into  content
@@ -95,6 +95,17 @@
     archive_not_permitted: 'claude.ai isn’t allowed to archive the original project',
     awaiting_next_release: 'claude.ai will finish it in a later release',
   };
+  // Why claude.ai refuses a change to an artifact, by the reason it names.
+  // Others show their code.
+  const ARTIFACT_REFUSALS = {
+    not_found: 'it can’t be found',
+    not_owner: 'you don’t have permission',
+    title_invalid: 'that title can’t be used',
+    content_too_large: 'that title can’t be used',
+    content_refused: 'ask Claude to update it with the new name instead',
+    write_conflict: 'something else changed it at the same time; try again',
+    in_trash: 'it’s already in claude.ai’s Trash',
+  };
   const NO_SIDEBAR = 'claude.ai has no saved sidebar for this account yet. Make a section in claude.ai once, then reload the organizer.';
   const NO_SHARED_CONVERT = 'claude.ai converts only private projects.';
   // The parts of a conversion claude.ai reports on, as the summary names them.
@@ -136,7 +147,7 @@
     loading: false,
     busy: false,
     // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
-    // 'artifacts' | 'artifacts:type:<type>'
+    // 'artifacts' | 'artifacts:pinned' | 'artifacts:type:<type>'
     view: 'all',
     query: '',
     ageDays: 0,
@@ -153,7 +164,7 @@
   const TOOLBAR = {
     chat: ['move', 'unproject', 'import', 'rename', 'pin', 'export', 'more', 'archive', 'delete', 'clear'],
     thread: ['rename', 'pin', 'resolve', 'reopen', 'export', 'more', 'delete', 'clear'],
-    artifact: ['clear'],
+    artifact: ['rename', 'pin', 'duplicate', 'more', 'delete', 'clear'],
   };
 
   const SORTS = {
@@ -216,6 +227,14 @@
     conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
     artifacts: (org, token) => frame(org, 'GET', 'artifacts', undefined,
       { rel: 'mine', kind: 'page,document', with_last_viewed: 'true', limit: PAGE_SIZE, ...(token && { page_token: token }) }),
+    renameArtifact: (org, id, name) => frame(org, 'POST', `retitle/${id}`, { title: name }),
+    pinArtifact: (org, id, pinned) => frame(org, pinned ? 'POST' : 'DELETE', `favorite/${id}`),
+    duplicateArtifact: (org, id) => frame(org, 'POST', `duplicate/${id}`),
+    trash: org => frame(org, 'GET', 'trash', undefined, { rows: 0 }),
+    // Where Trash is on, this puts an artifact there, and removeArtifact would
+    // skip it and delete the artifact for good.
+    trashArtifact: (org, id) => frame(org, 'POST', `trash/artifacts/${id}`),
+    removeArtifact: (org, id) => frame(org, 'DELETE', id),
   };
 
   class ApiError extends Error {
@@ -383,6 +402,7 @@
       S.artifactsError = '';
     } catch (e) {
       S.artifacts = [];
+      S.pickedArtifacts.clear();
       S.artifactsError = e.message;
     }
   }
@@ -693,6 +713,7 @@
       created_at: a.created_at || '',
       updated_at: opened > changed ? opened : changed, // last used, as with chats: opened or changed
       // Docs, Sheets and so on are types. Pages Claude made on its own have none.
+      starred: !!a.starred,
       type: a.type_slug || 'page',
       typeName: a.type_title || (a.type_slug ? 'Other' : 'Pages'),
       audience: a.audience || 'owner', // who can open it: 'owner', 'users', 'org' or 'public'
@@ -753,8 +774,15 @@
 
   // A call to the API behind claude.ai's artifact library. Without this header
   // it answers 404.
-  function frame(org, method, path, body, query = {}) {
-    return request(method, `/api/frame/${path}?${new URLSearchParams({ org, ...query })}`, body, { 'x-frame-cp': 'go' });
+  async function frame(org, method, path, body, query = {}) {
+    try {
+      return await request(method, `/api/frame/${path}?${new URLSearchParams({ org, ...query })}`, body, { 'x-frame-cp': 'go' });
+    } catch (e) {
+      if (!e.reason || e.status === 401) throw e;
+      const refused = new ApiError(e.status, `claude.ai refused: ${ARTIFACT_REFUSALS[e.reason] || e.reason}.`, e.reason);
+      refused.auth = false; // a 403 with a reason is about this artifact, not about being signed out
+      throw refused;
+    }
   }
 
   async function request(method, path, body, extraHeaders = {}) {
@@ -786,14 +814,15 @@
   }
 
   // The error for a failed answer, with claude.ai's message and, when the
-  // Claude Code API names one, the reason, read where the web app reads it.
+  // Claude Code or artifact API names one, the reason, read where the web app
+  // reads it.
   async function failure(res) {
     let detail = res.statusText || '';
     let reason = '';
     try {
       const j = JSON.parse(await res.text());
       detail = j?.error?.message || j?.message || detail;
-      const named = j?.error?.details?.error_code || j?.error?.reason;
+      const named = j?.error?.details?.error_code || j?.error?.reason || j?.reason;
       if (typeof named === 'string') reason = named;
     } catch { /* not JSON: keep the status text */ }
     const message = res.status === 401 || res.status === 403
@@ -867,6 +896,7 @@
             <button type="button" data-act="pin">Pin</button>
             <button type="button" data-act="resolve" hidden>Resolve</button>
             <button type="button" data-act="reopen" hidden>Reopen</button>
+            <button type="button" data-act="duplicate" hidden>Duplicate</button>
             <button type="button" data-act="export">Export</button>
             <button type="button" data-act="more" aria-haspopup="menu">More ▾</button>
             <button type="button" data-act="archive">Archive</button>
@@ -1125,12 +1155,12 @@
       inSection.length && { label: 'Remove from section', run: () => fileChats(inSection, null) },
       S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
-      { label: pinLabel(chats), run: () => pinChats(chats) },
+      { label: pinLabel(chats), run: () => pinItems(chats) },
       { label: markLabel(chats), run: () => markItems(chats), disabled: !chats.some(c => c.markable), why: 'claude.ai can mark only chats Claude has replied in.' },
       { label: 'Export…', run: () => exportChats(chats) },
       'sep',
       { label: one ? 'Archive…' : `Archive ${plural(chats.length, 'chat')}…`, run: () => archiveChats(chats) },
-      { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteChats(chats), danger: true },
+      { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteItems(chats), danger: true },
     ];
   }
 
@@ -1168,13 +1198,13 @@
       { head: one ? title(threads[0]) : `${plural(threads.length, 'selected thread')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: itemPath(threads[0]) },
       { label: 'Rename…', run: () => renameOne(threads[0]), disabled: !one },
-      { label: pinLabel(threads), run: () => pinThreads(threads), disabled: !!S.sidebarError, why: noSections() },
+      { label: pinLabel(threads), run: () => pinItems(threads), disabled: !!S.sidebarError, why: noSections() },
       { label: markLabel(threads), run: () => markItems(threads) },
       open.length && { label: one ? 'Resolve' : `Resolve ${plural(open.length, 'thread')}`, run: () => resolveThreads(open, true) },
       resolved.length && { label: one ? 'Reopen' : `Reopen ${plural(resolved.length, 'thread')}`, run: () => resolveThreads(resolved, false) },
       { label: 'Export…', run: () => exportChats(threads) },
       'sep',
-      { label: one ? 'Delete…' : `Delete ${plural(threads.length, 'thread')}…`, run: () => deleteChats(threads), danger: true },
+      { label: one ? 'Delete…' : `Delete ${plural(threads.length, 'thread')}…`, run: () => deleteItems(threads), danger: true },
     ];
   }
 
@@ -1184,6 +1214,11 @@
     return [
       { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) },
+      { label: 'Rename…', run: () => renameOne(artifacts[0]), disabled: !one },
+      { label: pinLabel(artifacts), run: () => pinItems(artifacts) },
+      { label: 'Duplicate', run: () => duplicateArtifacts(artifacts) },
+      'sep',
+      { label: one ? 'Delete…' : `Delete ${plural(artifacts.length, 'artifact')}…`, run: () => deleteItems(artifacts), danger: true },
     ];
   }
 
@@ -1273,7 +1308,7 @@
     const types = new Map(S.artifacts.map(a => [typeView(a), a.typeName]));
     const artifacts = S.artifacts.length || S.artifactsError
       ? '<div class="navhead"><span>Artifacts</span></div>'
-        + (S.artifactsError ? `<p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>` : item('artifacts', 'All artifacts', S.artifacts.length))
+        + (S.artifactsError ? `<p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>` : item('artifacts', 'All artifacts', S.artifacts.length) + item('artifacts:pinned', 'Pinned artifacts', S.artifacts.filter(isPinned).length))
         + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('')
       : '';
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
@@ -1328,7 +1363,7 @@
     const kind = viewKind();
     let rows = listItems().filter(c => {
       if (ch) return true; // S.threads holds only the open Cowork project's threads
-      if (kind === 'artifact') return S.view === 'artifacts' || typeView(c) === S.view;
+      if (kind === 'artifact') return S.view === 'artifacts' || (S.view === 'artifacts:pinned' ? isPinned(c) : typeView(c) === S.view);
       if (S.view === 'none') return !c.project_uuid;
       if (S.view === 'pinned') return isPinned(c);
       if (sectionById(S.view)) return sectionOf(c)?.id === S.view;
@@ -1385,7 +1420,7 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), duplicate: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
     const shown = TOOLBAR[viewKind()].filter(act => act !== 'import' || S.channels.some(ch => !closed(ch)));
@@ -1480,18 +1515,19 @@
   // ---------------------------------------------------------------- actions
 
   function action(act) {
-    const chats = pickedItems(); // threads, while a Cowork project is open
+    const chats = pickedItems(); // or threads or artifacts, whichever the list shows
     switch (act) {
       case 'move': return guard(() => moveChats(chats));
       case 'unproject': return guard(() => unprojectChats(chats.filter(c => c.project_uuid)));
       case 'import': return guard(() => importChats(chats, null));
       case 'rename': return guard(() => renameOne(chats[0]));
-      case 'pin': return guard(() => (chats[0].thread ? pinThreads(chats) : pinChats(chats)));
+      case 'pin': return guard(() => pinItems(chats));
+      case 'duplicate': return guard(() => duplicateArtifacts(chats));
       case 'resolve': return guard(() => resolveThreads(chats.filter(resolvable), true));
       case 'reopen': return guard(() => resolveThreads(chats.filter(isResolved), false));
       case 'export': return guard(() => exportChats(chats));
       case 'archive': return guard(() => archiveChats(chats));
-      case 'delete': return guard(() => deleteChats(chats));
+      case 'delete': return guard(() => deleteItems(chats));
       case 'clear': picked().clear(); return renderSelection();
       case 'newchannel': return guard(() => newChannel());
       case 'renamechannel': return guard(() => renameChannel(viewChannel()));
@@ -1737,11 +1773,12 @@
   }
 
   async function renameOne(c) {
-    assert(c, 'rename needs a chat');
-    const name = await askName(`Rename ${c.thread ? 'thread' : 'chat'}`, c.name);
+    assert(c, 'rename needs something to rename');
+    const name = await askName(`Rename ${nounFor([c])}`, c.name);
     if (!name || name === c.name) return;
     begin();
     if (c.thread) await api.renameThread(S.org, c, name);
+    else if (c.artifact) await api.renameArtifact(S.org, c.uuid, name);
     else await api.rename(S.org, c.uuid, name);
     c.name = name;
     renderList();
@@ -1890,11 +1927,15 @@
     ], run, still.length ? `${plural(still.length, 'chat')} didn't move, according to claude.ai's sidebar:` : '', still));
   }
 
+  function pinItems(items) {
+    assert(items.length > 0, 'pin needs something to pin');
+    return { chat: pinChats, thread: pinThreads, artifact: pinArtifacts }[nounFor(items)](items);
+  }
+
   // Pins chats, or unpins them when all of them are pinned, as the button
   // says. claude.ai's API calls a pinned chat starred. Pinning takes a chat out
   // of its section, as in claude.ai.
   async function pinChats(chats) {
-    assert(chats.length > 0 && !chats[0].thread, 'this pins chats');
     const pin = !allPinned(chats);
     await changeEach(chats.filter(c => isPinned(c) !== pin), {
       doing: pin ? 'Pinning' : 'Unpinning',
@@ -1925,6 +1966,35 @@
     for (const t of threads) if (isPinned(t) === pin) picked().delete(t.uuid);
     renderAll();
     if (S.sidebarError || threads.some(t => isPinned(t) !== pin)) throw new Error("claude.ai's sidebar doesn't show the change. Reload the organizer to see where things stand.");
+  }
+
+  // Pins artifacts in claude.ai's artifact library, or unpins them when all of
+  // them are pinned. Its API calls a pinned artifact a favorite.
+  async function pinArtifacts(artifacts) {
+    const pin = !allPinned(artifacts);
+    await changeEach(artifacts.filter(a => isPinned(a) !== pin), {
+      doing: pin ? 'Pinning' : 'Unpinning',
+      did: pin ? 'pinned' : 'unpinned',
+      work: a => api.pinArtifact(S.org, a.uuid, pin),
+      holds: a => !a || isPinned(a) === pin,
+      apply: a => { a.starred = pin; },
+    });
+  }
+
+  // claude.ai names each copy after the original, and only its owner can open it.
+  async function duplicateArtifacts(artifacts) {
+    const copies = new Map();
+    await changeEach(artifacts, {
+      doing: 'Duplicating',
+      did: 'duplicated',
+      work: async a => {
+        const copy = await api.duplicateArtifact(S.org, a.uuid);
+        if (typeof copy?.slug !== 'string') throw new Error('claude.ai did not return the copy.');
+        copies.set(a.uuid, copy.slug);
+      },
+      holds: a => !a || S.artifacts.some(x => x.uuid === copies.get(a.uuid)),
+      problem: 'have no copy in claude.ai’s list',
+    });
   }
 
   // Marks chats or threads unread, or read when all of them are unread
@@ -1976,8 +2046,9 @@
   // any that claude.ai still lists as before. `holds` tells whether an item as
   // listed (undefined once it's gone) has the change. With `apply`, which makes
   // the change to the loaded item, a single one is changed without a dialog.
-  // `after` finishes the change for the items whose call worked.
-  async function changeEach(items, { doing, did, work, after, holds, apply }) {
+  // `after` finishes the change for the items whose call worked. `problem`
+  // words what's wrong with the items that don't have it.
+  async function changeEach(items, { doing, did, work, after, holds, apply, problem }) {
     assert(items.length > 0, 'a change needs something to change');
     const noun = nounFor(items);
     begin();
@@ -1998,19 +2069,70 @@
     run.ui.note('Checking the result with claude.ai…');
     const sent = run.ok.map(r => r.step);
     await after?.(sent);
-    if (noun === 'thread') showThreads(items[0].channel, await fetchThreads(S.org, items[0].channel));
-    else await loadChats();
+    await rereadItems(items);
     const still = sent.filter(c => !holds(itemById(c.uuid)));
     for (const c of sent) picked().delete(c.uuid);
     renderAll();
     if (noun === 'thread' && sent.some(t => t.uuid === S.previewId)) openPreview(S.previewId);
     await run.ui.finish(summaryHtml([
       `${plural(sent.length - still.length, noun)} ${did}.`,
-    ], run, still.length ? `${plural(still.length, noun)} still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list:` : '', still));
+    ], run, still.length ? `${plural(still.length, noun)} ${problem || `still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list`}:` : '', still));
+  }
+
+  // Reads the list these items are in again.
+  async function rereadItems(items) {
+    const noun = nounFor(items);
+    if (noun === 'thread') showThreads(items[0].channel, await fetchThreads(S.org, items[0].channel));
+    else if (noun === 'artifact') await readArtifacts();
+    else await loadChats();
+  }
+
+  function deleteItems(items) {
+    assert(items.length > 0, 'delete needs a selection');
+    return items[0].artifact ? deleteArtifacts(items) : deleteChats(items);
+  }
+
+  // An artifact can't be backed up from here: its content is on a site of its
+  // own that this page can't read. So the dialog says to save a copy first.
+  async function deleteArtifacts(artifacts) {
+    begin();
+    const trash = await fetchTrash(S.org);
+    const n = artifacts.length;
+    const it = n === 1 ? 'it' : 'them';
+    const shared = artifacts.filter(audienceName).length;
+    const ok = await showDialog({
+      title: `Delete ${plural(n, 'artifact')}?`,
+      html: (trash.on
+        ? `<p>claude.ai moves ${it} to its Trash and deletes ${it} for good after ${esc(plural(trash.days, 'day'))}. Until then you can restore ${it} from Trash in claude.ai.</p>`
+        : `<p>Deleted artifacts can't be recovered from claude.ai, and the organizer can't back them up. To keep a copy, open the artifact in claude.ai and save a copy first.</p>`)
+        + (shared ? `<p class="warn" data-f="sharedwarn">${shared === n ? (n === 1 ? 'This artifact is' : 'These artifacts are') : `${shared} of these artifacts ${shared === 1 ? 'is' : 'are'}`} shared. Links to ${shared === 1 ? 'it' : 'them'} stop working for everyone.</p>` : '')
+        + titleList(artifacts),
+      confirmLabel: trash.on ? `Move ${plural(n, 'artifact')} to Trash` : `Delete ${plural(n, 'artifact')}`,
+      danger: true,
+    });
+    if (!ok) return;
+    await changeEach(artifacts, {
+      doing: 'Deleting',
+      did: trash.on ? 'moved to claude.ai’s Trash' : 'deleted',
+      work: async a => {
+        try {
+          await (trash.on ? api.trashArtifact(S.org, a.uuid) : api.removeArtifact(S.org, a.uuid));
+        } catch (e) {
+          if (!isGone(e)) throw e; // already gone counts as deleted
+        }
+      },
+      holds: a => !a,
+    });
+  }
+
+  // Whether deleted artifacts go to claude.ai's Trash, and for how many days.
+  async function fetchTrash(org) {
+    const trash = await api.trash(org);
+    if (typeof trash?.enabled !== 'boolean' || (trash.enabled && !Number.isInteger(trash.days))) throw new ApiError(200, 'The Trash settings came back in an unexpected shape.');
+    return { on: trash.enabled, days: trash.days };
   }
 
   async function deleteChats(chats) {
-    assert(chats.length > 0, 'delete needs a selection');
     const noun = nounFor(chats);
     const ch = noun === 'thread' ? S.channels.find(x => x.id === chats[0].channel) : null;
     const working = chats.filter(c => c.status === 'working').length;
@@ -2055,8 +2177,7 @@
       },
     });
     run.ui.note('Checking the result with claude.ai…');
-    if (ch) showThreads(ch.id, await fetchThreads(S.org, ch.id));
-    else await loadChats();
+    await rereadItems(chats);
     renderAll();
     const attempted = run.ok.map(r => r.step);
     const still = attempted.filter(c => itemById(c.uuid));
@@ -2649,7 +2770,7 @@
   }
 
   function titleList(chats, showProject = true) {
-    return `<ul class="titles">${chats.map(c => `<li>${esc(title(c))}${showProject && c.project_uuid ? ` <span class="muted">· ${esc(projectName(c))}</span>` : ''}</li>`).join('')}</ul>`;
+    return `<ul class="titles">${chats.map(c => `<li>${esc(title(c))}${c.artifact ? ` <span class="muted">· ${esc(c.typeName)}</span>` : showProject && c.project_uuid ? ` <span class="muted">· ${esc(projectName(c))}</span>` : ''}</li>`).join('')}</ul>`;
   }
 
   // ---------------------------------------------------------------- export
@@ -2895,7 +3016,7 @@
 
   // claude.ai stars the chats in its sections too, but shows only the others as pinned.
   function isPinned(c) {
-    return c.thread ? S.sidebar.pins.has(threadPin(c)) : !!c.is_starred && !sectionOf(c);
+    return c.artifact ? c.starred : c.thread ? S.sidebar.pins.has(threadPin(c)) : !!c.is_starred && !sectionOf(c);
   }
 
   function threadPin(t) {

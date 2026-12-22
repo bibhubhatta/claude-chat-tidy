@@ -102,6 +102,7 @@ export async function startMockServer({ port = 0 } = {}) {
   const pageSize = { threads: 100, messages: 200, artifacts: 100 }; // the most a page holds; tests lower these
   let projectCounter = 100;
   let conversionCounter = 0;
+  let artifactCounter = 100;
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch(err => send(res, 500, { error: { message: String(err?.stack || err) } }));
@@ -147,7 +148,7 @@ export async function startMockServer({ port = 0 } = {}) {
       if (req.headers['x-frame-cp'] !== 'go') return reply(404, { error: 'not found' });
       const org = orgs.get(u.searchParams.get('org'));
       if (!org) return reply(403, { error: 'forbidden', reason: 'not_member' });
-      return frameCall(req, reply, u, body, org, u.pathname.slice('/api/frame/'.length));
+      return frameCall(req, res, entry, reply, u, body, org, u.pathname.slice('/api/frame/'.length));
     }
     if (u.pathname.startsWith('/v1/code/')) {
       for (const [name, value] of Object.entries(CODE_HEADERS)) {
@@ -335,7 +336,7 @@ export async function startMockServer({ port = 0 } = {}) {
   }
 
   // Calls on the artifact library. Refusals name their reason at the top level.
-  function frameCall(req, reply, u, body, org, path) {
+  function frameCall(req, res, entry, reply, u, body, org, path) {
     const call = `${req.method} ${path}`;
     if (call === 'GET artifacts') {
       if (u.searchParams.get('rel') !== 'mine') return reply(400, { error: 'bad rel', reason: 'bad_request' });
@@ -345,7 +346,37 @@ export async function startMockServer({ port = 0 } = {}) {
       const viewed = u.searchParams.get('with_last_viewed') === 'true';
       return reply(200, { artifacts: all.slice(start, end).map(a => artifactItem(url, a, viewed)), ...(end < all.length && { next_page_token: String(end) }) });
     }
-    return reply(404, { error: 'not_found', reason: 'not_found' });
+    if (call === 'GET trash') return reply(200, { enabled: org.trash.on, days: org.trash.days, artifacts: [] });
+    const [, act, id] = path.match(/^(?:(retitle|favorite|duplicate|trash\/artifacts)\/)?([^/]+)$/) || [];
+    const artifact = org.artifacts.get(id);
+    if (!artifact) return reply(404, { error: 'not_found', reason: 'not_found' });
+    const done = () => { entry.status = 204; res.writeHead(204); res.end(); };
+    switch (`${req.method} ${act || ''}`) {
+      case 'POST retitle':
+        if (!body?.title?.trim()) return reply(400, { error: 'invalid title', reason: 'title_invalid' });
+        artifact.title = body.title.trim();
+        artifact.updated_at = new Date().toISOString();
+        return reply(200, { slug: id, title: artifact.title });
+      case 'POST favorite':
+      case 'DELETE favorite':
+        artifact.starred = req.method === 'POST';
+        return done();
+      case 'POST duplicate': {
+        const copy = { ...artifact, id: `a0000000-0000-4000-8000-${String(++artifactCounter).padStart(12, '0')}`, title: `${artifact.title} (Copy)`, audience: 'owner', starred: false, updated_at: new Date().toISOString() };
+        org.artifacts.set(copy.id, copy);
+        return reply(200, { slug: copy.id, title: copy.title, source_title: artifact.title });
+      }
+      case 'POST trash/artifacts':
+        if (!org.trash.on) return reply(404, { error: 'not_found', reason: 'not_found' });
+        org.artifacts.delete(id);
+        org.trash.artifacts.push(artifact);
+        return reply(200, { already: false });
+      case 'DELETE ':
+        org.artifacts.delete(id);
+        return done();
+      default:
+        return reply(405, { error: 'method not allowed' });
+    }
   }
 
   // Calls on one Cowork project, its thread list, or one of its threads.
@@ -461,6 +492,7 @@ function createOrgs() {
     //   state, error_code, failedStep ([name, error_code])  how it settles
     settings: { version: 1, entries: sidebarSettings() },
     artifacts: new Map(),
+    trash: { on: false, days: 14, artifacts: [] },
     conversion: new Map([[PROJECT.private, { preflight: { instructions_bytes: 1200, memory_present: true } }]]),
     conversions: new Map(),
   };
@@ -477,6 +509,7 @@ function createOrgs() {
     channels: new Map(),
     settings: null, // an account whose sidebar was never changed
     artifacts: new Map(),
+    trash: { on: false, days: 14, artifacts: [] },
     conversion: new Map(),
     conversions: new Map(),
   };

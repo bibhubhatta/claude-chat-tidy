@@ -2153,6 +2153,7 @@ test('100. preview an artifact and open it from the menu', async ({ page }) => {
   await row(page, ARTIFACT.budget).click({ button: 'right' });
   await expect(menu(page).locator('.mhead')).toHaveText('Kitchen budget');
   await expect(menuItem(page, 'Open in new tab')).toHaveAttribute('href', artifactPath(ARTIFACT.budget));
+  await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in new tab ↗', 'Rename…', 'Pin', 'Duplicate', 'Delete…']);
 });
 
 test('101. artifacts are read page by page', async ({ page }) => {
@@ -2180,4 +2181,120 @@ test('102. artifacts that cannot be read leave the rest working', async ({ page 
   await page.locator('#org').selectOption(PERSONAL_ORG);
   await expect(page.locator('#status')).toContainText('3 chats');
   await expect(page.locator('#side')).not.toContainText('Artifacts');
+});
+
+// The changes made to artifacts, without the common start of their paths.
+const frameWrites = () => mock.writes().map(w => [w.method, w.path.replace('/api/frame/', ''), ...(w.body === undefined ? [] : [w.body])]);
+
+test('103. rename an artifact', async ({ page }) => {
+  await openArtifacts(page);
+  await row(page, ARTIFACT.visit).locator('.t').click();
+  await check(page, ARTIFACT.visit);
+  await action(page, 'rename').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Rename artifact');
+  await page.locator('[data-f=name]').fill('Second visit');
+  await confirm(page).click();
+  await expect(row(page, ARTIFACT.visit)).toContainText('Second visit');
+  await expect(page.locator('#preview')).toContainText('Second visit');
+  expect(frameWrites()).toEqual([['POST', `retitle/${ARTIFACT.visit}`, { title: 'Second visit' }]]);
+
+  mock.fail({ method: 'POST', path: 'retitle', status: 403, body: { error: 'no', reason: 'content_refused' } });
+  await action(page, 'rename').click();
+  await page.locator('[data-f=name]').fill('Third visit');
+  await confirm(page).click();
+  await expect(page.locator('#banner')).toHaveText(/claude\.ai refused: ask Claude to update it with the new name instead\./);
+  await expect(row(page, ARTIFACT.visit)).toContainText('Second visit');
+});
+
+test('104. pin and unpin artifacts', async ({ page }) => {
+  await expect(nav(page, 'artifacts:pinned').locator('.nc')).toHaveText('1');
+  await openArtifacts(page);
+  await expect(row(page, ARTIFACT.ideas).locator('.star')).toBeVisible();
+  await selectChats(page, [ARTIFACT.ideas, ARTIFACT.paint, ARTIFACT.tiles]);
+  await expect(action(page, 'pin')).toHaveText('Pin');
+  await action(page, 'pin').click();
+  await expect(body(page)).toContainText('2 artifacts pinned.');
+  await finishDialog(page);
+  expect(frameWrites().sort()).toEqual([['POST', `favorite/${ARTIFACT.paint}`], ['POST', `favorite/${ARTIFACT.tiles}`]]);
+  await openArtifacts(page, 'artifacts:pinned');
+  await expect(page.locator('.row')).toHaveCount(3);
+
+  await row(page, ARTIFACT.ideas).click({ button: 'right' });
+  await menuItem(page, 'Unpin').click();
+  await expect(page.locator('.row')).toHaveCount(2);
+  expect(artifacts().get(ARTIFACT.ideas).starred).toBe(false);
+  expect(teamChats().filter(c => c.is_starred)).toHaveLength(Math.floor(TEAM_CHAT_COUNT / 25)); // chats keep their pins
+});
+
+test('105. duplicate artifacts', async ({ page }) => {
+  await openArtifacts(page);
+  await selectChats(page, [ARTIFACT.visit, ARTIFACT.budget]);
+  mock.fail({ method: 'POST', path: `duplicate/${ARTIFACT.budget}`, status: 403, body: { error: 'no', reason: 'something_new' } });
+  await action(page, 'duplicate').click();
+  await expect(body(page)).toContainText('1 artifact duplicated.');
+  await expect(body(page)).toContainText('Kitchen budget: claude.ai refused: something_new.');
+  await finishDialog(page);
+  await expect(page.locator('.row')).toHaveCount(8);
+  await expect(page.locator('.row', { hasText: 'Site visit notes (Copy)' })).toBeVisible();
+  await expect(page.locator('#count')).toHaveText('1 selected');
+});
+
+test('106. delete artifacts for good', async ({ page }) => {
+  await openArtifacts(page);
+  await row(page, ARTIFACT.budget).locator('.t').click();
+  await selectChats(page, [ARTIFACT.budget, ARTIFACT.paint]);
+  await action(page, 'delete').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Delete 2 artifacts?');
+  await expect(dialog(page)).toContainText("can't be recovered");
+  await expect(dialog(page)).toContainText('save a copy first');
+  await expect(page.locator('[data-f=sharedwarn]')).toContainText('1 of these artifacts is shared');
+  await expect(dialog(page).locator('.titles li')).toHaveText(['Kitchen budget · Sheets', 'Paint colors · Docs']);
+  await page.locator('#modal [data-d=cancel]').click();
+  expect(mock.writes()).toEqual([]);
+
+  artifacts().delete(ARTIFACT.paint); // deleted meanwhile in claude.ai
+  await action(page, 'delete').click();
+  await confirm(page).click();
+  await expect(body(page)).toContainText('2 artifacts deleted.');
+  await finishDialog(page);
+  await expect(page.locator('.row')).toHaveCount(5);
+  await expect(page.locator('#preview')).toBeHidden();
+  await expect(page.locator('#count')).toHaveText('');
+  expect(frameWrites()).toEqual([['DELETE', ARTIFACT.budget], ['DELETE', ARTIFACT.paint]]);
+});
+
+test('107. where Trash is on, deleted artifacts go there', async ({ page }) => {
+  mock.org(TEAM_ORG).trash.on = true;
+  await openArtifacts(page);
+  await row(page, ARTIFACT.tiles).click({ button: 'right' });
+  await menuItem(page, 'Delete…').click();
+  await expect(dialog(page)).toContainText('deletes it for good after 14 days');
+  await expect(dialog(page)).not.toContainText("can't be recovered");
+  await expect(page.locator('[data-f=sharedwarn]')).toHaveCount(0);
+  await expect(confirm(page)).toHaveText('Move 1 artifact to Trash');
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 artifact moved to claude.ai’s Trash.');
+  await finishDialog(page);
+  expect(frameWrites()).toEqual([['POST', `trash/artifacts/${ARTIFACT.tiles}`]]);
+  expect(mock.org(TEAM_ORG).trash.artifacts).toHaveLength(1);
+});
+
+test('108. nothing is deleted while Trash cannot be read', async ({ page }) => {
+  await openArtifacts(page);
+  await check(page, ARTIFACT.tiles);
+  mock.fail({ method: 'GET', path: '/api/frame/trash', status: 500 });
+  await action(page, 'delete').click();
+  await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
+  await expect(page.locator('#modal')).toBeHidden();
+
+  // Trash turned off between reading it and deleting: never falls back to deleting for good.
+  mock.org(TEAM_ORG).trash.on = true;
+  await action(page, 'delete').click();
+  await expect(confirm(page)).toHaveText('Move 1 artifact to Trash');
+  mock.fail({ method: 'POST', path: 'trash/artifacts', status: 409, body: { error: 'off', reason: 'trash_off' } });
+  await confirm(page).click();
+  await expect(body(page)).toContainText('claude.ai refused: trash_off.');
+  await finishDialog(page);
+  expect(deletes()).toEqual([]);
+  expect(artifacts().has(ARTIFACT.tiles)).toBe(true);
 });
