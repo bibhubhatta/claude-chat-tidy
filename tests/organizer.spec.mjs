@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
-  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, PINS,
+  BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, ARTIFACT_CHAT, DELETE_DAYS, SIDEBAR, PINS,
   ARTIFACT, TYPE, FOLDER, artifactPath, chatId,
 } from './mock-server.mjs';
 
@@ -1180,7 +1180,7 @@ test('49. projects claude.ai would refuse or warn about are left alone', async (
   expect(mock.org(TEAM_ORG).projects.get(PROJECT.private).archived_at).toBeNull();
 
   // Without the Cowork API, nothing is offered.
-  mock.fail({ method: 'GET', path: '/v1/code/channels', status: 500 });
+  mock.fail({ method: 'GET', path: /\/v1\/code\/channels$/, status: 500 });
   await page.locator('#reload').click();
   await expect(page.locator('#side .navnote')).toBeVisible();
   await nav(page, PROJECT.private).click({ button: 'right' });
@@ -2458,4 +2458,75 @@ test('115. deleting a folder keeps what is in it', async ({ page }) => {
   await confirm(page).click();
   await expect(nav(page, folderView(FOLDER.house))).toHaveCount(0);
   await expect(page.locator('.row')).toHaveCount(7);
+});
+
+// ---------------------------------------------------------------- the projects of artifacts
+
+const projectTags = (page, id) => row(page, id).locator('.ptag');
+const fileLists = () => mock.log.filter(e => e.path.endsWith('/files:list'));
+
+test('116. artifacts show the projects they are in', async ({ page }) => {
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']); // from the project's files
+  await expect(projectTags(page, ARTIFACT.deck)).toHaveText(['Team launch']); // from a thread
+  await expect(projectTags(page, ARTIFACT.ideas)).toHaveText(['Research notes', 'Field Management app']); // from a thread and a chat
+  await expect(projectTags(page, ARTIFACT.ideas).first()).toHaveAttribute('title', 'Cowork project');
+  await expect(projectTags(page, ARTIFACT.ideas).last()).toHaveAttribute('title', 'Project');
+  await expect(projectTags(page, ARTIFACT.visit)).toHaveCount(0);
+  await expect(page.locator('.navnote')).toHaveCount(0);
+  await row(page, ARTIFACT.ideas).locator('.t').click();
+  await expect(page.locator('#preview')).toContainText('Whiteboard · Private · Cowork project: Research notes · Project: Field Management app · Created');
+  await expect.poll(() => fileLists().map(e => e.body)).toEqual(Object.values(CHANNEL).map(() => ({ recursive: true, limit: 500 })));
+  expect(mock.writes()).toEqual([]);
+
+  // Out of the project, the chat no longer links the artifact to it.
+  await nav(page, 'all').click();
+  await check(page, chatId(ARTIFACT_CHAT));
+  await action(page, 'unproject').click();
+  await confirm(page).click();
+  await finishDialog(page);
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.ideas)).toHaveText(['Research notes']);
+});
+
+test('117. projects appear on artifacts already showing, once read', async ({ page }) => {
+  await expect.poll(() => fileLists().length).toBe(3);
+  mock.delay({ method: 'POST', path: `${CHANNEL.research}/files:list`, ms: 1500 });
+  await page.locator('#reload').click();
+  await openArtifacts(page);
+  await row(page, ARTIFACT.paint).locator('.t').click();
+  await check(page, ARTIFACT.paint);
+  await expect(page.locator('#preview .pmeta')).toContainText('Docs · Private · Folder: House');
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveCount(0);
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
+  await expect(page.locator('#preview .pmeta')).toContainText('Docs · Private · Cowork project: Research notes · Folder: House');
+  await expect(row(page, ARTIFACT.paint).locator('input')).toBeChecked();
+});
+
+test('118. long lists of project files are read page by page', async ({ page }) => {
+  await expect.poll(() => fileLists().length).toBe(3);
+  mock.log.length = 0;
+  mock.pageSize.files = 1;
+  await page.locator('#reload').click();
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
+  expect(fileLists().filter(e => e.path.includes(CHANNEL.research)).map(e => e.body.cursor)).toEqual([undefined, '1']);
+});
+
+test('119. the sidebar says when a Cowork project could not be read', async ({ page }) => {
+  await expect.poll(() => fileLists().length).toBe(3);
+  mock.fail({ method: 'POST', path: `${CHANNEL.research}/files:list`, status: 500 });
+  mock.fail({ method: 'GET', path: `${CHANNEL.team}/threads`, status: 500 });
+  await page.locator('#reload').click();
+  await expect(page.locator('.navnote')).toHaveText("Couldn't read all of 2 Cowork projects, so some artifacts may not show their project.");
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.ideas)).toHaveCount(2); // the threads of Research notes were read
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveCount(0);
+  await openChannel(page, CHANNEL.team); // opening it reads its threads again
+  await expect(page.locator('.navnote')).toContainText('all of 1 Cowork project,');
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.deck)).toHaveText(['Team launch']);
+  await page.locator('#reload').click();
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
+  await expect(page.locator('.navnote')).toHaveCount(0);
 });

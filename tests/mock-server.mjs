@@ -54,9 +54,9 @@ const TYPE_TITLES = { [TYPE.docs]: 'Docs', [TYPE.sheets]: 'Sheets', [TYPE.slides
 export const ARTIFACT = {
   visit: 'a0000000-0000-4000-8000-000000000001',   // "Site visit notes", a doc opened after its last change
   budget: 'a0000000-0000-4000-8000-000000000002',  // "Kitchen budget", a sheet anyone with the link can open
-  ideas: 'a0000000-0000-4000-8000-000000000003',   // "Floor plan ideas", a pinned whiteboard
-  deck: 'a0000000-0000-4000-8000-000000000004',    // "Launch deck", slides the organization can open
-  paint: 'a0000000-0000-4000-8000-000000000005',   // "Paint colors", a doc
+  ideas: 'a0000000-0000-4000-8000-000000000003',   // "Floor plan ideas", a pinned whiteboard; made in Research notes, and chat ARTIFACT_CHAT was started with it
+  deck: 'a0000000-0000-4000-8000-000000000004',    // "Launch deck", slides the organization can open, made in Team launch
+  paint: 'a0000000-0000-4000-8000-000000000005',   // "Paint colors", a doc among the files of Research notes
   tiles: 'a0000000-0000-4000-8000-000000000006',   // "Tile calculator", a page with no type
   untitled: 'a0000000-0000-4000-8000-000000000007', // a page with no title or picture
 };
@@ -87,6 +87,7 @@ export const DUPLICATE_TITLE_CHATS = [6, 7];
 export const FILES_LEFT_OUT_CHAT = 4;  // chat number whose import check says 2 files would be left out
 export const ROUTINES_CHAT = 8;        // chat number whose import check says its routines would be turned off
 export const NEVER_ANSWERED = 9;       // chat number Claude never replied in
+export const ARTIFACT_CHAT = 20;       // chat number, in PROJECT.private, that was started with "Floor plan ideas"
 export const DELETE_DAYS = 14;         // days until claude.ai deletes an imported chat's original
 
 export function chatId(n, org = TEAM_ORG) {
@@ -105,7 +106,7 @@ export async function startMockServer({ port = 0 } = {}) {
   const log = [];
   const faults = [];
   const delays = [];
-  const pageSize = { threads: 100, messages: 200, artifacts: 100 }; // the most a page holds; tests lower these
+  const pageSize = { threads: 100, messages: 200, artifacts: 100, files: 500 }; // the most a page holds; tests lower these
   let projectCounter = 100;
   let conversionCounter = 0;
   let artifactCounter = 100;
@@ -193,7 +194,7 @@ export async function startMockServer({ port = 0 } = {}) {
         org.channels.set(channel.id, channel);
         return reply(200, { channel: channelItem(channel, true) });
       }
-      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|mark_read|threads)(?:\/([^/]+))?)?$/);
+      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|mark_read|threads|files:list)(?:\/([^/]+))?)?$/);
       if (ch) {
         const channel = org.channels.get(ch[1]);
         if (!channel) return reply(404, notFound(`channel ${ch[1]} not found`));
@@ -471,6 +472,12 @@ export async function startMockServer({ port = 0 } = {}) {
       });
       return reply(200, { sections, truncated: !status && sections.some(s => Number(s.count) > s.data.length) });
     }
+    if (call === 'POST files:list') {
+      const start = Number(body?.cursor || 0);
+      const end = start + Math.min(body?.limit, pageSize.files);
+      const entries = channel.files.slice(start, end).map(path => ({ created_at: channel.created_at, is_directory: false, mounted_path: `/mnt/project-files/${path}`, path, size_bytes: '196' }));
+      return reply(200, { cursor: end < channel.files.length ? String(end) : '', entries });
+    }
     if (call === 'POST mark_read') {
       const marked = channel.threads.find(t => t.id === body?.thread_id);
       if (!marked) return reply(404, notFound('Thread not found'));
@@ -530,7 +537,8 @@ export async function startMockServer({ port = 0 } = {}) {
       settings.entries[key] = JSON.stringify({ ...entry, state: { ...entry.state, ...change } });
       settings.version++;
     },
-    writes: () => log.filter(e => e.method !== 'GET'),
+    // Listing files is a read, though claude.ai makes it a POST.
+    writes: () => log.filter(e => e.method !== 'GET' && !e.path.endsWith('/files:list')),
     close: () => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }),
   };
 }
@@ -621,7 +629,7 @@ function addChat(org, n, project) {
 function addThreads(org) {
   const research = org.channels.get(CHANNEL.research);
   makeThread(research, {
-    title: 'Compare floor plans', body: 'Compare these floor plans', status: 'needs_input', age: 1, files: ['plans.pdf'],
+    title: 'Compare floor plans', body: 'Compare these floor plans', status: 'needs_input', age: 1, files: ['plans.pdf'], made: [ARTIFACT.ideas],
     replies: [
       [AGENT, JSON.stringify({ kind: 'status', text: 'Floor plans\n\n✓ Read the PDF' })],
       [AGENT, 'Plan B wastes less space. Should I go on?'],
@@ -637,7 +645,8 @@ function addThreads(org) {
       [AGENT, JSON.stringify({ event: 'resolved', kind: 'activity', resolved: true, text: 'Resolved this thread', tool: 'set_thread_resolved' })],
     ],
   });
-  makeThread(org.channels.get(CHANNEL.team), { title: 'Launch checklist', body: 'Write a checklist', author: COLLEAGUE, age: 3, replies: [[AGENT, 'Done.'], [ME, 'Thanks.']] });
+  makeThread(org.channels.get(CHANNEL.team), { title: 'Launch checklist', body: 'Write a checklist', author: COLLEAGUE, age: 3, made: [ARTIFACT.deck], replies: [[AGENT, 'Done.'], [ME, 'Thanks.']] });
+  research.files = ['UPGRADE-NOTES.md', `Colors/Paint colors.${ARTIFACT.paint}.link`];
 }
 
 function addArtifacts(org) {
@@ -663,8 +672,9 @@ function makeFolder(id, name, { parent = null, shared = false } = {}) {
   return { id, name, parent_id: parent, owner_account: ME, shared, etag: 1, can: FOLDER_CAN };
 }
 
-// Adds a thread to a Cowork project. Replies are [author, text] pairs.
-function makeThread(channel, { title, body, author = ME, status = 'idle', age = 0, files = [], replies = [], conversation_id }) {
+// Adds a thread to a Cowork project. Replies are [author, text] pairs, and
+// `made` holds the ids of the artifacts Claude made in it.
+function makeThread(channel, { title, body, author = ME, status = 'idle', age = 0, files = [], made = [], replies = [], conversation_id }) {
   const id = n => `cmsg_${channel.id.slice(5)}T${String(++channel.messageCount).padStart(4, '0')}M${n}`;
   const start = BASE_TIME - age * DAY;
   const rootId = id(0);
@@ -672,7 +682,8 @@ function makeThread(channel, { title, body, author = ME, status = 'idle', age = 
     id: i ? id(i) : rootId, thread_root_id: rootId, channel_id: channel.id, body: text,
     created_at: new Date(start + i * 60_000).toISOString(),
     ...(by === AGENT ? { author_agent_id: 'cagt_test' } : { author_account_id: by }),
-    attachments: i ? [] : files.map(filename => ({ filename })), attached_outputs: [],
+    attachments: i ? [] : files.map(filename => ({ filename })),
+    attached_outputs: i ? [] : made.map(slug => ({ id: `out-${slug}`, kind: 'frame', filename: 'Artifact', frame_slug: slug, href: `https://claude.ai${artifactPath(slug)}` })),
   }));
   const thread = { id: rootId, title, status, messages, conversation_id };
   channel.threads.push(thread);
@@ -759,7 +770,7 @@ function fromTaggedId(prefix, id) {
 
 function makeChannel(id, name, { members = 1, archived = false, owner = true } = {}) {
   return {
-    id, name, members, owner, threads: [], messageCount: 0,
+    id, name, members, owner, threads: [], files: [], messageCount: 0,
     archived_at: archived ? '2026-09-01T00:00:00Z' : null,
     created_at: new Date(BASE_TIME - 30 * DAY).toISOString(),
   };
@@ -816,7 +827,8 @@ function listItem(org, c) {
     uuid: c.uuid, name: c.name, summary: '', model: c.model, created_at: c.created_at, updated_at: c.updated_at,
     is_starred: c.is_starred, is_archived: !!c.archived, last_settled_at: c.last_settled_at, last_read_at: c.last_read_at,
     is_temporary: false, current_leaf_message_uuid: leafOf(c),
-    project_uuid: c.project_uuid, project: p ? { uuid: p.uuid, name: p.name } : null, settings: {},
+    project_uuid: c.project_uuid, project: p ? { uuid: p.uuid, name: p.name } : null,
+    settings: { started_with_artifact: c.n === ARTIFACT_CHAT ? { artifact_uuid: ARTIFACT.ideas } : null },
   };
 }
 

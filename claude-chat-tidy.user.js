@@ -19,6 +19,7 @@
 
   const PAGE_SIZE = 100;          // list endpoints page size (limit=100 is accepted)
   const THREAD_PAGE = 200;        // messages per page of a thread, as the web app asks
+  const FILES_PAGE = 500;         // files per page of a Cowork project, as the web app asks
   const MOVE_BATCH = 20;          // chats per move_many call
   const WRITE_GAP_MS = 400;       // pause between write calls
   const READ_GAP_MS = 200;        // pause between conversation reads
@@ -142,6 +143,9 @@
     sidebar: readSidebar({}), // sections and pinned threads, from claude.ai's own sidebar
     sidebarError: '',     // why they didn't load, if they didn't
     threadCounts: new Map(), // Cowork project id -> how many threads it has, once read
+    threadArtifacts: new Map(), // Cowork project id -> ids of the artifacts made in its threads, once read
+    fileArtifacts: new Map(), // Cowork project id -> ids of the artifacts among its files, once read
+    channelsRead: false,  // whether the reads for these three are over
     countSeq: 0,
     threads: [],          // the threads of one Cowork project, read when it's opened
     threadsOf: null,      // the id of that Cowork project
@@ -207,6 +211,7 @@
     restoreChannel: (org, id) => code(org, 'POST', `${channelApi(id)}/unarchive`, {}),
     // claude.ai deletes the Cowork project's threads and files with it.
     deleteChannel: (org, id) => code(org, 'DELETE', channelApi(id)),
+    channelFiles: (org, id, cursor) => code(org, 'POST', `${channelApi(id)}/files:list`, { recursive: true, limit: FILES_PAGE, ...(cursor && { cursor }) }),
     // Without a status, the first threads of every status at once.
     threads: (org, channelId, status, cursor) =>
       code(org, 'GET', `${channelApi(channelId)}/threads?limit=${PAGE_SIZE}${status ? `&status=${status}` : ''}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
@@ -355,6 +360,9 @@
     S.loading = true;
     S.countSeq++; // counts still being read are for the old list
     S.threadCounts.clear();
+    S.threadArtifacts.clear();
+    S.fileArtifacts.clear();
+    S.channelsRead = false;
     renderAll();
     try {
       setStatus('Loading projects…');
@@ -366,7 +374,7 @@
       if (!known) S.view = 'all';
       if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
-      countThreads();
+      readChannels();
     } catch (e) {
       setStatus('');
       throw e;
@@ -468,31 +476,61 @@
     showThreads(ch.id, threads, error);
   }
 
-  // Fills in the sidebar's missing thread counts, one Cowork project at a time
-  // and never during a bulk run. The count claude.ai lists with each project can
-  // be wrong, so this reads the threads. One that can't be read stays blank.
-  async function countThreads() {
+  // Fills in what claude.ai's lists leave out: how many threads each Cowork
+  // project has, and which artifacts are in it. The count claude.ai lists with
+  // each project can be wrong, so this reads the threads. It makes one read at a
+  // time and never during a bulk run. A count that can't be read stays blank.
+  async function readChannels() {
     const seq = ++S.countSeq;
-    for (const ch of S.channels.filter(x => !S.threadCounts.has(x.id))) {
+    S.channelsRead = false;
+    const reads = [
+      ...S.channels.map(({ id }) => ({ id, known: S.threadCounts, read: fetchThreads, show: showCount })),
+      ...S.channels.map(({ id }) => ({ id, known: S.fileArtifacts, read: fetchFileArtifacts, show: showFiles })),
+    ];
+    for (const { id, known, read, show } of reads) {
       while (S.busy) await sleep(READ_GAP_MS);
       if (seq !== S.countSeq) return;
-      if (S.threadCounts.has(ch.id)) continue; // opened since
+      if (known.has(id)) continue; // opened since
       try {
-        const threads = await fetchThreads(S.org, ch.id);
+        const answer = await read(S.org, id);
         if (seq !== S.countSeq) return;
-        showCount(ch.id, threads.length);
+        show(id, answer);
       } catch (e) {
         if (e.status === 401) return; // signed out, so the rest would fail too
       }
       await sleep(READ_GAP_MS);
     }
+    while (S.busy || S.drag) await sleep(READ_GAP_MS);
+    if (seq !== S.countSeq) return;
+    S.channelsRead = true;
+    if (unreadChannels().length) renderSide();
   }
 
-  // Changes only the number, so a drag over the sidebar isn't interrupted.
-  function showCount(channelId, n) {
-    S.threadCounts.set(channelId, n);
+  // This, showFiles and markArtifacts change only what's new, so a drag isn't interrupted.
+  function showCount(channelId, threads) {
+    noteThreads(channelId, threads);
     const el = ui.side.querySelector(`.nav[data-view="${CSS.escape(channelId)}"] .nc`);
-    if (el) el.textContent = n;
+    if (el) el.textContent = threads.length;
+    markArtifacts(S.threadArtifacts.get(channelId));
+  }
+
+  function showFiles(channelId, ids) {
+    S.fileArtifacts.set(channelId, ids);
+    markArtifacts(ids);
+  }
+
+  function noteThreads(channelId, threads) {
+    S.threadCounts.set(channelId, threads.length);
+    S.threadArtifacts.set(channelId, new Set(threads.flatMap(t => t.artifacts)));
+  }
+
+  // Shows the projects of these artifacts where the list or preview has them.
+  function markArtifacts(ids) {
+    for (const a of S.artifacts.filter(x => ids.has(x.uuid))) {
+      const meta = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .m`);
+      if (meta) meta.innerHTML = rowMeta(a);
+      if (S.previewId === a.uuid) ui.preview.querySelector('.pmeta').textContent = previewMeta(a);
+    }
   }
 
   function showThreads(channelId, threads, error = '') {
@@ -502,7 +540,7 @@
     S.threadsOf = channelId;
     S.threadsLoading = false;
     S.threadsError = error;
-    if (!error) S.threadCounts.set(channelId, threads.length);
+    if (!error) noteThreads(channelId, threads);
     S.pickedThreads = new Set([...S.pickedThreads].filter(id => ids.has(id)));
     if (S.previewId && !itemById(S.previewId)) closePreview();
     renderAll();
@@ -687,8 +725,27 @@
       updated_at: t.last_reply_at || t.created_at || '',
       markable: true,
       unread: !!t.has_unread,
+      // What Claude made in the thread is listed with the message that started it.
+      artifacts: (Array.isArray(t.attached_outputs) ? t.attached_outputs : []).map(o => artifactId(o?.frame_slug)).filter(Boolean),
       raw: t,
     };
+  }
+
+  // The artifacts among a Cowork project's files. claude.ai keeps each one there
+  // as a small file whose name ends in ".<artifact id>.link".
+  async function fetchFileArtifacts(org, channelId) {
+    const ids = new Set();
+    let cursor = '';
+    do {
+      const page = await api.channelFiles(org, channelId, cursor);
+      if (!page || !Array.isArray(page.entries)) throw new ApiError(200, 'The project files came back in an unexpected shape.');
+      for (const f of page.entries) {
+        const id = artifactId(/\.([a-z0-9-]+)\.link$/i.exec(f?.path)?.[1]);
+        if (id) ids.add(id);
+      }
+      cursor = nextCursor({ next_cursor: page.cursor }, cursor);
+    } while (cursor);
+    return ids;
   }
 
   // A thread with all of its messages, oldest first, as claude.ai returns them.
@@ -752,7 +809,7 @@
     const changed = a.updated_at || a.created_at || '';
     const opened = a.last_viewed_at || '';
     return {
-      uuid: a.id,
+      uuid: artifactId(a.id),
       artifact: true,
       name: a.title || 'Untitled artifact',
       created_at: a.created_at || '',
@@ -885,6 +942,7 @@
       updated_at: c.updated_at || c.created_at || '',
       project_uuid: c.project_uuid || c.project?.uuid || null,
       project_name: c.project?.name || '',
+      started_with: artifactId(c.settings?.started_with_artifact?.artifact_uuid), // the artifact the chat was started with, if any
       is_starred: !!c.is_starred,
       // claude.ai compares when Claude last finished replying with when the chat
       // was last read. A chat it has no reply time for can't be marked.
@@ -1380,6 +1438,7 @@
       : '<div class="navhead"><span>Artifacts</span><button type="button" class="link" data-act="newartifact" aria-label="New artifact">+ New</button></div>'
         + item('artifacts', 'All artifacts', S.artifacts.length) + item('artifacts:pinned', 'Pinned artifacts', S.artifacts.filter(isPinned).length)
         + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('')
+        + (S.channelsRead && unreadChannels().length ? `<p class="navnote">Couldn't read all of ${plural(unreadChannels().length, 'Cowork project')}, so some artifacts may not show their project.</p>` : '')
         + (S.folders ? '<div class="navhead"><span>Artifact folders</span><button type="button" class="link" data-act="newfolder" aria-label="New folder">+ New</button></div>'
           + S.folders.map(f => item(folderView(f), f.path, S.artifacts.filter(a => a.folder === f.id).length, f.shared ? '<span class="tag shared">Shared</span>' : '')).join('') : '');
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
@@ -1472,20 +1531,26 @@
 
   function rowHtml(c) {
     const t = title(c);
-    const status = c.thread && threadStatus(c);
-    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : c.artifact ? artifactTags(c) : '';
-    const section = sectionOf(c) ? `<span class="tag" title="Section">${esc(sectionOf(c).name)}</span>` : '';
     // Threads can't be moved, so they don't drag.
     return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
       + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${isPinned(c) ? '<span class="star" title="Pinned">★</span>' : ''}${esc(t)}</div>`
-      + `<div class="m">${project}${section}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
+      + `<div class="m">${rowMeta(c)}</div></div>`
       + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
+  }
+
+  // The line under a row's title: its tags and date.
+  function rowMeta(c) {
+    const status = c.thread && threadStatus(c);
+    const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : c.artifact ? artifactTags(c) : '';
+    const section = sectionOf(c) ? `<span class="tag" title="Section">${esc(sectionOf(c).name)}</span>` : '';
+    return `${project}${section}<span>${esc(fmtDate(c.updated_at))}</span>`;
   }
 
   function artifactTags(a) {
     const audience = audienceName(a);
     return `<span class="tag">${esc(a.typeName)}</span>${audience ? `<span class="tag shared">${esc(audience)}</span>` : ''}`
+      + projectsOf(a).map(p => `<span class="ptag" title="${p.kind}">${esc(p.name)}</span>`).join('')
       + (folderOf(a) ? `<span class="tag" title="Folder">${esc(folderOf(a).path)}</span>` : '');
   }
 
@@ -1566,21 +1631,25 @@
   }
 
   function previewHead(c, count) {
-    const meta = [
+    return `<div class="phead"><h2>${esc(title(c))}</h2><div class="pbtns">`
+      + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ↗</a>`
+      + `<button type="button" data-act="rename-preview">Rename</button>`
+      + `<button type="button" data-act="close-preview" aria-label="Close preview">✕</button></div></div>`
+      + `<p class="muted pmeta">${esc(previewMeta(c, count))}</p>`;
+  }
+
+  function previewMeta(c, count) {
+    return [
       c.artifact ? c.typeName : c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
       c.artifact ? audienceName(c) || 'Private' : '',
+      ...(c.artifact ? projectsOf(c).map(p => `${p.kind}: ${p.name}`) : []),
       c.artifact && folderOf(c) ? `Folder: ${folderOf(c).path}` : '',
       c.thread ? threadStatus(c) : '',
       sectionOf(c) ? `Section: ${sectionOf(c).name}` : '',
       `${c.artifact ? 'Created' : 'Started'} ${fmtDate(c.created_at)}`,
       `Last used ${fmtDate(c.updated_at)}`,
       count === undefined ? '' : `${count} message${count === 1 ? '' : 's'}`,
-    ].filter(Boolean);
-    return `<div class="phead"><h2>${esc(title(c))}</h2><div class="pbtns">`
-      + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ↗</a>`
-      + `<button type="button" data-act="rename-preview">Rename</button>`
-      + `<button type="button" data-act="close-preview" aria-label="Close preview">✕</button></div></div>`
-      + `<p class="muted pmeta">${meta.map(esc).join(' · ')}</p>`;
+    ].filter(Boolean).join(' · ');
   }
 
   function closePreview() {
@@ -1833,7 +1902,7 @@
     run.ui.note('Checking the result with claude.ai…');
     await loadChats();
     S.threadCounts.delete(target.id);
-    countThreads();
+    readChannels();
     renderAll();
     const sent = run.ok.map(r => r.step);
     const still = sent.filter(c => chatById(c.uuid));
@@ -2546,7 +2615,8 @@
     const res = await api.createChannel(S.org, name);
     if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
     S.channels.push(normalizeChannel(res.channel));
-    S.threadCounts.set(res.channel.id, 0);
+    noteThreads(res.channel.id, []);
+    S.fileArtifacts.set(res.channel.id, new Set());
     renderSide();
   }
 
@@ -2692,7 +2762,7 @@
     prog.note('Checking the result with claude.ai…');
     S.projects = await fetchProjects(S.org);
     await loadChannels();
-    countThreads();
+    readChannels();
     renderAll();
     await prog.finish(conversionSummary(p, outcome, S.projects.find(x => x.uuid === p.uuid)));
   }
@@ -3220,6 +3290,26 @@
 
   function folderOf(a) {
     return S.folders?.find(f => f.id === a.folder);
+  }
+
+  // The projects an artifact is in: Cowork projects that have it among their
+  // files or made it in a thread, and projects with a chat started with it.
+  function projectsOf(a) {
+    const chats = S.chats.filter(c => c.started_with === a.uuid && c.project_uuid);
+    return [
+      ...S.channels.filter(ch => [S.threadArtifacts, S.fileArtifacts].some(known => known.get(ch.id)?.has(a.uuid))).map(ch => ({ kind: 'Cowork project', name: ch.name })),
+      ...new Map(chats.map(c => [c.project_uuid, { kind: 'Project', name: projectName(c) }])).values(),
+    ];
+  }
+
+  // The Cowork projects whose artifacts aren't all known.
+  function unreadChannels() {
+    return S.channels.filter(ch => !S.threadArtifacts.has(ch.id) || !S.fileArtifacts.has(ch.id));
+  }
+
+  // An artifact's id as one of claude.ai's APIs gives it, in the form all share.
+  function artifactId(id) {
+    return typeof id === 'string' ? id.toLowerCase() : '';
   }
 
   function folderPath(f) {
