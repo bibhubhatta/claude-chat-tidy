@@ -335,6 +335,8 @@ export async function startMockServer({ port = 0 } = {}) {
     return reply(404, notFound('Not found'));
   }
 
+  const newArtifactId = () => `a0000000-0000-4000-8000-${String(++artifactCounter).padStart(12, '0')}`;
+
   // Calls on the artifact library. Refusals name their reason at the top level.
   function frameCall(req, res, entry, reply, u, body, org, path) {
     const call = `${req.method} ${path}`;
@@ -347,6 +349,18 @@ export async function startMockServer({ port = 0 } = {}) {
       return reply(200, { artifacts: all.slice(start, end).map(a => artifactItem(url, a, viewed)), ...(end < all.length && { next_page_token: String(end) }) });
     }
     if (call === 'GET trash') return reply(200, { enabled: org.trash.on, days: org.trash.days, artifacts: [] });
+    if (call === 'GET types') {
+      const types = Object.entries(TYPE_TITLES).map(([slug, title]) => ({ slug, title, description: `About ${title}`, show_in_create_menus: true }));
+      return reply(200, { types: [...types, { slug: 'e0000000-0000-4000-8000-000000000009', title: 'Widgets', description: '', show_in_create_menus: false }] });
+    }
+    const create = path.match(/^types\/([^/]+)\/create$/);
+    if (create && req.method === 'POST') {
+      if (!TYPE_TITLES[create[1]]) return reply(404, { error: 'not_found', reason: 'not_found' });
+      if (!body?.title?.trim()) return reply(400, { error: 'invalid title', reason: 'title_invalid' });
+      const made = { ...makeArtifact(newArtifactId(), body.title.trim(), create[1], { picture: false }), updated_at: new Date().toISOString() };
+      org.artifacts.set(made.id, made);
+      return reply(200, { slug: made.id, title: made.title });
+    }
     const [, act, id] = path.match(/^(?:(retitle|favorite|duplicate|trash\/artifacts)\/)?([^/]+)$/) || [];
     const artifact = org.artifacts.get(id);
     if (!artifact) return reply(404, { error: 'not_found', reason: 'not_found' });
@@ -362,7 +376,7 @@ export async function startMockServer({ port = 0 } = {}) {
         artifact.starred = req.method === 'POST';
         return done();
       case 'POST duplicate': {
-        const copy = { ...artifact, id: `a0000000-0000-4000-8000-${String(++artifactCounter).padStart(12, '0')}`, title: `${artifact.title} (Copy)`, audience: 'owner', starred: false, updated_at: new Date().toISOString() };
+        const copy = { ...artifact, id: newArtifactId(), title: `${artifact.title} (Copy)`, audience: 'owner', starred: false, updated_at: new Date().toISOString() };
         org.artifacts.set(copy.id, copy);
         return reply(200, { slug: copy.id, title: copy.title, source_title: artifact.title });
       }

@@ -227,6 +227,8 @@
     conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
     artifacts: (org, token) => frame(org, 'GET', 'artifacts', undefined,
       { rel: 'mine', kind: 'page,document', with_last_viewed: 'true', limit: PAGE_SIZE, ...(token && { page_token: token }) }),
+    artifactTypes: org => frame(org, 'GET', 'types'),
+    createArtifact: (org, type, name) => frame(org, 'POST', `types/${type}/create`, { title: name }),
     renameArtifact: (org, id, name) => frame(org, 'POST', `retitle/${id}`, { title: name }),
     pinArtifact: (org, id, pinned) => frame(org, pinned ? 'POST' : 'DELETE', `favorite/${id}`),
     duplicateArtifact: (org, id) => frame(org, 'POST', `duplicate/${id}`),
@@ -1306,11 +1308,11 @@
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
     const types = new Map(S.artifacts.map(a => [typeView(a), a.typeName]));
-    const artifacts = S.artifacts.length || S.artifactsError
-      ? '<div class="navhead"><span>Artifacts</span></div>'
-        + (S.artifactsError ? `<p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>` : item('artifacts', 'All artifacts', S.artifacts.length) + item('artifacts:pinned', 'Pinned artifacts', S.artifacts.filter(isPinned).length))
-        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('')
-      : '';
+    const artifacts = S.artifactsError
+      ? `<div class="navhead"><span>Artifacts</span></div><p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>`
+      : '<div class="navhead"><span>Artifacts</span><button type="button" class="link" data-act="newartifact" aria-label="New artifact">+ New</button></div>'
+        + item('artifacts', 'All artifacts', S.artifacts.length) + item('artifacts:pinned', 'Pinned artifacts', S.artifacts.filter(isPinned).length)
+        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('');
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
       + sections
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
@@ -1529,6 +1531,7 @@
       case 'archive': return guard(() => archiveChats(chats));
       case 'delete': return guard(() => deleteItems(chats));
       case 'clear': picked().clear(); return renderSelection();
+      case 'newartifact': return guard(() => newArtifact());
       case 'newchannel': return guard(() => newChannel());
       case 'renamechannel': return guard(() => renameChannel(viewChannel()));
       case 'archivechannel': return guard(() => archiveChannel(viewChannel()));
@@ -1995,6 +1998,42 @@
       holds: a => !a || S.artifacts.some(x => x.uuid === copies.get(a.uuid)),
       problem: 'have no copy in claude.ai’s list',
     });
+  }
+
+  // Makes an empty doc, sheet, whiteboard or other artifact, and shows it.
+  async function newArtifact() {
+    begin();
+    const types = await fetchArtifactTypes(S.org);
+    if (!types.length) throw new Error('claude.ai offers no kinds of artifact to make in this account.');
+    const choice = await showDialog({
+      title: 'New artifact',
+      html: `<input class="full" data-f="name" maxlength="200" placeholder="Name" autofocus aria-label="Artifact name">
+        <div class="plist">${types.map(t => `<label class="pick" title="${esc(t.description)}"><input type="radio" name="type" value="${esc(t.id)}"${S.view === typeView({ type: t.id }) ? ' checked' : ''}><span class="pn">${esc(t.name)}</span></label>`).join('')}</div>
+        <p class="muted">Private: only you can open it.</p>`,
+      confirmLabel: 'Create',
+      wire: (d, ok) => {
+        const chosen = () => ({ name: d.querySelector('[data-f=name]').value.trim(), type: d.querySelector('input[name=type]:checked')?.value });
+        const check = () => { ok.disabled = !chosen().name || !chosen().type; };
+        d.addEventListener('input', check);
+        check();
+        return chosen;
+      },
+    });
+    if (!choice) return;
+    const made = await api.createArtifact(S.org, choice.type, choice.name);
+    if (typeof made?.slug !== 'string') throw new Error('claude.ai did not return the new artifact.');
+    await readArtifacts();
+    openView('artifacts');
+    if (itemById(made.slug)) openPreview(made.slug);
+  }
+
+  // The kinds of artifact claude.ai's own New menu offers.
+  async function fetchArtifactTypes(org) {
+    const res = await api.artifactTypes(org);
+    if (!Array.isArray(res?.types)) throw new ApiError(200, 'The kinds of artifact came back in an unexpected shape.');
+    return res.types.filter(t => t.show_in_create_menus && typeof t.slug === 'string')
+      .map(t => ({ id: t.slug, name: t.title || 'Other', description: t.description || '' }))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   // Marks chats or threads unread, or read when all of them are unread

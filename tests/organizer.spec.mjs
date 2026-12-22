@@ -2180,7 +2180,7 @@ test('102. artifacts that cannot be read leave the rest working', async ({ page 
   await expect(page.locator('.row')).toHaveCount(6);
   await page.locator('#org').selectOption(PERSONAL_ORG);
   await expect(page.locator('#status')).toContainText('3 chats');
-  await expect(page.locator('#side')).not.toContainText('Artifacts');
+  await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('0');
 });
 
 // The changes made to artifacts, without the common start of their paths.
@@ -2297,4 +2297,30 @@ test('108. nothing is deleted while Trash cannot be read', async ({ page }) => {
   await finishDialog(page);
   expect(deletes()).toEqual([]);
   expect(artifacts().has(ARTIFACT.tiles)).toBe(true);
+});
+
+test('109. make a new artifact', async ({ page }) => {
+  await openChannel(page, CHANNEL.research);
+  await page.getByRole('button', { name: 'New artifact' }).click();
+  await expect(page.locator('label.pick')).toHaveText(['Docs', 'Sheets', 'Slides', 'Whiteboard']); // no Widgets, as in claude.ai's menu
+  await expect(confirm(page)).toBeDisabled();
+  await page.locator('[data-f=name]').fill('Garden sketch');
+  await expect(confirm(page)).toBeDisabled();
+  await page.locator('label.pick', { hasText: 'Whiteboard' }).locator('input').check();
+  await confirm(page).click();
+  await expect(page.locator('#preview h2')).toHaveText('Garden sketch');
+  await expect(page.locator('#preview')).toContainText('Whiteboard · Private');
+  await expect(page.locator('.row')).toHaveCount(8);
+  await expect(nav(page, `artifacts:type:${TYPE.whiteboard}`).locator('.nc')).toHaveText('2');
+  expect(frameWrites()).toEqual([['POST', `types/${TYPE.whiteboard}/create`, { title: 'Garden sketch' }]]);
+
+  // From a type's own list, that type is chosen already.
+  await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
+  await page.getByRole('button', { name: 'New artifact' }).click();
+  await expect(page.locator('label.pick', { hasText: 'Docs' }).locator('input')).toBeChecked();
+  mock.fail({ method: 'POST', path: '/create', status: 400, body: { error: 'bad', reason: 'title_invalid' } });
+  await page.locator('[data-f=name]').fill('x');
+  await confirm(page).click();
+  await expect(page.locator('#banner')).toContainText('that title can’t be used');
+  await expect(page.locator('#modal')).toBeHidden();
 });
