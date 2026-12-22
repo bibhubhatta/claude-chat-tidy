@@ -60,6 +60,12 @@ export const ARTIFACT = {
   tiles: 'a0000000-0000-4000-8000-000000000006',   // "Tile calculator", a page with no type
   untitled: 'a0000000-0000-4000-8000-000000000007', // a page with no title or picture
 };
+export const FOLDER = {
+  house: 'f0000000-0000-4000-8000-000000000001',   // "House", holds "Paint colors" and the folder below
+  kitchen: 'f0000000-0000-4000-8000-000000000002', // "Kitchen", inside House, holds "Tile calculator"
+  team: 'f0000000-0000-4000-8000-000000000003',    // "Team plans", shared
+};
+const FOLDER_CAN = ['add_artifact', 'add_child', 'delete', 'delete_keeps', 'move', 'rename'];
 // Who writes in Cowork projects: the signed-in person, another member, and Claude.
 const ME = 'acct-0';
 const COLLEAGUE = 'acct-1';
@@ -346,8 +352,13 @@ export async function startMockServer({ port = 0 } = {}) {
       const end = start + Math.min(Number(u.searchParams.get('limit')), pageSize.artifacts);
       const all = [...org.artifacts.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
       const viewed = u.searchParams.get('with_last_viewed') === 'true';
-      return reply(200, { artifacts: all.slice(start, end).map(a => artifactItem(url, a, viewed)), ...(end < all.length && { next_page_token: String(end) }) });
+      const folders = u.searchParams.get('with_folder') === 'true' && org.folders;
+      return reply(200, {
+        artifacts: all.slice(start, end).map(a => ({ ...artifactItem(url, a, viewed), ...(folders && a.folder && { folder_id: a.folder, folder_title: folders.get(a.folder).name }) })),
+        ...(end < all.length && { next_page_token: String(end) }), ...(folders && { folders_enabled: true }),
+      });
     }
+    if (path === 'folders' || path.startsWith('folders/')) return folderCall(req, entry, res, reply, u, body, org, path.slice('folders/'.length));
     if (call === 'GET trash') return reply(200, { enabled: org.trash.on, days: org.trash.days, artifacts: [] });
     if (call === 'GET types') {
       const types = Object.entries(TYPE_TITLES).map(([slug, title]) => ({ slug, title, description: `About ${title}`, show_in_create_menus: true }));
@@ -376,7 +387,7 @@ export async function startMockServer({ port = 0 } = {}) {
         artifact.starred = req.method === 'POST';
         return done();
       case 'POST duplicate': {
-        const copy = { ...artifact, id: newArtifactId(), title: `${artifact.title} (Copy)`, audience: 'owner', starred: false, updated_at: new Date().toISOString() };
+        const copy = { ...artifact, id: newArtifactId(), title: `${artifact.title} (Copy)`, folder: null, audience: 'owner', starred: false, updated_at: new Date().toISOString() };
         org.artifacts.set(copy.id, copy);
         return reply(200, { slug: copy.id, title: copy.title, source_title: artifact.title });
       }
@@ -391,6 +402,46 @@ export async function startMockServer({ port = 0 } = {}) {
       default:
         return reply(405, { error: 'method not allowed' });
     }
+  }
+
+  // Calls on the folders of the artifact library, and moves between them.
+  function folderCall(req, entry, res, reply, u, body, org, id) {
+    if (!org.folders) return reply(404, { error: 'not_found', reason: 'not_found' });
+    if (id === 'moves' && req.method === 'POST') {
+      const artifact = org.artifacts.get(body?.id);
+      if (body?.kind !== 'frame' || !artifact || (body.to !== null && !org.folders.has(body.to))) return reply(404, { error: 'not_found', reason: 'not_found' });
+      if ((artifact.folder || null) !== body.from) return reply(409, { error: 'moved', reason: 'moved_elsewhere' });
+      if (org.folders.get(body.to)?.shared) return reply(409, { error: 'preview first', reason: 'move_preview_required' });
+      artifact.folder = body.to;
+      return reply(200, { kind: 'frame', id: artifact.id, folder_id: body.to });
+    }
+    if (!id && req.method === 'GET') return reply(200, { folders: [...org.folders.values()], limits: { depth: 8, folders: 1000, children: 1000 } });
+    if (!id && req.method === 'POST') {
+      if (!body?.name?.trim()) return reply(400, { error: 'invalid name', reason: 'folder_name_invalid' });
+      const folder = makeFolder(`f0000000-0000-4000-8000-${String(++artifactCounter).padStart(12, '0')}`, body.name.trim(), { parent: body.parent_id || null });
+      org.folders.set(folder.id, folder);
+      return reply(201, { folder });
+    }
+    const folder = org.folders.get(id);
+    if (!folder) return reply(404, { error: 'not_found', reason: 'not_found' });
+    entry.headers = pick(req.headers, ['if-match']);
+    if (req.headers['if-match'] !== String(folder.etag)) return reply(428, { error: 'stale', reason: 'folder_stale' });
+    if (req.method === 'PATCH') {
+      Object.assign(folder, { name: body.name, etag: folder.etag + 1 });
+      return reply(200, { folder });
+    }
+    if (req.method === 'DELETE') {
+      const inside = [...org.artifacts.values()].filter(a => a.folder === id);
+      const folders = [...org.folders.values()].filter(f => f.parent_id === id);
+      if (inside.length + folders.length && u.searchParams.get('contents') !== 'up') return reply(409, { error: 'not empty', reason: 'folder_not_empty' });
+      for (const a of inside) a.folder = folder.parent_id;
+      for (const f of folders) f.parent_id = folder.parent_id;
+      org.folders.delete(id);
+      entry.status = 204;
+      res.writeHead(204);
+      return res.end();
+    }
+    return reply(405, { error: 'method not allowed' });
   }
 
   // Calls on one Cowork project, its thread list, or one of its threads.
@@ -507,6 +558,11 @@ function createOrgs() {
     settings: { version: 1, entries: sidebarSettings() },
     artifacts: new Map(),
     trash: { on: false, days: 14, artifacts: [] },
+    folders: new Map([
+      [FOLDER.house, makeFolder(FOLDER.house, 'House')],
+      [FOLDER.kitchen, makeFolder(FOLDER.kitchen, 'Kitchen', { parent: FOLDER.house })],
+      [FOLDER.team, makeFolder(FOLDER.team, 'Team plans', { shared: true })],
+    ]),
     conversion: new Map([[PROJECT.private, { preflight: { instructions_bytes: 1200, memory_present: true } }]]),
     conversions: new Map(),
   };
@@ -524,6 +580,7 @@ function createOrgs() {
     settings: null, // an account whose sidebar was never changed
     artifacts: new Map(),
     trash: { on: false, days: 14, artifacts: [] },
+    folders: null, // an account whose artifact library has no folders
     conversion: new Map(),
     conversions: new Map(),
   };
@@ -589,17 +646,21 @@ function addArtifacts(org) {
   add(ARTIFACT.budget, 'Kitchen budget', TYPE.sheets, 4, { openedAge: 9, audience: 'public' });
   add(ARTIFACT.ideas, 'Floor plan ideas', TYPE.whiteboard, 20, { starred: true });
   add(ARTIFACT.deck, 'Launch deck', TYPE.slides, 30, { audience: 'org' });
-  add(ARTIFACT.paint, 'Paint colors', TYPE.docs, 200);
-  add(ARTIFACT.tiles, 'Tile calculator', null, 50);
+  add(ARTIFACT.paint, 'Paint colors', TYPE.docs, 200, { folder: FOLDER.house });
+  add(ARTIFACT.tiles, 'Tile calculator', null, 50, { folder: FOLDER.kitchen });
   add(ARTIFACT.untitled, '', null, 60, { picture: false });
 }
 
-function makeArtifact(id, title, type, { age = 0, openedAge, audience = 'owner', starred = false, description = '', picture = true } = {}) {
+function makeArtifact(id, title, type, { age = 0, openedAge, audience = 'owner', starred = false, description = '', picture = true, folder = null } = {}) {
   const at = days => new Date(BASE_TIME - days * DAY).toISOString();
   return {
-    id, title, type, audience, starred, description, picture, created_at: at(age + 5), updated_at: at(age),
+    id, title, type, audience, starred, description, picture, folder, created_at: at(age + 5), updated_at: at(age),
     last_viewed_at: openedAge === undefined ? undefined : at(openedAge),
   };
+}
+
+function makeFolder(id, name, { parent = null, shared = false } = {}) {
+  return { id, name, parent_id: parent, owner_account: ME, shared, etag: 1, can: FOLDER_CAN };
 }
 
 // Adds a thread to a Cowork project. Replies are [author, text] pairs.

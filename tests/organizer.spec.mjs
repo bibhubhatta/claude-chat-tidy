@@ -4,7 +4,7 @@ import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
   BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, DELETE_DAYS, SIDEBAR, PINS,
-  ARTIFACT, TYPE, artifactPath, chatId,
+  ARTIFACT, TYPE, FOLDER, artifactPath, chatId,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -2109,7 +2109,7 @@ test('98. list artifacts by type', async ({ page }) => {
   expect(await rowTitles(page)).toEqual(titles);
   await expect(row(page, ARTIFACT.budget).locator('.tag')).toHaveText(['Sheets', 'Public']);
   await expect(row(page, ARTIFACT.deck).locator('.tag')).toHaveText(['Slides', 'Shared']);
-  await expect(row(page, ARTIFACT.tiles).locator('.tag')).toHaveText(['Pages']);
+  await expect(row(page, ARTIFACT.tiles).locator('.tag')).toHaveText(['Pages', 'House / Kitchen']);
 
   await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
   expect(await rowTitles(page)).toEqual(['Site visit notes', 'Paint colors']);
@@ -2153,7 +2153,7 @@ test('100. preview an artifact and open it from the menu', async ({ page }) => {
   await row(page, ARTIFACT.budget).click({ button: 'right' });
   await expect(menu(page).locator('.mhead')).toHaveText('Kitchen budget');
   await expect(menuItem(page, 'Open in new tab')).toHaveAttribute('href', artifactPath(ARTIFACT.budget));
-  await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in new tab ↗', 'Rename…', 'Pin', 'Duplicate', 'Delete…']);
+  await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in new tab ↗', 'Move to folder…', 'Rename…', 'Pin', 'Duplicate', 'Delete…']);
 });
 
 test('101. artifacts are read page by page', async ({ page }) => {
@@ -2323,4 +2323,139 @@ test('109. make a new artifact', async ({ page }) => {
   await confirm(page).click();
   await expect(page.locator('#banner')).toContainText('that title can’t be used');
   await expect(page.locator('#modal')).toBeHidden();
+});
+
+const folders = () => mock.org(TEAM_ORG).folders;
+const folderView = id => `artifacts:folder:${id}`;
+const moves = () => frameWrites().filter(w => w[1] === 'folders/moves').map(w => w[2]);
+
+test('110. browse artifact folders', async ({ page }) => {
+  const entries = page.locator('#side .nav[data-view^="artifacts:folder:"]');
+  await expect(entries.locator('.nl')).toHaveText(['House', 'House / Kitchen', 'Team plans']);
+  await expect(entries.locator('.nc')).toHaveText(['1', '1', '0']);
+  await expect(nav(page, folderView(FOLDER.team)).locator('.tag.shared')).toHaveText('Shared');
+  await openArtifacts(page, folderView(FOLDER.kitchen));
+  expect(await rowTitles(page)).toEqual(['Tile calculator']);
+  await expect(page.locator('#pbar')).toContainText('House / Kitchen');
+  await expect(page.locator('#pbar')).toContainText('1 artifact');
+  await expect(page.locator('#pbar a')).toHaveAttribute('href', `/artifacts?folder=${FOLDER.kitchen}`);
+  await nav(page, folderView(FOLDER.team)).click();
+  await expect(page.locator('#list')).toContainText('No artifacts match.');
+  await expect(pbarButton(page, 'deletefolder')).toBeDisabled();
+  await expect(pbarButton(page, 'deletefolder')).toHaveAttribute('title', /shared/);
+  await nav(page, folderView(FOLDER.house)).click({ button: 'right' });
+  await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in claude.ai ↗', 'Rename…', 'Delete folder…']);
+
+  // An account without folders shows none of this.
+  await page.keyboard.press('Escape');
+  await page.locator('#org').selectOption(PERSONAL_ORG);
+  await expect(page.locator('#status')).toContainText('3 chats');
+  await expect(page.locator('#side')).not.toContainText('Artifact folders');
+  await nav(page, 'artifacts').click();
+  await expect(action(page, 'folder')).toBeHidden();
+  expect(mock.writes()).toEqual([]);
+});
+
+test('111. move artifacts to a folder and out again', async ({ page }) => {
+  await openArtifacts(page);
+  await selectChats(page, [ARTIFACT.visit, ARTIFACT.tiles, ARTIFACT.paint]);
+  await action(page, 'folder').click();
+  await expect(page.locator('label.pick')).toHaveText(['House', 'House / Kitchen', 'New folder…']); // not the shared one
+  await expect(dialog(page)).toContainText('Shared folders aren’t listed');
+  await expect(confirm(page)).toBeDisabled();
+  await page.locator('label.pick', { hasText: 'Kitchen' }).locator('input').check();
+  await confirm(page).click();
+  await expect(body(page)).toContainText('2 artifacts moved to “House / Kitchen”.'); // one was there
+  await finishDialog(page);
+  expect(moves().sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+    { kind: 'frame', id: ARTIFACT.visit, to: FOLDER.kitchen, from: null },
+    { kind: 'frame', id: ARTIFACT.paint, to: FOLDER.kitchen, from: FOLDER.house },
+  ]);
+  await expect(row(page, ARTIFACT.visit).locator('.tag')).toHaveText(['Docs', 'House / Kitchen']);
+
+  // One artifact goes without a report.
+  await row(page, ARTIFACT.visit).locator('.t').click();
+  await expect(page.locator('#preview')).toContainText('Folder: House / Kitchen');
+  await row(page, ARTIFACT.visit).click({ button: 'right' });
+  await menuItem(page, 'Remove from folder').click();
+  await expect(row(page, ARTIFACT.visit).locator('.tag')).toHaveText(['Docs']);
+  await expect(page.locator('#preview')).not.toContainText('Folder:');
+  expect(artifacts().get(ARTIFACT.visit).folder).toBe(null);
+});
+
+test('112. move artifacts to a new folder', async ({ page }) => {
+  await openArtifacts(page);
+  await selectChats(page, [ARTIFACT.visit, ARTIFACT.budget]);
+  mock.fail({ method: 'POST', path: 'folders/moves', status: 409, body: { error: 'no', reason: 'move_preview_required' } });
+  await action(page, 'folder').click();
+  await page.locator('label.pick', { hasText: 'New folder…' }).locator('input').check();
+  await page.locator('[data-f=newname]').fill('Garden');
+  await confirm(page).click();
+  await expect(body(page)).toContainText('1 artifact moved to “Garden”.');
+  await expect(body(page)).toContainText('the move changes who can open it, so move it in claude.ai');
+  await finishDialog(page);
+  const garden = [...folders().values()].find(f => f.name === 'Garden');
+  await expect(nav(page, folderView(garden.id)).locator('.nc')).toHaveText('1');
+  await expect(page.locator('#count')).toHaveText('1 selected');
+});
+
+test('113. drag artifacts onto a folder', async ({ page }) => {
+  await openArtifacts(page);
+  await selectChats(page, [ARTIFACT.visit, ARTIFACT.budget]);
+  await row(page, ARTIFACT.visit).dragTo(nav(page, folderView(FOLDER.house)));
+  await expect(body(page)).toContainText('2 artifacts moved to “House”.');
+  await finishDialog(page);
+  // Nothing happens on a shared folder, a project, a type, or the folder it's in.
+  for (const view of [folderView(FOLDER.team), PROJECT.private, CHANNEL.research, `artifacts:type:${TYPE.docs}`, folderView(FOLDER.house)]) {
+    await row(page, ARTIFACT.paint).dragTo(nav(page, view));
+  }
+  await nav(page, 'all').click();
+  await row(page, chatId(12)).dragTo(nav(page, folderView(FOLDER.house))); // nor for a chat
+  await expect(page.locator('#modal')).toBeHidden();
+  expect(mock.writes()).toHaveLength(2);
+});
+
+test('114. make and rename folders', async ({ page }) => {
+  await page.getByRole('button', { name: 'New folder' }).click();
+  await page.locator('[data-f=name]').fill('Attic');
+  await confirm(page).click();
+  await expect(page.locator('#side .nav[data-view^="artifacts:folder:"] .nl')).toHaveText(['Attic', 'House', 'House / Kitchen', 'Team plans']);
+
+  await openArtifacts(page, folderView(FOLDER.house));
+  await pbarButton(page, 'renamefolder').click();
+  await page.locator('[data-f=name]').fill('Home');
+  await confirm(page).click();
+  await expect(page.locator('#pbar .pname')).toHaveText('Home');
+  await expect(nav(page, folderView(FOLDER.kitchen)).locator('.nl')).toHaveText('Home / Kitchen');
+  expect(mock.writes().at(-1).headers).toEqual({ 'if-match': '1' });
+
+  folders().get(FOLDER.house).etag++; // changed meanwhile in claude.ai
+  await pbarButton(page, 'renamefolder').click();
+  await page.locator('[data-f=name]').fill('Our house');
+  await confirm(page).click();
+  await expect(page.locator('#banner')).toContainText('the folder changed meanwhile; reload and try again');
+  expect(folders().get(FOLDER.house).name).toBe('Home');
+});
+
+test('115. deleting a folder keeps what is in it', async ({ page }) => {
+  await openArtifacts(page, folderView(FOLDER.kitchen));
+  await pbarButton(page, 'deletefolder').click();
+  await expect(dialog(page).locator('h2')).toHaveText('Delete folder “House / Kitchen”?');
+  await expect(dialog(page)).toContainText('Nothing in it is deleted: claude.ai moves its 1 artifact to “House”.');
+  await page.locator('#modal [data-d=cancel]').click();
+  expect(mock.writes()).toEqual([]);
+  await pbarButton(page, 'deletefolder').click();
+  await confirm(page).click();
+  await expect(nav(page, folderView(FOLDER.kitchen))).toHaveCount(0);
+  await expect(nav(page, 'artifacts')).toHaveClass(/on/);
+  await expect(page.locator('.row')).toHaveCount(7);
+  await expect(nav(page, folderView(FOLDER.house)).locator('.nc')).toHaveText('2');
+  expect(mock.writes().map(w => [w.method, w.path, w.query.contents])).toEqual([['DELETE', `/api/frame/folders/${FOLDER.kitchen}`, 'up']]);
+
+  await nav(page, folderView(FOLDER.house)).click({ button: 'right' });
+  await menuItem(page, 'Delete folder…').click();
+  await expect(dialog(page)).toContainText('claude.ai moves its 2 artifacts out of the folder.');
+  await confirm(page).click();
+  await expect(nav(page, folderView(FOLDER.house))).toHaveCount(0);
+  await expect(page.locator('.row')).toHaveCount(7);
 });

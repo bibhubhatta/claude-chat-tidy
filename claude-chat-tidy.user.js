@@ -41,6 +41,7 @@
   // And this one the pinned threads, as "<Cowork project id>:thread:<thread id>".
   const PINS_ENTRY = 'ccd/dframe-pinned-project-outputs';
   const SETTINGS_TRIES = 4;       // reads and writes when something else keeps changing the settings
+  const NOT_ALLOWED = 'claude.ai doesn’t let you do this with this folder.';
   const OWNER_ONLY = 'Only the Cowork project’s owner can do this.';
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
   // its import check answers with. Others show their code.
@@ -105,6 +106,13 @@
     content_refused: 'ask Claude to update it with the new name instead',
     write_conflict: 'something else changed it at the same time; try again',
     in_trash: 'it’s already in claude.ai’s Trash',
+    folder_stale: 'the folder changed meanwhile; reload and try again',
+    folder_full: 'the folder is full',
+    folder_limit: 'you have as many folders as claude.ai allows',
+    folder_name_invalid: 'that name can’t be used',
+    folder_not_empty: 'the folder isn’t empty',
+    artifact_not_movable: 'this artifact can’t be moved',
+    move_preview_required: 'the move changes who can open it, so move it in claude.ai',
   };
   const NO_SIDEBAR = 'claude.ai has no saved sidebar for this account yet. Make a section in claude.ai once, then reload the organizer.';
   const NO_SHARED_CONVERT = 'claude.ai converts only private projects.';
@@ -144,10 +152,11 @@
     artifacts: [],        // the person's own artifacts: docs, sheets, whiteboards, pages and so on
     artifactsError: '',   // why they didn't load, if they didn't
     pickedArtifacts: new Set(),
+    folders: null,        // the folders of claude.ai's artifact library, or null where it has none
     loading: false,
     busy: false,
     // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
-    // 'artifacts' | 'artifacts:pinned' | 'artifacts:type:<type>'
+    // 'artifacts' | 'artifacts:pinned' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
     view: 'all',
     query: '',
     ageDays: 0,
@@ -164,7 +173,7 @@
   const TOOLBAR = {
     chat: ['move', 'unproject', 'import', 'rename', 'pin', 'export', 'more', 'archive', 'delete', 'clear'],
     thread: ['rename', 'pin', 'resolve', 'reopen', 'export', 'more', 'delete', 'clear'],
-    artifact: ['rename', 'pin', 'duplicate', 'more', 'delete', 'clear'],
+    artifact: ['folder', 'rename', 'pin', 'duplicate', 'more', 'delete', 'clear'],
   };
 
   const SORTS = {
@@ -226,7 +235,7 @@
     }),
     conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
     artifacts: (org, token) => frame(org, 'GET', 'artifacts', undefined,
-      { rel: 'mine', kind: 'page,document', with_last_viewed: 'true', limit: PAGE_SIZE, ...(token && { page_token: token }) }),
+      { rel: 'mine', kind: 'page,document', with_last_viewed: 'true', with_folder: 'true', limit: PAGE_SIZE, ...(token && { page_token: token }) }),
     artifactTypes: org => frame(org, 'GET', 'types'),
     createArtifact: (org, type, name) => frame(org, 'POST', `types/${type}/create`, { title: name }),
     renameArtifact: (org, id, name) => frame(org, 'POST', `retitle/${id}`, { title: name }),
@@ -237,6 +246,12 @@
     // skip it and delete the artifact for good.
     trashArtifact: (org, id) => frame(org, 'POST', `trash/artifacts/${id}`),
     removeArtifact: (org, id) => frame(org, 'DELETE', id),
+    folders: org => frame(org, 'GET', 'folders'),
+    createFolder: (org, name) => frame(org, 'POST', 'folders', { name }),
+    renameFolder: (org, f, name) => frame(org, 'PATCH', `folders/${f.id}`, { name }, {}, { 'if-match': f.etag }),
+    // What's in the folder moves to the folder around it, or out of all folders.
+    removeFolder: (org, f) => frame(org, 'DELETE', `folders/${f.id}`, undefined, { contents: 'up' }, { 'if-match': f.etag }),
+    fileArtifact: (org, a, to) => frame(org, 'POST', 'folders/moves', { kind: 'frame', id: a.uuid, to, from: a.folder }),
   };
 
   class ApiError extends Error {
@@ -404,17 +419,21 @@
       S.artifactsError = '';
     } catch (e) {
       S.artifacts = [];
+      S.folders = null;
       S.pickedArtifacts.clear();
       S.artifactsError = e.message;
     }
   }
 
   async function readArtifacts() {
-    S.artifacts = await fetchArtifacts(S.org);
+    const { artifacts, hasFolders } = await fetchArtifacts(S.org);
+    S.folders = hasFolders ? await fetchFolders(S.org) : null;
+    S.artifacts = artifacts;
     const ids = new Set(S.artifacts.map(a => a.uuid));
     S.pickedArtifacts = new Set([...S.pickedArtifacts].filter(id => ids.has(id)));
     // The sidebar lists only types that have artifacts.
     if (S.view.startsWith('artifacts:type:') && !S.artifacts.some(a => typeView(a) === S.view)) S.view = 'artifacts';
+    if (S.view.startsWith('artifacts:folder:') && !viewFolder()) S.view = 'artifacts';
     if (S.previewId && !itemById(S.previewId)) closePreview();
   }
 
@@ -691,17 +710,41 @@
     };
   }
 
-  // Every artifact the person owns. claude.ai's code calls them frames.
+  // Every artifact the person owns, and whether they can be in folders.
+  // claude.ai's code calls artifacts frames.
   async function fetchArtifacts(org) {
     const out = [];
+    let hasFolders = false;
     let token = '';
     do {
       const page = await api.artifacts(org, token);
       if (!page || !Array.isArray(page.artifacts)) throw new ApiError(200, 'The artifact list came back in an unexpected shape.');
       out.push(...page.artifacts.filter(a => typeof a?.id === 'string').map(normalizeArtifact));
+      hasFolders = page.folders_enabled === true;
       token = nextCursor({ next_cursor: page.next_page_token }, token);
     } while (token);
-    return dedupe(out);
+    return { artifacts: dedupe(out), hasFolders };
+  }
+
+  // The folders of the artifact library, each named with the folders around it.
+  async function fetchFolders(org) {
+    const res = await api.folders(org);
+    if (!Array.isArray(res?.folders)) throw new ApiError(200, 'The folder list came back in an unexpected shape.');
+    const byId = new Map(res.folders.filter(f => typeof f?.id === 'string').map(f => [f.id, f]));
+    return [...byId.values()].map(f => {
+      const chain = []; // the outermost folder first
+      for (let at = f; at && !chain.includes(at); at = byId.get(at.parent_id)) chain.unshift(at);
+      return {
+        id: f.id,
+        name: f.name || 'Untitled folder',
+        path: chain.map(x => x.name || 'Untitled folder').join(' / '),
+        parent: byId.has(f.parent_id) ? f.parent_id : null,
+        // As claude.ai reads it: shared unless it says otherwise, and so is everything inside.
+        shared: chain.some(x => x.shared !== false || !['none', '', null, undefined, false].includes(x.organization)),
+        etag: String(f.etag ?? ''),
+        can: new Set(Array.isArray(f.can) ? f.can : []),
+      };
+    }).sort((a, b) => a.path.localeCompare(b.path));
   }
 
   // An artifact in the shape the list uses for chats, so all share one list.
@@ -718,6 +761,7 @@
       starred: !!a.starred,
       type: a.type_slug || 'page',
       typeName: a.type_title || (a.type_slug ? 'Other' : 'Pages'),
+      folder: a.folder_id || null,
       audience: a.audience || 'owner', // who can open it: 'owner', 'users', 'org' or 'public'
       description: a.description || '',
       picture: a.thumbnail_url || '',
@@ -776,9 +820,9 @@
 
   // A call to the API behind claude.ai's artifact library. Without this header
   // it answers 404.
-  async function frame(org, method, path, body, query = {}) {
+  async function frame(org, method, path, body, query = {}, headers = {}) {
     try {
-      return await request(method, `/api/frame/${path}?${new URLSearchParams({ org, ...query })}`, body, { 'x-frame-cp': 'go' });
+      return await request(method, `/api/frame/${path}?${new URLSearchParams({ org, ...query })}`, body, { 'x-frame-cp': 'go', ...headers });
     } catch (e) {
       if (!e.reason || e.status === 401) throw e;
       const refused = new ApiError(e.status, `claude.ai refused: ${ARTIFACT_REFUSALS[e.reason] || e.reason}.`, e.reason);
@@ -894,6 +938,7 @@
             <button type="button" data-act="move">Move to project</button>
             <button type="button" data-act="unproject">Remove from project</button>
             <button type="button" data-act="import" hidden>Import to Cowork</button>
+            <button type="button" data-act="folder" hidden>Move to folder</button>
             <button type="button" data-act="rename">Rename</button>
             <button type="button" data-act="pin">Pin</button>
             <button type="button" data-act="resolve" hidden>Resolve</button>
@@ -969,7 +1014,8 @@
       endDrag();
       if (!drop) return;
       e.preventDefault();
-      guard(() => (drop.channelId ? importChats(drop.chats, drop.channelId)
+      guard(() => (drop.folder ? fileArtifacts(drop.artifacts, drop.folder)
+        : drop.channelId ? importChats(drop.chats, drop.channelId)
         : drop.section ? fileChats(drop.chats, drop.section)
         : dropMove(drop.chats, drop.targetId)));
     });
@@ -985,9 +1031,10 @@
       if (!nav || S.busy) return;
       const p = S.projects.find(x => x.uuid === nav.dataset.view);
       const ch = S.channels.find(x => x.id === nav.dataset.view);
-      if (!p && !ch) return;
+      const folder = S.folders?.find(f => folderView(f) === nav.dataset.view);
+      if (!p && !ch && !folder) return;
       e.preventDefault();
-      openMenu(e.clientX, e.clientY, p ? projectMenu(p) : channelMenu(ch), nav);
+      openMenu(e.clientX, e.clientY, p ? projectMenu(p) : ch ? channelMenu(ch) : folderMenu(folder), nav);
     });
     refs.menu.addEventListener('click', e => {
       if (e.target.closest('a')) return void closeMenu(); // the browser opens the link
@@ -1068,9 +1115,9 @@
     const chats = gestureChats(row.dataset.id);
     S.drag = chats.map(c => c.uuid);
     e.dataTransfer.effectAllowed = 'copyMove';
-    // Dropped outside the organizer, the chats arrive as links.
+    // Dropped outside the organizer, they arrive as links.
     e.dataTransfer.setData('text/plain', chats.map(c => CLAUDE_URL + itemPath(c)).join('\n'));
-    ui.ghost.textContent = chats.length === 1 ? title(chats[0]) : plural(chats.length, 'chat');
+    ui.ghost.textContent = chats.length === 1 ? title(chats[0]) : plural(chats.length, nounFor(chats));
     e.dataTransfer.setDragImage(ui.ghost, 14, 14);
     const ids = new Set(S.drag);
     for (const r of ui.list.querySelectorAll('.row')) r.classList.toggle('dragging', ids.has(r.dataset.id));
@@ -1085,12 +1132,18 @@
   // The sidebar entry under a drag, if dropping there would do something:
   // No project, or a project the move picker offers (one that isn't archived),
   // or a section, as long as not every dragged chat is already there; or a
-  // Cowork project that isn't archived, which starts an import.
+  // Cowork project that isn't archived, which starts an import. For artifacts,
+  // a folder they can go to and aren't all in.
   function dropTarget(e) {
     if (!S.drag || S.busy) return null;
     const nav = e.target.closest('.nav[data-view]');
     if (!nav) return null;
     const view = nav.dataset.view;
+    if (viewsArtifacts()) {
+      const artifacts = S.drag.map(itemById).filter(Boolean);
+      const folder = openFolders().find(f => folderView(f) === view);
+      return folder && artifacts.some(a => a.folder !== folder.id) ? { nav, folder, artifacts } : null;
+    }
     const chats = S.drag.map(chatById).filter(Boolean);
     const ch = S.channels.find(x => x.id === view);
     if (ch) return closed(ch) || !chats.length ? null : { nav, channelId: ch.id, chats };
@@ -1189,6 +1242,17 @@
     ];
   }
 
+  function folderMenu(f) {
+    const why = noFolderDelete(f);
+    return [
+      { head: f.path },
+      { label: 'Open in claude.ai ↗', href: folderPath(f) },
+      { label: 'Rename…', run: () => renameFolder(f), disabled: !f.can.has('rename'), why: NOT_ALLOWED },
+      'sep',
+      { label: 'Delete folder…', run: () => deleteFolder(f), danger: true, disabled: !!why, why },
+    ];
+  }
+
   // claude.ai has no released way to move a thread to another Cowork project,
   // so the menu has no move.
   function threadMenu(threads) {
@@ -1212,10 +1276,13 @@
 
   function artifactMenu(artifacts) {
     const one = artifacts.length === 1;
+    const inFolder = artifacts.filter(a => a.folder);
     const hidden = artifacts.filter(a => !S.visible.includes(a.uuid)).length;
     return [
       { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
       one && { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) },
+      S.folders && { label: 'Move to folder…', run: () => moveToFolder(artifacts) },
+      inFolder.length && { label: 'Remove from folder', run: () => fileArtifacts(inFolder, null) },
       { label: 'Rename…', run: () => renameOne(artifacts[0]), disabled: !one },
       { label: pinLabel(artifacts), run: () => pinItems(artifacts) },
       { label: 'Duplicate', run: () => duplicateArtifacts(artifacts) },
@@ -1312,7 +1379,9 @@
       ? `<div class="navhead"><span>Artifacts</span></div><p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>`
       : '<div class="navhead"><span>Artifacts</span><button type="button" class="link" data-act="newartifact" aria-label="New artifact">+ New</button></div>'
         + item('artifacts', 'All artifacts', S.artifacts.length) + item('artifacts:pinned', 'Pinned artifacts', S.artifacts.filter(isPinned).length)
-        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('');
+        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('')
+        + (S.folders ? '<div class="navhead"><span>Artifact folders</span><button type="button" class="link" data-act="newfolder" aria-label="New folder">+ New</button></div>'
+          + S.folders.map(f => item(folderView(f), f.path, S.artifacts.filter(a => a.folder === f.id).length, f.shared ? '<span class="tag shared">Shared</span>' : '')).join('') : '');
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
       + sections
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
@@ -1322,7 +1391,7 @@
     renderProjectBar(counts.get(S.view) || 0);
   }
 
-  // Shown above the list while a project or Cowork project is open.
+  // Shown above the list while a project, Cowork project or folder is open.
   function renderProjectBar(chatCount) {
     const ch = viewChannel();
     if (ch) {
@@ -1335,6 +1404,17 @@
         + `<button type="button" data-act="renamechannel"${owner}>Rename project</button>`
         + `<button type="button" data-act="archivechannel"${owner}>${ch.archived ? 'Restore' : 'Archive'}</button>`
         + `<button type="button" data-act="deletechannel" class="danger-outline"${owner}>Delete project</button>`;
+      return;
+    }
+    const f = viewFolder();
+    if (f) {
+      const why = noFolderDelete(f);
+      ui.pbar.hidden = false;
+      ui.pbar.innerHTML = `<strong class="pname">${esc(f.path)}</strong><span class="tag">Folder</span>${f.shared ? '<span class="tag shared">Shared</span>' : ''}`
+        + `<span class="muted">${plural(S.artifacts.filter(a => a.folder === f.id).length, 'artifact')}</span><span class="grow"></span>`
+        + `<a href="${esc(folderPath(f))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`
+        + `<button type="button" data-act="renamefolder"${f.can.has('rename') ? '' : ` disabled title="${esc(NOT_ALLOWED)}"`}>Rename folder</button>`
+        + `<button type="button" data-act="deletefolder" class="danger-outline"${why ? ` disabled title="${esc(why)}"` : ''}>Delete folder</button>`;
       return;
     }
     const p = S.projects.find(x => x.uuid === S.view);
@@ -1365,7 +1445,10 @@
     const kind = viewKind();
     let rows = listItems().filter(c => {
       if (ch) return true; // S.threads holds only the open Cowork project's threads
-      if (kind === 'artifact') return S.view === 'artifacts' || (S.view === 'artifacts:pinned' ? isPinned(c) : typeView(c) === S.view);
+      if (S.view === 'artifacts') return true;
+      if (S.view === 'artifacts:pinned') return isPinned(c);
+      if (viewFolder()) return c.folder === viewFolder().id;
+      if (kind === 'artifact') return typeView(c) === S.view;
       if (S.view === 'none') return !c.project_uuid;
       if (S.view === 'pinned') return isPinned(c);
       if (sectionById(S.view)) return sectionOf(c)?.id === S.view;
@@ -1393,7 +1476,7 @@
     const project = c.project_uuid ? `<span class="ptag">${esc(projectName(c))}</span>` : status ? `<span class="tag">${esc(status)}</span>` : c.artifact ? artifactTags(c) : '';
     const section = sectionOf(c) ? `<span class="tag" title="Section">${esc(sectionOf(c).name)}</span>` : '';
     // Threads can't be moved, so they don't drag.
-    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread && !c.artifact}">`
+    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
       + `<input type="checkbox" aria-label="Select ${esc(t)}">`
       + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${isPinned(c) ? '<span class="star" title="Pinned">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${project}${section}<span>${esc(fmtDate(c.updated_at))}</span></div></div>`
@@ -1402,7 +1485,8 @@
 
   function artifactTags(a) {
     const audience = audienceName(a);
-    return `<span class="tag">${esc(a.typeName)}</span>${audience ? `<span class="tag shared">${esc(audience)}</span>` : ''}`;
+    return `<span class="tag">${esc(a.typeName)}</span>${audience ? `<span class="tag shared">${esc(audience)}</span>` : ''}`
+      + (folderOf(a) ? `<span class="tag" title="Folder">${esc(folderOf(a).path)}</span>` : '');
   }
 
   function renderSelection() {
@@ -1422,10 +1506,10 @@
     const items = pickedItems();
     const enabled = {
       resolve: items.some(resolvable), reopen: items.some(isResolved),
-      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), duplicate: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
+      move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), duplicate: n > 0, folder: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
-    const shown = TOOLBAR[viewKind()].filter(act => act !== 'import' || S.channels.some(ch => !closed(ch)));
+    const shown = TOOLBAR[viewKind()].filter(act => (act === 'import' ? S.channels.some(ch => !closed(ch)) : act !== 'folder' || S.folders));
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.hidden = !shown.includes(btn.dataset.act);
     ui.app.querySelector('.selbar [data-act=pin]').textContent = pinLabel(items);
     ui.all.disabled = S.busy;
@@ -1485,6 +1569,7 @@
     const meta = [
       c.artifact ? c.typeName : c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
       c.artifact ? audienceName(c) || 'Private' : '',
+      c.artifact && folderOf(c) ? `Folder: ${folderOf(c).path}` : '',
       c.thread ? threadStatus(c) : '',
       sectionOf(c) ? `Section: ${sectionOf(c).name}` : '',
       `${c.artifact ? 'Created' : 'Started'} ${fmtDate(c.created_at)}`,
@@ -1531,6 +1616,10 @@
       case 'archive': return guard(() => archiveChats(chats));
       case 'delete': return guard(() => deleteItems(chats));
       case 'clear': picked().clear(); return renderSelection();
+      case 'folder': return guard(() => moveToFolder(chats));
+      case 'newfolder': return guard(() => newFolder());
+      case 'renamefolder': return guard(() => renameFolder(viewFolder()));
+      case 'deletefolder': return guard(() => deleteFolder(viewFolder()));
       case 'newartifact': return guard(() => newArtifact());
       case 'newchannel': return guard(() => newChannel());
       case 'renamechannel': return guard(() => renameChannel(viewChannel()));
@@ -1789,11 +1878,11 @@
   }
 
   // Asks for a new name. Answers null when cancelled.
-  function askName(heading, current) {
+  function askName(heading, current, confirmLabel = 'Rename') {
     return showDialog({
       title: heading,
       html: `<input class="full" data-f="name" maxlength="500" value="${esc(current)}" autofocus aria-label="New name">`,
-      confirmLabel: 'Rename',
+      confirmLabel,
       wire: (d, ok) => {
         const input = d.querySelector('[data-f=name]');
         const check = () => { ok.disabled = !input.value.trim(); };
@@ -1851,24 +1940,34 @@
 
   // Asks for a section of claude.ai's sidebar, or the name of a new one.
   async function moveToSection(chats) {
-    const { sections } = S.sidebar;
-    const section = await showDialog({
+    const section = await askGroup({
       title: `Move ${plural(chats.length, 'chat')} to a section`,
-      html: `<p>Sections group chats in claude.ai's own sidebar. A chat is in one section or pinned, not both.</p>
-        <div class="plist">${sections.map((s, i) => `<label class="pick"><input type="radio" name="section" value="${esc(s.id)}"${i ? '' : ' autofocus'}><span class="pn">${esc(s.name)}</span></label>`).join('')}
-        <label class="pick"><input type="radio" name="section" value="__new"${sections.length ? '' : ' checked'}><span class="pn">New section…</span></label></div>
-        <div class="newp"><input class="full" data-f="newname" maxlength="200" placeholder="Section name" aria-label="New section name"${sections.length ? '' : ' autofocus'}></div>`,
+      intro: "Sections group chats in claude.ai's own sidebar. A chat is in one section or pinned, not both.",
+      noun: 'section',
+      groups: S.sidebar.sections,
+    });
+    if (section) await fileChats(chats, section.id ? section : { id: `cg-${crypto.randomUUID()}`, name: section.name });
+  }
+
+  // Asks for one of the groups, or a name for a new one: { name }, without an
+  // id. As in claude.ai, a name that's taken means that group.
+  function askGroup({ title: heading, intro, noun, groups }) {
+    return showDialog({
+      title: heading,
+      html: `<p>${esc(intro)}</p>
+        <div class="plist">${groups.map((g, i) => `<label class="pick"><input type="radio" name="group" value="${esc(g.id)}"${i ? '' : ' autofocus'}><span class="pn">${esc(g.path || g.name)}</span></label>`).join('')}
+        <label class="pick"><input type="radio" name="group" value="__new"${groups.length ? '' : ' checked'}><span class="pn">New ${noun}…</span></label></div>
+        <div class="newp"><input class="full" data-f="newname" maxlength="200" placeholder="${noun === 'folder' ? 'Folder' : 'Section'} name" aria-label="New ${noun} name"${groups.length ? '' : ' autofocus'}></div>`,
       confirmLabel: 'Move',
       wire: (d, ok) => {
         const name = d.querySelector('[data-f=newname]');
         const chosen = () => {
-          const id = d.querySelector('input[name=section]:checked')?.value;
-          if (id !== '__new') return sectionById(id);
-          // As in claude.ai, a name that's taken means that section.
-          return sections.find(s => s.name === name.value.trim()) || (name.value.trim() && { id: `cg-${crypto.randomUUID()}`, name: name.value.trim() });
+          const id = d.querySelector('input[name=group]:checked')?.value;
+          if (id !== '__new') return groups.find(g => g.id === id);
+          return groups.find(g => (g.path || g.name) === name.value.trim()) || (name.value.trim() && { name: name.value.trim() });
         };
         const update = () => {
-          d.querySelector('.newp').hidden = d.querySelector('input[name=section]:checked')?.value !== '__new';
+          d.querySelector('.newp').hidden = d.querySelector('input[name=group]:checked')?.value !== '__new';
           ok.disabled = !chosen();
         };
         d.addEventListener('change', update);
@@ -1878,7 +1977,6 @@
         return () => chosen() || null;
       },
     });
-    if (section) await fileChats(chats, section);
   }
 
   // Puts chats in a section of claude.ai's sidebar, or takes them out (null).
@@ -2027,6 +2125,87 @@
     if (itemById(made.slug)) openPreview(made.slug);
   }
 
+  async function moveToFolder(artifacts) {
+    const folder = await askGroup({
+      title: `Move ${plural(artifacts.length, 'artifact')} to a folder`,
+      intro: 'An artifact is in one folder at a time.' + (S.folders.some(f => f.shared) ? ' Shared folders aren’t listed: moving something there shares it, which claude.ai asks about first.' : ''),
+      noun: 'folder',
+      groups: openFolders(),
+    });
+    if (!folder) return;
+    begin();
+    await fileArtifacts(artifacts, folder.id ? folder : await createFolder(folder.name));
+  }
+
+  // Puts artifacts in a folder, or takes them out of theirs (null).
+  async function fileArtifacts(artifacts, folder) {
+    const to = folder ? folder.id : null;
+    const todo = artifacts.filter(a => a.folder !== to);
+    begin();
+    if (!todo.length) {
+      await progressDialog('Nothing to move', 0).finish(`<p>All selected artifacts are already in “${esc(folder.path)}”.</p>`);
+      return;
+    }
+    await changeEach(todo, {
+      doing: folder ? 'Moving' : 'Removing',
+      did: folder ? `moved to “${esc(folder.path)}”` : 'removed from folders',
+      work: a => api.fileArtifact(S.org, a, to),
+      holds: a => !a || a.folder === to,
+      apply: a => { a.folder = to; },
+    });
+  }
+
+  async function newFolder() {
+    const name = await askName('New folder', '', 'Create');
+    if (!name) return;
+    begin();
+    await createFolder(name);
+    renderSide();
+  }
+
+  // Makes a folder outside any other, and answers it as the list has it.
+  async function createFolder(name) {
+    const made = await api.createFolder(S.org, name);
+    S.folders = await fetchFolders(S.org);
+    const folder = S.folders.find(f => f.id === made?.folder?.id);
+    if (!folder) throw new Error('claude.ai did not return the new folder.');
+    return folder;
+  }
+
+  async function renameFolder(f) {
+    assert(f?.can.has('rename'), 'rename needs a folder the person can rename');
+    const name = await askName('Rename folder', f.name);
+    if (!name || name === f.name) return;
+    begin();
+    await api.renameFolder(S.org, f, name);
+    await readArtifacts(); // the names of the folders inside it change too
+    renderAll();
+  }
+
+  // Deletes a folder, never what's in it.
+  async function deleteFolder(f) {
+    assert(f && !noFolderDelete(f), 'delete needs a folder the person can delete');
+    const parent = S.folders.find(x => x.id === f.parent);
+    const artifacts = S.artifacts.filter(a => a.folder === f.id);
+    const folders = S.folders.filter(x => x.parent === f.id);
+    const inside = [artifacts.length && plural(artifacts.length, 'artifact'), folders.length && plural(folders.length, 'folder')].filter(Boolean).join(' and ');
+    const ok = await showDialog({
+      title: `Delete folder “${f.path}”?`,
+      html: (inside ? `<p>Nothing in it is deleted: claude.ai moves its ${inside} ${parent ? `to “${esc(parent.path)}”` : 'out of the folder'}.</p>` : '<p>It’s empty.</p>')
+        + '<p>Deleting the folder can’t be undone.</p>',
+      confirmLabel: 'Delete folder',
+      danger: true,
+    });
+    if (!ok) return;
+    begin();
+    await api.removeFolder(S.org, f);
+    await readArtifacts();
+    renderAll();
+    if (S.folders?.some(x => x.id === f.id)) throw new Error(`“${f.path}” still shows in claude.ai's list of folders.`);
+    const gone = artifacts.filter(a => !S.artifacts.some(x => x.uuid === a.uuid));
+    if (gone.length) throw new Error(`The folder was deleted, but claude.ai no longer lists ${plural(gone.length, 'artifact')} that ${gone.length === 1 ? 'was' : 'were'} in it: ${gone.map(title).join(', ')}.`);
+  }
+
   // The kinds of artifact claude.ai's own New menu offers.
   async function fetchArtifactTypes(org) {
     const res = await api.artifactTypes(org);
@@ -2096,7 +2275,9 @@
       await after?.(items);
       apply(items[0]);
       picked().delete(items[0].uuid);
-      return renderAll();
+      renderAll();
+      if (noun === 'artifact' && S.previewId === items[0].uuid) openPreview(S.previewId);
+      return;
     }
     const run = await runSteps({
       title: `${doing} ${plural(items.length, noun)}`,
@@ -2112,7 +2293,7 @@
     const still = sent.filter(c => !holds(itemById(c.uuid)));
     for (const c of sent) picked().delete(c.uuid);
     renderAll();
-    if (noun === 'thread' && sent.some(t => t.uuid === S.previewId)) openPreview(S.previewId);
+    if (noun !== 'chat' && sent.some(c => c.uuid === S.previewId)) openPreview(S.previewId);
     await run.ui.finish(summaryHtml([
       `${plural(sent.length - still.length, noun)} ${did}.`,
     ], run, still.length ? `${plural(still.length, noun)} ${problem || `still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list`}:` : '', still));
@@ -3027,6 +3208,34 @@
   // The sidebar entry for an artifact's type.
   function typeView(a) {
     return `artifacts:type:${a.type}`;
+  }
+
+  function folderView(f) {
+    return `artifacts:folder:${f.id}`;
+  }
+
+  function viewFolder() {
+    return S.folders?.find(f => folderView(f) === S.view);
+  }
+
+  function folderOf(a) {
+    return S.folders?.find(f => f.id === a.folder);
+  }
+
+  function folderPath(f) {
+    return `/artifacts?folder=${encodeURIComponent(f.id)}`;
+  }
+
+  // The folders artifacts can be moved to. Moving one to a shared folder
+  // shares it, which claude.ai asks about first, so that's left to claude.ai.
+  function openFolders() {
+    return (S.folders || []).filter(f => !f.shared && f.can.has('add_artifact'));
+  }
+
+  // Why a folder can't be deleted from here, or ''.
+  function noFolderDelete(f) {
+    return f.shared ? 'This folder is shared. Delete it in claude.ai, which shows who loses access.'
+      : f.can.has('delete') && f.can.has('delete_keeps') ? '' : NOT_ALLOWED;
   }
 
   // Who can open an artifact, or '' when only its owner can.
