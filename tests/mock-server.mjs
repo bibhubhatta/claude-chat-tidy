@@ -73,13 +73,20 @@ export const FOLDER = {
 };
 const FOLDER_CAN = ['add_artifact', 'add_child', 'delete', 'delete_keeps', 'move', 'rename'];
 // Who writes in Cowork projects: the signed-in person, another member, and Claude.
-const ME = 'acct-0';
-const COLLEAGUE = 'acct-1';
+// The Cowork API tags their account ids.
+export const PEOPLE = [
+  { uuid: 'e0000000-0000-4000-8000-000000000000', name: 'Test User' },
+  { uuid: 'e0000000-0000-4000-8000-000000000001', name: 'Another Person' },
+  { uuid: 'e0000000-0000-4000-8000-000000000002', name: 'Zoe Third' },
+];
 const AGENT = 'agent';
 const THREAD_STATUSES = ['needs_input', 'failed', 'working', 'idle', 'resolved', 'archived'];
 // Headers the Claude Code API needs, beyond the session cookie.
 const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+export const memberId = i => taggedId('user', PEOPLE[i].uuid);
+const ME = memberId(0);
+const COLLEAGUE = memberId(1);
 // The parts of a project conversion, in the order claude.ai reports them.
 const CONVERSION_STEPS = [
   'PREFLIGHT', 'CREATE_CHANNEL', 'COPY_CONFIG', 'COPY_FILES', 'COPY_MEMORY', 'ATTACH_SESSIONS', 'ATTACH_CHATS', 'COPY_OUTPUTS', 'FINALIZE',
@@ -274,6 +281,11 @@ export async function startMockServer({ port = 0 } = {}) {
       const all = [...org.chats.values()].filter(c => archived === null || String(!!c.archived) === archived)
         .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
       return reply(200, { data: all.slice(offset, offset + limit).map(c => listItem(org, c)), has_more: offset + limit < all.length, next_cursor: null });
+    }
+    if (rest === 'members/display_info' && req.method === 'GET') {
+      const asked = u.searchParams.getAll('account_uuids[]');
+      const found = PEOPLE.filter(p => asked.includes(p.uuid));
+      return reply(200, { data: found.map(p => ({ account_uuid: p.uuid, display_name: p.name, avatar: null, avatar_image_url: null, display_avatar: null })) });
     }
     if (rest === 'projects' && req.method === 'GET') {
       const limit = Math.min(Number(u.searchParams.get('limit') || 30), 100);
@@ -673,9 +685,9 @@ function addArtifacts(org) {
 // Shares other people's artifacts with the signed-in person.
 export function shareWithMe(org) {
   const add = (id, title, type, age, more) => org.sharedArtifacts.set(id, makeArtifact(id, title, type, { age, openedAge: age, ...more }));
-  add(THEIRS.safety, 'Safety checklist', TYPE.docs, 2, { audience: 'users', owner: { id: 'e0000000-0000-4000-8000-000000000001', name: 'Another Person' } });
-  add(THEIRS.crew, 'Crew schedule', TYPE.sheets, 6, { audience: 'org', owner: { id: 'e0000000-0000-4000-8000-000000000002', name: 'Zoe Third' } });
-  add(THEIRS.poster, 'Open day poster', null, 90, { audience: 'public', owner: { id: 'e0000000-0000-4000-8000-000000000003' } });
+  add(THEIRS.safety, 'Safety checklist', TYPE.docs, 2, { audience: 'users', owner: PEOPLE[1] });
+  add(THEIRS.crew, 'Crew schedule', TYPE.sheets, 6, { audience: 'org', owner: PEOPLE[2] });
+  add(THEIRS.poster, 'Open day poster', null, 90, { audience: 'public', owner: { uuid: 'e0000000-0000-4000-8000-000000000003' } });
 }
 
 function makeArtifact(id, title, type, { owner = null, age = 0, openedAge, audience = 'owner', starred = false, description = '', picture = true, folder = null } = {}) {
@@ -687,7 +699,7 @@ function makeArtifact(id, title, type, { owner = null, age = 0, openedAge, audie
 }
 
 function makeFolder(id, name, { parent = null, shared = false } = {}) {
-  return { id, name, parent_id: parent, owner_account: ME, shared, etag: 1, can: FOLDER_CAN };
+  return { id, name, parent_id: parent, owner_account: PEOPLE[0].uuid, shared, etag: 1, can: FOLDER_CAN };
 }
 
 // Adds a thread to a Cowork project. Replies are [author, text] pairs, and
@@ -814,7 +826,7 @@ function artifactItem(url, a, viewed) {
   return {
     kind: 'page', id: a.id, rel: a.owner ? 'shared' : 'mine', title: a.title, description: a.description, created_at: a.created_at,
     open_url: `https://claude.ai${artifactPath(a.id)}`, source: 'chat', audience: a.audience, starred: a.starred,
-    duplicable: true, renamable: !a.owner, deletable: !a.owner, owner_account: a.owner ? a.owner.id : ME,
+    duplicable: true, renamable: !a.owner, deletable: !a.owner, owner_account: a.owner ? a.owner.uuid : PEOPLE[0].uuid,
     ...(a.owner ? a.owner.name && { owner_display_name: a.owner.name } : { updated_at: a.updated_at }), // others' rows have no change date
     ...(a.type && { type_slug: a.type, type_title: TYPE_TITLES[a.type] }),
     ...(a.picture && { thumbnail_url: `${url}/picture.svg` }),
@@ -829,7 +841,7 @@ export function artifactPath(id) {
 
 // The fields of a channel the organizer reads, plus a few it ignores.
 function channelItem(ch, withMembers) {
-  const member = i => ({ account_id: `acct-${i}`, role: i === 0 ? 'owner' : 'member', joined_at: ch.created_at });
+  const member = i => ({ account_id: memberId(i), role: i === 0 ? 'owner' : 'member', joined_at: ch.created_at });
   return {
     id: ch.id, name: ch.name, icon: null, color: null, visibility: 'private', topic: '',
     archived_at: ch.archived_at, disabled_at: null, created_at: ch.created_at, updated_at: ch.created_at,

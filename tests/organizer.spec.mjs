@@ -4,7 +4,7 @@ import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
   BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, ARTIFACT_CHAT, DELETE_DAYS, SIDEBAR, PINS,
-  ARTIFACT, THEIRS, TYPE, FOLDER, artifactPath, chatId, shareWithMe,
+  ARTIFACT, THEIRS, TYPE, FOLDER, artifactPath, chatId, memberId, shareWithMe,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -2611,26 +2611,20 @@ test('123. with every Cowork project hidden, a new one can still be made', async
   await expect(action(page, 'import')).toBeHidden();
 });
 
-// ---------------------------------------------------------------- artifacts grouped by project
+// ---------------------------------------------------------------- groups
 
-const groupBox = page => page.getByRole('checkbox', { name: 'Group by project' });
+const groupMenu = page => page.getByRole('combobox', { name: 'Group', exact: true });
 const groupHeads = page => page.locator('.ghead');
 // The list as [heading, titles] pairs.
-const groupsShown = page => page.locator('#list').evaluate(list => {
-  const groups = [];
-  for (const el of list.children) {
-    if (el.matches('.ghead')) groups.push([el.querySelector('.gname').textContent, []]);
-    else groups.at(-1)[1].push(el.querySelector('.t').textContent.replace(/^★/, ''));
-  }
-  return groups;
-});
+const groupsShown = page => page.locator('.group').evaluateAll(groups => groups.map(g => [
+  g.querySelector('.gname').textContent, [...g.querySelectorAll('.t')].map(t => t.textContent.replace(/^[●★]+/, '')),
+]));
 const linkFile = (channel, id) => mock.org(TEAM_ORG).channels.get(channel).files.push(`${id}.${id}.link`);
 
 test('124. group artifacts by project', async ({ page }) => {
-  await expect(groupBox(page)).toBeHidden(); // only artifacts are grouped
   await openArtifacts(page);
   await expect(projectTags(page, ARTIFACT.paint)).toHaveCount(1);
-  await groupBox(page).check();
+  await groupMenu(page).selectOption('project');
   const none = ['No project found', ['Site visit notes', 'Kitchen budget', 'Tile calculator', 'Untitled artifact']];
   expect(await groupsShown(page)).toEqual([
     ['Field Management app', ['Floor plan ideas']], ['Research notes', ['Floor plan ideas', 'Paint colors']], ['Team launch', ['Launch deck']], none,
@@ -2649,17 +2643,17 @@ test('124. group artifacts by project', async ({ page }) => {
   await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
   expect(await groupsShown(page)).toEqual([['Research notes', ['Paint colors']], ['No project found', ['Site visit notes']]]);
 
-  // Chats aren't grouped, and the setting is remembered.
+  // Chats have a setting of their own, and each is remembered.
   await nav(page, 'all').click();
   await expect(groupHeads(page)).toHaveCount(0);
-  await expect(groupBox(page)).toBeHidden();
+  await expect(groupMenu(page)).toHaveValue('');
   await page.reload();
   await page.getByRole('button', { name: 'Organize chats' }).click();
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
   await openArtifacts(page);
-  await expect(groupBox(page)).toBeChecked();
+  await expect(groupMenu(page)).toHaveValue('project');
   await expect(groupHeads(page)).toHaveCount(4);
-  await groupBox(page).uncheck();
+  await groupMenu(page).selectOption('');
   await expect(groupHeads(page)).toHaveCount(0);
   await expect(page.locator('.row')).toHaveCount(7);
   expect(mock.writes()).toEqual([]);
@@ -2670,7 +2664,7 @@ test('125. an artifact in several projects is listed under each, and counted onc
   await page.locator('#reload').click();
   await openArtifacts(page);
   await expect(projectTags(page, ARTIFACT.visit)).toHaveText(['Research notes', 'Team launch']);
-  await groupBox(page).check();
+  await groupMenu(page).selectOption('project');
   expect(await groupsShown(page)).toEqual([
     ['Field Management app', ['Floor plan ideas']], ['Research notes', ['Site visit notes', 'Floor plan ideas', 'Paint colors']],
     ['Team launch', ['Site visit notes', 'Launch deck']], ['No project found', ['Kitchen budget', 'Tile calculator', 'Untitled artifact']],
@@ -2700,7 +2694,7 @@ test('125. an artifact in several projects is listed under each, and counted onc
 test('126. groups fill in as Cowork projects are read, but not during a drag', async ({ page }) => {
   await expect.poll(() => fileLists().length).toBe(3);
   await openArtifacts(page);
-  await groupBox(page).check();
+  await groupMenu(page).selectOption('project');
   mock.delay({ method: 'POST', path: `${CHANNEL.research}/files:list`, ms: 1500 });
   await page.locator('#reload').click();
   await expect.poll(() => fileLists().length).toBe(4); // under way, and slow to answer
@@ -2737,7 +2731,7 @@ test('127. list artifacts others shared, to view only', async ({ page }) => {
   await expect(row(page, THEIRS.safety).locator('input')).toBeDisabled();
   await row(page, THEIRS.safety).locator('.t').click({ modifiers: ['ControlOrMeta'] });
   await expect(page.locator('#count')).toHaveText('');
-  await expect(page.locator('#allLabel')).toHaveText('Select all 7 of yours');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 7 shown that are yours');
   await row(page, ARTIFACT.visit).locator('input').click();
   await row(page, ARTIFACT.paint).locator('input').click({ modifiers: ['Shift'] });
   await expect(page.locator('#count')).toHaveText('7 selected');
@@ -2754,7 +2748,7 @@ test('127. list artifacts others shared, to view only', async ({ page }) => {
   await openArtifacts(page, 'artifacts:shared');
   expect(await rowTitles(page)).toEqual(['Safety checklist', 'Crew schedule', 'Open day poster']);
   await expect(row(page, THEIRS.poster).locator('.m')).toContainText('PagesPublicby someone else');
-  await expect(page.locator('#allLabel')).toHaveText('Select all 0 of yours');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 0 shown that are yours');
   await hideShared(page).check();
   await expect(openView(page)).toHaveAttribute('data-view', 'artifacts');
   await expect(nav(page, 'artifacts:shared')).toHaveCount(0);
@@ -2774,4 +2768,170 @@ test('128. artifacts others shared are read page by page, and apart from the per
   await expect(page.locator('.navnote')).toContainText("Couldn't load the artifacts others shared with you.");
   await expect(openView(page)).toHaveAttribute('data-view', 'artifacts');
   await expect(page.locator('.row')).toHaveCount(7);
+});
+
+const group = (page, name) => page.locator('.group').filter({ has: page.locator('.gname', { hasText: new RegExp(`^${name}$`) }) });
+const heading = (page, name) => group(page, name).locator('.ghead button');
+const headings = page => page.locator('.gname').allTextContents();
+
+test('129. collapse and expand groups', async ({ page }) => {
+  await openArtifacts(page);
+  await expect(page.locator('#foldall')).toBeHidden();
+  await groupMenu(page).selectOption('project');
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
+  await check(page, ARTIFACT.paint);
+
+  await heading(page, 'Research notes').click();
+  await expect(heading(page, 'Research notes')).toHaveAttribute('aria-expanded', 'false');
+  await expect(heading(page, 'Research notes')).toBeFocused();
+  await expect(groupHeads(page)).toHaveText(['Field Management app1', 'Research notesCowork2', 'Team launchCowork1', 'No project found4']);
+  await expect(row(page, ARTIFACT.paint)).toHaveCount(0);
+  await expect(row(page, ARTIFACT.ideas)).toHaveCount(1); // still in its other project
+
+  // What a closed group holds isn't shown, so "Select all" leaves it alone.
+  await expect(page.locator('#count')).toHaveText('1 selected (1 not shown)');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 6 shown');
+  await page.locator('#all').check();
+  await expect(page.locator('#count')).toHaveText('7 selected (1 not shown)');
+  await page.locator('#all').uncheck();
+  await expect(page.locator('#count')).toHaveText('1 selected (1 not shown)');
+
+  // It stays closed in the other artifact lists, and the keyboard opens it.
+  await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
+  await expect(page.locator('.row')).toHaveCount(1);
+  await heading(page, 'Research notes').press('Enter');
+  await expect(row(page, ARTIFACT.paint).locator('input')).toBeChecked();
+
+  await openArtifacts(page);
+  await page.locator('#foldall').click();
+  await expect(page.locator('.row')).toHaveCount(0);
+  await expect(groupHeads(page)).toHaveCount(4);
+  await expect(page.locator('#allLabel')).toHaveText('Select all 0 shown');
+  await expect(page.locator('#all')).not.toBeChecked();
+  await heading(page, 'Team launch').click();
+  await expect(page.locator('#foldall')).toHaveText('Collapse all');
+  await page.locator('#foldall').click();
+  await expect(page.locator('#foldall')).toHaveText('Expand all');
+  await page.locator('#foldall').click();
+  await expect(page.locator('.row')).toHaveCount(8);
+
+  await groupMenu(page).selectOption('type'); // another grouping has groups of its own
+  await expect(page.locator('#foldall')).toHaveText('Collapse all');
+});
+
+test('130. closing a group from further down keeps its heading in view', async ({ page }) => {
+  await groupMenu(page).selectOption('project');
+  expect(await headings(page)).toEqual(['Contracts', 'Field Management app', 'Old archived project', 'No project']);
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  const list = page.locator('#list');
+  await list.evaluate(el => { el.scrollTop = 1800; });
+  const top = async name => Math.round((await group(page, name).boundingBox()).y - (await list.boundingBox()).y);
+  expect(await top('Field Management app')).toBeLessThan(0);
+  await expect(heading(page, 'Field Management app')).toBeInViewport(); // its heading sticks to the top
+  await heading(page, 'Field Management app').click();
+  expect(await top('Field Management app')).toBeCloseTo(0);
+  await expect(heading(page, 'Field Management app')).toBeInViewport();
+  await expect(heading(page, 'Old archived project')).toBeInViewport();
+});
+
+test.describe('groups by time', () => {
+  test.use({ timezoneId: 'America/Chicago', locale: 'en-US' });
+  const NOW = '2026-12-15T12:00:00-06:00';
+
+  test('131. group chats and artifacts by time', async ({ page }) => {
+    await page.clock.setFixedTime(NOW);
+    await openArtifacts(page);
+    await groupMenu(page).selectOption('used');
+    const recent = [['Yesterday', ['Site visit notes']], ['Previous 7 days', ['Kitchen budget']], ['Previous 30 days', ['Floor plan ideas', 'Launch deck']]];
+    const months = [['October 2026', ['Tile calculator', 'Untitled artifact']], ['May 2026', ['Paint colors']]];
+    expect(await groupsShown(page)).toEqual([...recent, ...months]);
+    await page.locator('#sort').selectOption('oldest'); // the oldest group comes first too
+    expect(await headings(page)).toEqual([...recent, ...months].map(g => g[0]).reverse());
+    await page.locator('#sort').selectOption('updated');
+
+    await nav(page, 'all').click();
+    for (const [by, field] of [['used', 'updated_at'], ['created', 'created_at']]) {
+      await groupMenu(page).selectOption(by);
+      const expected = new Map();
+      for (const c of teamChats().sort((a, b) => b[field].localeCompare(a[field]))) {
+        const day = new Date(c[field]).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }); // 2026-12-15
+        const name = day >= '2026-12-15' ? 'Today' : day === '2026-12-14' ? 'Yesterday' : day >= '2026-12-08' ? 'Previous 7 days' : day >= '2026-11-15' ? 'Previous 30 days'
+          : new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+        expected.set(name, (expected.get(name) || 0) + 1);
+      }
+      expect([...expected.keys()]).toContain('November 2026'); // its first half; the rest is in the previous 30 days
+      expect((await groupsShown(page)).map(([name, titles]) => [name, titles.length])).toEqual([...expected]);
+    }
+  });
+});
+
+test('132. group chats by section', async ({ page }) => {
+  for (const [ns, name] of [[[12, 13], 'Work'], [[14], 'Garden']]) {
+    await intoSection(page, ns.map(n => chatId(n)), name);
+    await finishDialog(page);
+  }
+  await nav(page, 'all').click();
+  await groupMenu(page).selectOption('section');
+  expect(await headings(page)).toEqual(['Work', 'Garden', 'No section']); // as in claude.ai's sidebar
+  await expect(group(page, 'Work').locator('.row')).toHaveCount(2);
+  await expect(group(page, 'No section').locator('.row')).toHaveCount(TEAM_CHAT_COUNT - 3);
+});
+
+const nameLookups = () => mock.log.filter(e => e.path.endsWith('/members/display_info'));
+
+test('133. group threads by status and by who started them', async ({ page }) => {
+  const start = (name, id) => Object.assign(threadNamed(CHANNEL.research, name).messages[0], { author_account_id: id });
+  start('Draft', memberId(1));
+  start('Old', memberId(2));
+  await openChannel(page, CHANNEL.research);
+  await expect(groupMenu(page).locator('option')).toHaveText(['No groups', 'By last used', 'By date created', 'By status', 'By who started it']);
+  await groupMenu(page).selectOption('status');
+  expect(await groupsShown(page)).toEqual([
+    ['Needs input', ['Compare floor plans']], ['Working', ['Draft the schedule']], ['Idle', ['Summarize the site visit']], ['Resolved', ['Old vendor list']],
+  ]);
+  expect(nameLookups()).toEqual([]); // names are read only when they're needed
+  await groupMenu(page).selectOption('person');
+  await expect.poll(() => groupsShown(page)).toEqual([
+    ['You', ['Compare floor plans', 'Summarize the site visit']], ['Another Person', ['Draft the schedule']], ['Zoe Third', ['Old vendor list']],
+  ]);
+  expect(nameLookups()).toHaveLength(1);
+
+  // Without names, the other members share a group. Claude has its own.
+  start('Compare', undefined);
+  mock.fail({ method: 'GET', path: '/members/display_info', status: 403 });
+  await page.locator('#reload').click();
+  await expect.poll(() => groupsShown(page)).toEqual([
+    ['You', ['Summarize the site visit']], ['Another member', ['Draft the schedule', 'Old vendor list']], ['Claude', ['Compare floor plans']],
+  ]);
+  await expect(page.locator('#banner')).toBeHidden();
+  await openArtifacts(page);
+  await expect(groupMenu(page)).toHaveValue('');
+});
+
+test('134. group artifacts by who shared them, who can open them, type and folder', async ({ page }) => {
+  artifacts().get(ARTIFACT.tiles).folder = FOLDER.team; // private, but in a shared folder
+  await openShared(page);
+  await groupMenu(page).selectOption('person');
+  const mine = ['Site visit notes', 'Floor plan ideas', 'Untitled artifact', 'Paint colors'];
+  expect(await groupsShown(page)).toEqual([
+    ['Another Person', ['Safety checklist']], ['Zoe Third', ['Crew schedule']], ['Someone else', ['Open day poster']],
+    ['You', ['Kitchen budget', 'Launch deck', 'Tile calculator']], ['Not shared', mine],
+  ]);
+  await groupMenu(page).selectOption('access');
+  expect(await groupsShown(page)).toEqual([
+    ['Anyone with the link', ['Kitchen budget', 'Open day poster']], ['Your organization', ['Crew schedule', 'Launch deck']],
+    ['Specific people', ['Safety checklist']], ['People who can open its folder', ['Tile calculator']], ['Only you', mine],
+  ]);
+  mock.org(TEAM_ORG).sharedArtifacts.get(THEIRS.safety).audience = undefined; // claude.ai doesn't say
+  await page.locator('#reload').click();
+  await expect.poll(() => headings(page)).toEqual(['Anyone with the link', 'Your organization', 'People who can open its folder', 'Shared', 'Only you']);
+  await expect(row(page, THEIRS.safety).locator('.tag.shared')).toHaveText('Shared');
+  await groupMenu(page).selectOption('type');
+  expect(await headings(page)).toEqual(['Docs', 'Pages', 'Sheets', 'Slides', 'Whiteboard']);
+  await groupMenu(page).selectOption('folder');
+  await expect(groupHeads(page)).toHaveText(['House1', 'Team plansShared1', 'No folder8']);
+  await hideShared(page).check();
+  await groupMenu(page).selectOption('person');
+  expect(await groupsShown(page)).toEqual([['Not shared', mine]]);
+  expect(mock.writes()).toEqual([]);
 });

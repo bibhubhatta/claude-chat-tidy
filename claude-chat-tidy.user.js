@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.13.0
+// @version      0.14.0
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -29,6 +29,7 @@
   const PREVIEW_CHARS = 1500;
   const TOOL_RESULT_CHARS = 2000;
   const CLAUDE_URL = 'https://claude.ai';
+  const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'; // the digits of tagged ids
   // Cowork projects live behind claude.ai's Claude Code API, which wants these
   // headers on top of the signed-in session, as the web app sends them.
   const CODE_HEADERS = { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-feature': 'ccr' };
@@ -42,9 +43,19 @@
   // And this one the pinned threads, as "<Cowork project id>:thread:<thread id>".
   const PINS_ENTRY = 'ccd/dframe-pinned-project-outputs';
   const SETTINGS_TRIES = 4;       // reads and writes when something else keeps changing the settings
-  // Where this browser keeps the "Hide shared" and "Group by project" settings.
+  // Where this browser keeps the "Hide shared" setting, and the grouping of each kind of list.
   const HIDE_SHARED_KEY = 'claude-chat-tidy:hide-shared';
-  const GROUP_KEY = 'claude-chat-tidy:group-artifacts';
+  const GROUP_KEY = 'claude-chat-tidy:group:';
+  // The ways to group each kind of list.
+  const GROUPINGS = {
+    chat: { project: 'By project', used: 'By last used', created: 'By date created', section: 'By section' },
+    thread: { used: 'By last used', created: 'By date created', status: 'By status', person: 'By who started it' },
+    artifact: {
+      project: 'By project', used: 'By last used', created: 'By date created', type: 'By type', folder: 'By folder',
+      person: 'By who shared it', access: 'By who can open it',
+    },
+  };
+  const MONTH = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
   const NOT_ALLOWED = 'claude.ai doesn’t let you do this with this folder.';
   const OWNER_ONLY = 'Only the Cowork project’s owner can do this.';
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
@@ -167,8 +178,10 @@
     // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
     // 'artifacts' | 'artifacts:pinned' | 'artifacts:shared' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
     view: 'all',
-    hideShared: readSetting(HIDE_SHARED_KEY), // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
-    groupArtifacts: readSetting(GROUP_KEY), // list artifacts under the projects they're in
+    hideShared: readSetting(HIDE_SHARED_KEY) === '1', // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
+    groupBy: readGroupings(), // kind of list -> how it's grouped, or '' when it isn't
+    collapsed: new Set(), // the groups that are closed, as groupKey names them
+    people: new Map(),    // account id in the Cowork API -> name, or '' when claude.ai didn't give one
     query: '',
     ageDays: 0,
     sort: 'updated',
@@ -246,6 +259,7 @@
       source: { chat_project_id: taggedId('claude_proj', projectId) }, validate_only: false, options: { shows_paused_tasks: true },
     }),
     conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
+    names: (org, uuids) => request('GET', `/api/organizations/${org}/members/display_info?${new URLSearchParams(uuids.map(id => ['account_uuids[]', id]))}`),
     // `rel` is 'mine', or 'shared' for what others shared with the person.
     artifacts: (org, rel, token) => frame(org, 'GET', 'artifacts', undefined,
       { rel, kind: 'page,document', with_last_viewed: 'true', ...(rel === 'mine' && { with_folder: 'true' }), limit: PAGE_SIZE, ...(token && { page_token: token }) }),
@@ -371,6 +385,7 @@
     S.threadArtifacts.clear();
     S.fileArtifacts.clear();
     S.channelsRead = false;
+    S.people.clear();
     renderAll();
     try {
       setStatus('Loading projects…');
@@ -475,30 +490,38 @@
 
   function setHideShared(on) {
     S.hideShared = on;
-    saveSetting(HIDE_SHARED_KEY, on);
+    saveSetting(HIDE_SHARED_KEY, on ? '1' : '');
     const view = S.view;
     leaveGoneView();
     if (S.view === view) renderAll();
     else openView(S.view);
   }
 
-  function setGroupArtifacts(on) {
-    S.groupArtifacts = on;
-    saveSetting(GROUP_KEY, on);
+  function setGrouping(by) {
+    S.groupBy[viewKind()] = by;
+    saveSetting(GROUP_KEY + viewKind(), by);
     renderList();
+    loadPeople();
+  }
+
+  function readGroupings() {
+    return Object.fromEntries(Object.entries(GROUPINGS).map(([kind, ways]) => {
+      const by = readSetting(GROUP_KEY + kind);
+      return [kind, Object.hasOwn(ways, by) ? by : ''];
+    }));
   }
 
   function readSetting(key) {
     try {
-      return localStorage.getItem(key) === '1';
+      return localStorage.getItem(key) || '';
     } catch {
-      return false; // storage is blocked
+      return ''; // storage is blocked
     }
   }
 
-  function saveSetting(key, on) {
+  function saveSetting(key, value) {
     try {
-      localStorage.setItem(key, on ? '1' : '');
+      localStorage.setItem(key, value);
     } catch { /* storage is blocked, so the setting lasts until the page is reloaded */ }
   }
 
@@ -550,7 +573,7 @@
       if (known.has(id)) continue; // opened since
       try {
         const answer = await read(S.org, id);
-        while (S.drag && grouped()) await sleep(READ_GAP_MS); // showing it can move rows
+        while (S.drag && showsProjectGroups()) await sleep(READ_GAP_MS); // showing it can move rows
         if (seq !== S.countSeq) return;
         show(id, answer);
       } catch (e) {
@@ -586,7 +609,7 @@
   // Shows the projects of these artifacts where the list or preview has them.
   function markArtifacts(ids) {
     const found = S.artifacts.filter(a => ids.has(a.uuid));
-    if (found.length && grouped()) regroup();
+    if (found.length && showsProjectGroups()) relist();
     for (const a of found) {
       const meta = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .m`);
       if (meta) meta.innerHTML = rowMeta(a);
@@ -594,11 +617,48 @@
     }
   }
 
-  // Lists the artifacts under the projects known by now. Keyboard focus stays on its row.
-  function regroup() {
-    const id = ui.list.querySelector('.row:focus-within')?.dataset.id;
+  // Renders the list again with keyboard focus on the same row or heading, if one had it.
+  function relist() {
+    const held = ui.list.querySelector('.row:focus-within, .ghead:focus-within');
+    const at = held?.matches('.ghead') ? `${groupSelector(held.parentElement.dataset.group)} .ghead button`
+      : held && `.row[data-id="${CSS.escape(held.dataset.id)}"] :is(input:enabled, .open)`;
     renderList();
-    if (id) ui.list.querySelector(`.row[data-id="${CSS.escape(id)}"] input`)?.focus({ preventScroll: true });
+    if (!held) return;
+    const el = ui.list.querySelector(at);
+    if (el) el.focus({ preventScroll: true });
+    else refocus();
+  }
+
+  // Opens or closes a group. One closed from further down would leave its
+  // heading out of view, so the list scrolls up to it.
+  function toggleGroup(id) {
+    const key = groupKey(id);
+    if (!S.collapsed.delete(key)) S.collapsed.add(key);
+    relist();
+    const above = ui.list.querySelector(groupSelector(id)).getBoundingClientRect().top - ui.list.getBoundingClientRect().top;
+    if (above < 0) ui.list.scrollTop += above;
+  }
+
+  // Closes every group in the list, or opens them all when none is open.
+  function toggleAllGroups() {
+    const keys = [...ui.list.querySelectorAll('.group')].map(g => groupKey(g.dataset.group));
+    const close = keys.some(key => !S.collapsed.has(key));
+    for (const key of keys) close ? S.collapsed.add(key) : S.collapsed.delete(key);
+    relist();
+  }
+
+  // Reads the names of the people who started the threads showing, when the
+  // threads are grouped by them. One that can't be read shows as another member.
+  async function loadPeople() {
+    if (viewKind() !== 'thread' || grouping() !== 'person') return;
+    const me = viewChannel().me;
+    const ids = [...new Set(S.threads.map(t => t.author))].filter(id => id && id !== me && !S.people.has(id));
+    if (!ids.length) return;
+    for (const id of ids) S.people.set(id, ''); // asks once
+    try {
+      for (const [id, name] of await fetchNames(S.org, ids)) S.people.set(id, name);
+    } catch { /* no names */ }
+    if (viewKind() === 'thread' && grouping() === 'person') relist();
   }
 
   function showThreads(channelId, threads, error = '') {
@@ -612,6 +672,7 @@
     S.pickedThreads = new Set([...S.pickedThreads].filter(id => ids.has(id)));
     if (S.previewId && !itemById(S.previewId)) closePreview();
     renderAll();
+    loadPeople();
   }
 
   // ---------------------------------------------------------------- claude.ai API
@@ -788,6 +849,7 @@
       thread: true,
       channel: channelId,
       status: status || '',
+      author: t.author_account_id || '', // '' for a thread Claude started
       name: named || clip(threadText(t.body).trim().split('\n')[0], 120) || 'Untitled thread',
       created_at: t.created_at || '',
       updated_at: t.last_reply_at || t.created_at || '',
@@ -797,6 +859,16 @@
       artifacts: (Array.isArray(t.attached_outputs) ? t.attached_outputs : []).map(o => artifactId(o?.frame_slug)).filter(Boolean),
       raw: t,
     };
+  }
+
+  // The names of members of the account, by their ids in the Cowork API.
+  async function fetchNames(org, ids) {
+    const byUuid = new Map(ids.map(id => [untagged('user', id), id]));
+    byUuid.delete('');
+    if (!byUuid.size) return new Map();
+    const res = await api.names(org, [...byUuid.keys()]);
+    if (!Array.isArray(res?.data)) throw new ApiError(200, 'The names came back in an unexpected shape.');
+    return new Map(res.data.filter(p => byUuid.has(p?.account_uuid) && p.display_name).map(p => [byUuid.get(p.account_uuid), p.display_name]));
   }
 
   // The artifacts among a Cowork project's files. claude.ai keeps each one there
@@ -879,7 +951,7 @@
     return {
       uuid: artifactId(a.id),
       artifact: true,
-      owner: shared ? { id: a.owner_account || '', name: a.owner_display_name || 'someone else' } : null, // null for the person's own
+      owner: shared ? { id: a.owner_account || '', name: a.owner_display_name || '' } : null, // null for the person's own
       name: a.title || 'Untitled artifact',
       created_at: a.created_at || '',
       updated_at: opened > changed ? opened : changed, // last used, as with chats: opened or changed
@@ -888,7 +960,7 @@
       type: a.type_slug || 'page',
       typeName: a.type_title || (a.type_slug ? 'Other' : 'Pages'),
       folder: a.folder_id || null,
-      audience: a.audience || 'owner', // who can open it: 'owner', 'users', 'org' or 'public'
+      audience: a.audience || (shared ? 'unknown' : 'owner'), // who can open it: 'owner', 'users', 'org' or 'public'
       description: a.description || '',
       picture: a.thumbnail_url || '',
       path: a.open_url ? new URL(a.open_url, location.origin).pathname : `/artifact/${a.id}`,
@@ -1057,8 +1129,9 @@
               <option value="created">Newest</option>
               <option value="title">Title</option>
             </select>
+            <select id="group" aria-label="Group"></select>
             <span class="opts">
-              <label class="opt" id="groupopt" title="List artifacts under the projects they're in"><input type="checkbox" id="group"> Group by project</label>
+              <button type="button" class="link" id="foldall"></button>
               <label class="opt" title="Leave shared projects, folders and artifacts out of the sidebar, lists and pickers"><input type="checkbox" id="hideshared"> Hide shared</label>
             </span>
           </div>
@@ -1094,10 +1167,10 @@
       app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), pbar: $('pbar'), q: $('q'), age: $('age'),
       sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
       preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'), ghost: $('ghost'),
-      menu: $('menu'), groupopt: $('groupopt'),
+      menu: $('menu'), group: $('group'), foldall: $('foldall'),
     };
-    $('group').checked = S.groupArtifacts;
-    $('group').addEventListener('change', e => setGroupArtifacts(e.target.checked));
+    refs.group.addEventListener('change', () => setGrouping(refs.group.value));
+    refs.foldall.addEventListener('click', toggleAllGroups);
     $('hideshared').checked = S.hideShared;
     $('hideshared').addEventListener('change', e => setHideShared(e.target.checked));
 
@@ -1207,6 +1280,8 @@
   }
 
   function onListClick(e) {
+    const heading = e.target.closest('.ghead button');
+    if (heading) return toggleGroup(heading.closest('.group').dataset.group);
     const row = e.target.closest('.row');
     if (!row) return;
     const id = row.dataset.id;
@@ -1611,40 +1686,106 @@
     const sorter = SORTS[S.sort];
     assert(sorter, `unknown sort ${S.sort}`);
     rows.sort(sorter);
-    const groups = grouped() ? byProject(rows) : [{ items: rows }];
-    S.visible = groups.flatMap(g => g.items).map(c => c.uuid);
-    ui.groupopt.hidden = kind !== 'artifact';
+    const by = grouping();
+    const groups = by ? intoGroups(rows, by) : [];
+    S.visible = (by ? groups.filter(g => g.open).flatMap(g => g.items) : rows).map(c => c.uuid);
+    if (ui.group.dataset.kind !== kind) {
+      ui.group.dataset.kind = kind;
+      ui.group.innerHTML = Object.entries({ '': 'No groups', ...GROUPINGS[kind] }).map(([way, name]) => `<option value="${way}">${name}</option>`).join('');
+    }
+    ui.group.value = by;
+    ui.foldall.hidden = !groups.length;
+    ui.foldall.textContent = groups.some(g => g.open) ? 'Collapse all' : 'Expand all';
     const empty = S.loading || (ch && S.threadsLoading) ? 'Loading…'
       : !ch ? `No ${kind}s match.`
       : S.threadsError ? `Couldn't load its threads. ${S.threadsError}`
       : S.threads.length ? 'No threads match.'
       : 'This Cowork project has no threads.' + (closed(ch) ? '' : ' To import chats into it, drag them onto it in the sidebar, or right-click them.');
-    ui.list.innerHTML = rows.length ? groups.map(g => groupHead(g) + g.items.map(rowHtml).join('')).join('') : `<p class="empty">${esc(empty)}</p>`;
+    ui.list.innerHTML = rows.length ? (by ? groups.map(groupHtml) : rows.map(rowHtml)).join('') : `<p class="empty">${esc(empty)}</p>`;
     renderSelection();
   }
 
-  // The artifacts under each project they're in, by name, then those in none.
-  // One that's in several projects is under each of them.
-  function byProject(artifacts) {
+  // The rows in their groups, which go by rank and then by name. An artifact
+  // that's in several projects is in the group of each.
+  function intoGroups(rows, by) {
     const groups = new Map();
-    const none = { name: 'No project found', items: [] };
-    for (const a of artifacts) {
-      const projects = projectsOf(a);
-      if (!projects.length) none.items.push(a);
-      for (const p of projects) {
-        if (!groups.has(p.id)) groups.set(p.id, { ...p, items: [] });
-        groups.get(p.id).items.push(a);
+    for (const c of rows) {
+      for (const g of groupsOf(c, by)) {
+        if (!groups.has(g.id)) groups.set(g.id, { rank: 0, ...g, open: !S.collapsed.has(groupKey(g.id)), items: [] });
+        groups.get(g.id).items.push(c);
       }
     }
-    const named = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
-    return none.items.length ? [...named, none] : named;
+    return [...groups.values()].sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
   }
 
-  // The heading above a group, or '' for a list that isn't grouped.
-  function groupHead(g) {
-    if (!g.name) return '';
-    return `<h3 class="ghead"><span class="gname">${esc(g.name)}</span>${g.kind === 'Cowork project' ? '<span class="tag">Cowork</span>' : ''}`
-      + `<span class="nc">${g.items.length}</span></h3>`;
+  // The groups an item is in, each { id, name, rank, tag }. The last two are optional.
+  function groupsOf(c, by) {
+    const none = name => [{ id: 'none', name, rank: Infinity }];
+    switch (by) {
+      case 'used': return [timeGroup(c.updated_at)];
+      case 'created': return [timeGroup(c.created_at)];
+      case 'project': {
+        if (!c.artifact) return c.project_uuid ? [{ id: c.project_uuid, name: projectName(c) }] : none('No project');
+        const projects = projectsOf(c).map(p => ({ id: p.id, name: p.name, tag: p.kind === 'Cowork project' ? 'Cowork' : '' }));
+        return projects.length ? projects : none('No project found');
+      }
+      case 'section': {
+        const section = sectionOf(c);
+        return section ? [{ ...section, rank: S.sidebar.sections.indexOf(section) }] : none('No section');
+      }
+      case 'status': {
+        const known = Object.keys(THREAD_STATUS).indexOf(c.status);
+        return [{ id: c.status, name: threadStatus(c) || 'Idle', rank: known < 0 ? Infinity : known }];
+      }
+      case 'type': return [{ id: c.type, name: c.typeName }];
+      case 'folder': return folderOf(c) ? [{ id: c.folder, name: folderOf(c).path, tag: folderOf(c).shared ? 'Shared' : '' }] : none('No folder');
+      case 'person': return [c.thread ? starterGroup(c) : sharerGroup(c)];
+      case 'access': return [accessGroup(c)];
+      default: return assert(false, `unknown grouping ${by}`);
+    }
+  }
+
+  // Today, yesterday, the 7 or 30 days before today, or else the month. The
+  // newest comes first, except with the least recently used sorted first.
+  function timeGroup(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return { id: 'none', name: 'No date', rank: Infinity };
+    const now = new Date();
+    const daysAgo = n => new Date(now.getFullYear(), now.getMonth(), now.getDate() - n);
+    const recent = [[0, 'Today'], [1, 'Yesterday'], [7, 'Previous 7 days'], [30, 'Previous 30 days']].find(([n]) => date >= daysAgo(n));
+    const start = recent ? daysAgo(recent[0]) : new Date(date.getFullYear(), date.getMonth(), 1);
+    return {
+      id: recent ? `days-${recent[0]}` : `month-${date.getFullYear()}-${date.getMonth() + 1}`,
+      name: recent ? recent[1] : MONTH.format(date),
+      rank: S.sort === 'oldest' ? start.getTime() : -start.getTime(),
+    };
+  }
+
+  function starterGroup(t) {
+    if (!t.author) return { id: 'claude', name: 'Claude', rank: 2 };
+    if (t.author === viewChannel().me) return { id: 'me', name: 'You', rank: -1 };
+    const name = S.people.get(t.author);
+    return name ? { id: t.author, name } : { id: 'other', name: 'Another member', rank: 1 };
+  }
+
+  function sharerGroup(a) {
+    if (a.owner) return a.owner.name ? { id: a.owner.id, name: a.owner.name } : { id: 'other', name: 'Someone else', rank: 1 };
+    return isShared(a) ? { id: 'me', name: 'You', rank: 2 } : { id: 'none', name: 'Not shared', rank: 3 };
+  }
+
+  function accessGroup(a) {
+    if (a.audience === 'owner') {
+      return folderOf(a)?.shared ? { id: 'folder', name: 'People who can open its folder', rank: 3 } : { id: 'owner', name: 'Only you', rank: 4 };
+    }
+    const names = { public: 'Anyone with the link', org: 'Your organization', users: 'Specific people' };
+    const known = Object.keys(names).indexOf(a.audience);
+    return known < 0 ? { id: 'shared', name: 'Shared', rank: 3 } : { id: a.audience, name: names[a.audience], rank: known };
+  }
+
+  function groupHtml(g) {
+    return `<div class="group" data-group="${esc(g.id)}"><h3 class="ghead"><button type="button" aria-expanded="${g.open}">`
+      + `<span class="gname">${esc(g.name)}</span>${g.tag ? `<span class="tag${g.tag === 'Shared' ? ' shared' : ''}">${esc(g.tag)}</span>` : ''}<span class="nc">${g.items.length}</span></button></h3>`
+      + `${g.open ? g.items.map(rowHtml).join('') : ''}</div>`;
   }
 
   function rowHtml(c) {
@@ -1668,7 +1809,7 @@
   function artifactTags(a) {
     const audience = audienceName(a);
     return `<span class="tag">${esc(a.typeName)}</span>${audience ? `<span class="tag shared">${esc(audience)}</span>` : ''}`
-      + (a.owner ? `<span class="ptag" title="Shared by">by ${esc(a.owner.name)}</span>` : '')
+      + (a.owner ? `<span class="ptag" title="Shared by">by ${esc(a.owner.name || 'someone else')}</span>` : '')
       + projectsOf(a).map(p => `<span class="ptag" title="${p.kind}">${esc(p.name)}</span>`).join('')
       + (folderOf(a) ? `<span class="tag" title="Folder">${esc(folderOf(a).path)}</span>` : '');
   }
@@ -1684,7 +1825,7 @@
     const shownSelected = [...shown].filter(id => picked().has(id)).length;
     ui.all.checked = shown.size > 0 && shownSelected === shown.size;
     ui.all.indeterminate = shownSelected > 0 && shownSelected < shown.size;
-    ui.allLabel.textContent = `Select all ${shown.size} ${S.visible.some(id => !shown.has(id)) ? 'of yours' : 'shown'}`;
+    ui.allLabel.textContent = `Select all ${shown.size} shown${S.visible.some(id => !shown.has(id)) ? ' that are yours' : ''}`;
     const hidden = n - shownSelected;
     ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
     const anyInProject = n > 0 && [...picked()].some(id => chatById(id)?.project_uuid);
@@ -1762,7 +1903,7 @@
     return [
       c.artifact ? c.typeName : c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
       c.artifact ? audienceName(c) || 'Private' : '',
-      c.owner ? `Shared by ${c.owner.name}` : '',
+      c.owner ? `Shared by ${c.owner.name || 'someone else'}` : '',
       ...(c.artifact ? projectsOf(c).map(p => `${p.kind}: ${p.name}`) : []),
       c.artifact && folderOf(c) ? `Folder: ${folderOf(c).path}` : '',
       c.thread ? threadStatus(c) : '',
@@ -3404,8 +3545,24 @@
     return S.view === 'artifacts' || S.view.startsWith('artifacts:');
   }
 
-  function grouped() {
-    return S.groupArtifacts && viewsArtifacts();
+  // How the list showing is grouped, or '' when it isn't.
+  function grouping() {
+    return S.groupBy[viewKind()];
+  }
+
+  // Whether the list has a heading for each project artifacts are in, which reading a Cowork project can change.
+  function showsProjectGroups() {
+    return viewsArtifacts() && grouping() === 'project';
+  }
+
+  // The name S.collapsed has for a group of the list showing. A project closed
+  // in one list of artifacts is closed in the others.
+  function groupKey(id) {
+    return `${viewKind()}:${grouping()}:${id}`;
+  }
+
+  function groupSelector(id) {
+    return `.group[data-group="${CSS.escape(id)}"]`;
   }
 
   // The sidebar entry for an artifact's type.
@@ -3584,11 +3741,18 @@
   function taggedId(prefix, uuid) {
     const hex = String(uuid).replace(/-/g, '');
     assert(/^[0-9a-f]{32}$/i.test(hex), 'tagged ids are built from uuids');
-    const digits = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
     let n = BigInt(`0x${hex}`);
     let s = '';
-    for (; n > 0n; n /= 58n) s = digits[Number(n % 58n)] + s;
+    for (; n > 0n; n /= 58n) s = BASE58[Number(n % 58n)] + s;
     return `${prefix}_01${s.padStart(22, '1')}`;
+  }
+
+  // The uuid in a tagged id, or '' for an id that isn't one.
+  function untagged(prefix, id) {
+    const digits = id.startsWith(`${prefix}_01`) ? id.slice(prefix.length + 3) : '';
+    if (digits.length !== 22 || [...digits].some(d => !BASE58.includes(d))) return '';
+    const hex = [...digits].reduce((n, d) => n * 58n + BigInt(BASE58.indexOf(d)), 0n).toString(16).padStart(32, '0');
+    return hex.length === 32 ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5') : '';
   }
 
   function plural(n, word) {
@@ -3745,10 +3909,15 @@
     .all { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; margin-right: 8px; }
     input[type=checkbox], input[type=radio] { width: 17px; height: 17px; accent-color: var(--acc); margin: 0; flex: none; }
     #list { grid-row: 4; overflow: auto; overscroll-behavior: contain; }
-    .ghead {
-      position: sticky; top: 0; z-index: 1; display: flex; gap: 8px; align-items: center; margin: 0; padding: 8px 16px;
-      background: var(--bg); border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 600;
+    .ghead { position: sticky; top: 0; z-index: 1; margin: 0; background: var(--bg); border-bottom: 1px solid var(--line); }
+    .ghead button {
+      width: 100%; border: 0; border-radius: 0; background: none; padding: 8px 16px; gap: 8px;
+      font-size: 13px; font-weight: 600; text-align: left;
     }
+    .ghead button::before { content: ""; border: 4px solid transparent; border-top: 5px solid var(--muted); border-bottom: 0; margin: 0 4px; flex: none; }
+    .ghead button[aria-expanded=false]::before { transform: rotate(-90deg); }
+    .ghead button:hover { background: var(--cur); }
+    .ghead :focus-visible { outline-offset: -2px; }
     #list:has(.ghead) { scroll-padding-top: 40px; } /* keeps a focused row out from under the heading */
     .gname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .row { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
