@@ -156,14 +156,16 @@
     threadsError: '',     // why its threads didn't load, if they didn't
     threadsSeq: 0,
     pickedThreads: new Set(), // selected threads; S.selected holds selected chats
-    artifacts: [],        // the person's own artifacts: docs, sheets, whiteboards, pages and so on
-    artifactsError: '',   // why they didn't load, if they didn't
+    artifacts: [],        // docs, sheets, whiteboards, pages and so on: the person's own, then those others shared with them
+    artifactsError: '',   // why the person's own didn't load, if they didn't
+    sharedArtifacts: [],  // the ones others shared
+    sharedError: '',      // why those didn't load, if they didn't
     pickedArtifacts: new Set(),
     folders: null,        // the folders of claude.ai's artifact library, or null where it has none
     loading: false,
     busy: false,
     // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
-    // 'artifacts' | 'artifacts:pinned' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
+    // 'artifacts' | 'artifacts:pinned' | 'artifacts:shared' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
     view: 'all',
     hideShared: readSetting(HIDE_SHARED_KEY), // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
     groupArtifacts: readSetting(GROUP_KEY), // list artifacts under the projects they're in
@@ -244,8 +246,9 @@
       source: { chat_project_id: taggedId('claude_proj', projectId) }, validate_only: false, options: { shows_paused_tasks: true },
     }),
     conversion: (org, id) => code(org, 'GET', `/v1/code/project-conversions/${encodeURIComponent(id)}`),
-    artifacts: (org, token) => frame(org, 'GET', 'artifacts', undefined,
-      { rel: 'mine', kind: 'page,document', with_last_viewed: 'true', with_folder: 'true', limit: PAGE_SIZE, ...(token && { page_token: token }) }),
+    // `rel` is 'mine', or 'shared' for what others shared with the person.
+    artifacts: (org, rel, token) => frame(org, 'GET', 'artifacts', undefined,
+      { rel, kind: 'page,document', with_last_viewed: 'true', ...(rel === 'mine' && { with_folder: 'true' }), limit: PAGE_SIZE, ...(token && { page_token: token }) }),
     artifactTypes: org => frame(org, 'GET', 'types'),
     createArtifact: (org, type, name) => frame(org, 'POST', `types/${type}/create`, { title: name }),
     renameArtifact: (org, id, name) => frame(org, 'POST', `retitle/${id}`, { title: name }),
@@ -427,24 +430,37 @@
   async function loadArtifacts() {
     setStatus('Loading artifacts…');
     try {
-      await readArtifacts();
+      await readArtifacts(true);
       S.artifactsError = '';
     } catch (e) {
       S.artifacts = [];
+      S.sharedArtifacts = [];
       S.folders = null;
       S.pickedArtifacts.clear();
       S.artifactsError = e.message;
     }
   }
 
-  async function readArtifacts() {
-    const { artifacts, hasFolders } = await fetchArtifacts(S.org);
+  // What others shared is read only on loading: nothing done here changes it.
+  async function readArtifacts(withShared = false) {
+    const { artifacts, hasFolders } = await fetchArtifacts(S.org, 'mine');
     S.folders = hasFolders ? await fetchFolders(S.org) : null;
-    S.artifacts = artifacts;
-    const ids = new Set(S.artifacts.map(a => a.uuid));
+    if (withShared) await readShared();
+    S.artifacts = dedupe([...artifacts, ...S.sharedArtifacts]);
+    const ids = new Set(artifacts.map(a => a.uuid));
     S.pickedArtifacts = new Set([...S.pickedArtifacts].filter(id => ids.has(id)));
     leaveGoneView();
     if (S.previewId && !itemById(S.previewId)) closePreview();
+  }
+
+  async function readShared() {
+    try {
+      S.sharedArtifacts = (await fetchArtifacts(S.org, 'shared')).artifacts;
+      S.sharedError = '';
+    } catch (e) {
+      S.sharedArtifacts = [];
+      S.sharedError = e.message;
+    }
   }
 
   // Shows the full list when the open sidebar entry isn't there any more, or is hidden.
@@ -452,7 +468,7 @@
     const views = [
       'all', 'none', 'pinned', 'artifacts', 'artifacts:pinned',
       ...S.sidebar.sections.map(s => s.id), ...unhidden(S.projects).map(p => p.uuid), ...unhidden(S.channels).map(ch => ch.id),
-      ...unhidden(S.artifacts).map(typeView), ...unhidden(S.folders || []).map(folderView),
+      ...unhidden(S.artifacts).map(typeView), ...(unhidden(S.artifacts).some(a => a.owner) ? ['artifacts:shared'] : []), ...unhidden(S.folders || []).map(folderView),
     ];
     if (!views.includes(S.view)) S.view = viewsArtifacts() ? 'artifacts' : 'all';
   }
@@ -819,16 +835,16 @@
     };
   }
 
-  // Every artifact the person owns, and whether they can be in folders.
-  // claude.ai's code calls artifacts frames.
-  async function fetchArtifacts(org) {
+  // Every artifact the person owns ('mine') or that others shared with them
+  // ('shared'), and whether they can be in folders. claude.ai's code calls artifacts frames.
+  async function fetchArtifacts(org, rel) {
     const out = [];
     let hasFolders = false;
     let token = '';
     do {
-      const page = await api.artifacts(org, token);
+      const page = await api.artifacts(org, rel, token);
       if (!page || !Array.isArray(page.artifacts)) throw new ApiError(200, 'The artifact list came back in an unexpected shape.');
-      out.push(...page.artifacts.filter(a => typeof a?.id === 'string').map(normalizeArtifact));
+      out.push(...page.artifacts.filter(a => typeof a?.id === 'string').map(a => normalizeArtifact(a, rel === 'shared')));
       hasFolders = page.folders_enabled === true;
       token = nextCursor({ next_cursor: page.next_page_token }, token);
     } while (token);
@@ -857,12 +873,13 @@
   }
 
   // An artifact in the shape the list uses for chats, so all share one list.
-  function normalizeArtifact(a) {
+  function normalizeArtifact(a, shared) {
     const changed = a.updated_at || a.created_at || '';
     const opened = a.last_viewed_at || '';
     return {
       uuid: artifactId(a.id),
       artifact: true,
+      owner: shared ? { id: a.owner_account || '', name: a.owner_display_name || 'someone else' } : null, // null for the person's own
       name: a.title || 'Untitled artifact',
       created_at: a.created_at || '',
       updated_at: opened > changed ? opened : changed, // last used, as with chats: opened or changed
@@ -1097,7 +1114,7 @@
     refs.age.addEventListener('change', () => { S.ageDays = Number(refs.age.value); renderList(); });
     refs.sort.addEventListener('change', () => { S.sort = refs.sort.value; renderList(); });
     refs.all.addEventListener('change', () => {
-      for (const id of S.visible) refs.all.checked ? picked().add(id) : picked().delete(id);
+      pick(S.visible, refs.all.checked);
       renderSelection();
     });
     refs.side.addEventListener('click', e => {
@@ -1205,9 +1222,14 @@
     const id = S.visible[at];
     assert(id === row.dataset.id, 'clicked row must be where S.visible has it');
     const from = range ? anchorAt() : -1;
-    for (const x of from < 0 ? [id] : S.visible.slice(Math.min(from, at), Math.max(from, at) + 1)) on ? picked().add(x) : picked().delete(x);
+    pick(from < 0 ? [id] : S.visible.slice(Math.min(from, at), Math.max(from, at) + 1), on);
     S.anchor = { id, at };
     renderSelection();
+  }
+
+  // Selects these items or takes them out of the selection. What others shared can't be selected.
+  function pick(ids, on) {
+    for (const id of selectable(ids)) on ? picked().add(id) : picked().delete(id);
   }
 
   // Where the last clicked row is now, or -1. The list may have changed since.
@@ -1398,6 +1420,7 @@
 
   function artifactMenu(artifacts) {
     const one = artifacts.length === 1;
+    if (artifacts[0].owner) return [{ head: title(artifacts[0]) }, { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) }];
     const inFolder = artifacts.filter(a => a.folder);
     const hidden = artifacts.filter(a => !S.visible.includes(a.uuid)).length;
     return [
@@ -1497,12 +1520,15 @@
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
     const mine = unhidden(S.artifacts);
+    const theirs = mine.filter(a => a.owner).length;
     const types = new Map(mine.map(a => [typeView(a), a.typeName]));
     const artifacts = S.artifactsError
       ? `<div class="navhead"><span>Artifacts</span></div><p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>`
       : '<div class="navhead"><span>Artifacts</span><button type="button" class="link" data-act="newartifact" aria-label="New artifact">+ New</button></div>'
         + item('artifacts', 'All artifacts', mine.length) + item('artifacts:pinned', 'Pinned artifacts', mine.filter(isPinned).length)
+        + (theirs ? item('artifacts:shared', 'Shared with you', theirs) : '')
         + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, mine.filter(a => typeView(a) === view).length)).join('')
+        + (S.sharedError ? `<p class="navnote">Couldn't load the artifacts others shared with you. ${esc(S.sharedError)}</p>` : '')
         + (S.channelsRead && unreadChannels().length ? `<p class="navnote">Couldn't read all of ${plural(unreadChannels().length, 'Cowork project')}, so some artifacts may not show their project.</p>` : '')
         + (S.folders ? '<div class="navhead"><span>Artifact folders</span><button type="button" class="link" data-act="newfolder" aria-label="New folder">+ New</button></div>'
           + unhidden(S.folders).map(f => item(folderView(f), f.path, mine.filter(a => a.folder === f.id).length, f.shared ? '<span class="tag shared">Shared</span>' : '')).join('') : '');
@@ -1571,6 +1597,7 @@
       if (ch) return true; // S.threads holds only the open Cowork project's threads
       if (S.view === 'artifacts') return true;
       if (S.view === 'artifacts:pinned') return isPinned(c);
+      if (S.view === 'artifacts:shared') return !!c.owner;
       if (viewFolder()) return c.folder === viewFolder().id;
       if (kind === 'artifact') return typeView(c) === S.view;
       if (S.view === 'none') return !c.project_uuid;
@@ -1622,9 +1649,9 @@
 
   function rowHtml(c) {
     const t = title(c);
-    // Threads can't be moved, so they don't drag.
-    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread}">`
-      + `<input type="checkbox" aria-label="Select ${esc(t)}">`
+    // Threads and other people's artifacts can't be moved, so they don't drag.
+    return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread && !c.owner}">`
+      + `<input type="checkbox" aria-label="Select ${esc(t)}"${c.owner ? ' disabled title="Only its owner can change it"' : ''}>`
       + `<div class="cell"><div class="t">${c.unread ? '<span class="dot" title="Unread">●</span>' : ''}${isPinned(c) ? '<span class="star" title="Pinned">★</span>' : ''}${esc(t)}</div>`
       + `<div class="m">${rowMeta(c)}</div></div>`
       + `<a class="open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">↗</a></div>`;
@@ -1641,6 +1668,7 @@
   function artifactTags(a) {
     const audience = audienceName(a);
     return `<span class="tag">${esc(a.typeName)}</span>${audience ? `<span class="tag shared">${esc(audience)}</span>` : ''}`
+      + (a.owner ? `<span class="ptag" title="Shared by">by ${esc(a.owner.name)}</span>` : '')
       + projectsOf(a).map(p => `<span class="ptag" title="${p.kind}">${esc(p.name)}</span>`).join('')
       + (folderOf(a) ? `<span class="tag" title="Folder">${esc(folderOf(a).path)}</span>` : '');
   }
@@ -1652,11 +1680,11 @@
       row.firstElementChild.checked = on;
     }
     const n = picked().size;
-    const shown = new Set(S.visible);
+    const shown = new Set(selectable(S.visible));
     const shownSelected = [...shown].filter(id => picked().has(id)).length;
     ui.all.checked = shown.size > 0 && shownSelected === shown.size;
     ui.all.indeterminate = shownSelected > 0 && shownSelected < shown.size;
-    ui.allLabel.textContent = `Select all ${shown.size} shown`;
+    ui.allLabel.textContent = `Select all ${shown.size} ${S.visible.some(id => !shown.has(id)) ? 'of yours' : 'shown'}`;
     const hidden = n - shownSelected;
     ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
     const anyInProject = n > 0 && [...picked()].some(id => chatById(id)?.project_uuid);
@@ -1725,7 +1753,7 @@
   function previewHead(c, count) {
     return `<div class="phead"><h2>${esc(title(c))}</h2><div class="pbtns">`
       + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ↗</a>`
-      + `<button type="button" data-act="rename-preview">Rename</button>`
+      + (c.owner ? '' : '<button type="button" data-act="rename-preview">Rename</button>')
       + `<button type="button" data-act="close-preview" aria-label="Close preview">✕</button></div></div>`
       + `<p class="muted pmeta">${esc(previewMeta(c, count))}</p>`;
   }
@@ -1734,6 +1762,7 @@
     return [
       c.artifact ? c.typeName : c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
       c.artifact ? audienceName(c) || 'Private' : '',
+      c.owner ? `Shared by ${c.owner.name}` : '',
       ...(c.artifact ? projectsOf(c).map(p => `${p.kind}: ${p.name}`) : []),
       c.artifact && folderOf(c) ? `Folder: ${folderOf(c).path}` : '',
       c.thread ? threadStatus(c) : '',
@@ -3357,6 +3386,12 @@
     return listItems().find(c => c.uuid === id) || chatById(id);
   }
 
+  // These ids without other people's artifacts, which can only be viewed.
+  function selectable(ids) {
+    const theirs = new Set(S.artifacts.filter(a => a.owner).map(a => a.uuid));
+    return ids.filter(id => !theirs.has(id));
+  }
+
   function itemPath(c) {
     return c.artifact ? c.path : c.thread ? `${channelPath(c.channel)}?thread=${encodeURIComponent(c.uuid)}` : `/chat/${c.uuid}`;
   }
@@ -3520,9 +3555,10 @@
     return S.hideShared ? list.filter(x => !isShared(x)) : list;
   }
 
-  // Whether others can open a project, Cowork project, folder or artifact. What's in a shared folder is shared too.
+  // Whether others can open a project, Cowork project, folder or artifact, or
+  // own the artifact. What's in a shared folder is shared too.
   function isShared(x) {
-    return x.artifact ? !!audienceName(x) || !!folderOf(x)?.shared : x.is_private === false || !!x.shared;
+    return x.artifact ? !!x.owner || !!audienceName(x) || !!folderOf(x)?.shared : x.is_private === false || !!x.shared;
   }
 
   // The Cowork projects the person can pick to import chats into.

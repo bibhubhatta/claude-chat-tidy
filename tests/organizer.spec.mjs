@@ -4,7 +4,7 @@ import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
   BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, ARTIFACT_CHAT, DELETE_DAYS, SIDEBAR, PINS,
-  ARTIFACT, TYPE, FOLDER, artifactPath, chatId,
+  ARTIFACT, THEIRS, TYPE, FOLDER, artifactPath, chatId, shareWithMe,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -2159,7 +2159,7 @@ test('100. preview an artifact and open it from the menu', async ({ page }) => {
 test('101. artifacts are read page by page', async ({ page }) => {
   mock.pageSize.artifacts = 3;
   await page.locator('#reload').click();
-  await expect.poll(() => mock.log.filter(e => e.path === '/api/frame/artifacts').map(e => e.query.page_token)).toEqual([undefined, undefined, '3', '6']);
+  await expect.poll(() => artifactLists('mine').map(e => e.query.page_token)).toEqual([undefined, undefined, '3', '6']);
   await openArtifacts(page);
   await expect(page.locator('.row')).toHaveCount(7);
 });
@@ -2713,4 +2713,65 @@ test('126. groups fill in as Cowork projects are read, but not during a drag', a
   await row(page, ARTIFACT.paint).dispatchEvent('dragend');
   await expect.poll(async () => (await groupsShown(page)).find(g => g[0] === 'Research notes')[1]).toEqual(['Floor plan ideas', 'Paint colors']);
   await expect(row(page, ARTIFACT.paint).locator('input')).toBeFocused();
+});
+
+// ---------------------------------------------------------------- artifacts others shared
+
+const artifactLists = rel => mock.log.filter(e => e.path === '/api/frame/artifacts' && e.query.rel === rel);
+
+async function openShared(page, view) {
+  shareWithMe(mock.org(TEAM_ORG));
+  await page.locator('#reload').click();
+  await expect(nav(page, 'artifacts:shared')).toBeVisible();
+  await openArtifacts(page, view);
+}
+
+test('127. list artifacts others shared, to view only', async ({ page }) => {
+  await expect(nav(page, 'artifacts:shared')).toHaveCount(0); // nothing is shared yet
+  await openShared(page);
+  await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('10');
+  await expect(nav(page, `artifacts:type:${TYPE.docs}`).locator('.nc')).toHaveText('3');
+  await expect(row(page, THEIRS.crew).locator('.m')).toContainText('SheetsSharedby Zoe Third');
+
+  // They can't be selected, one by one, in a range or all at once.
+  await expect(row(page, THEIRS.safety).locator('input')).toBeDisabled();
+  await row(page, THEIRS.safety).locator('.t').click({ modifiers: ['ControlOrMeta'] });
+  await expect(page.locator('#count')).toHaveText('');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 7 of yours');
+  await row(page, ARTIFACT.visit).locator('input').click();
+  await row(page, ARTIFACT.paint).locator('input').click({ modifiers: ['Shift'] });
+  await expect(page.locator('#count')).toHaveText('7 selected');
+  await expect(page.locator('#all')).toBeChecked();
+  await expect(row(page, THEIRS.crew)).toHaveAttribute('draggable', 'false');
+
+  await row(page, THEIRS.safety).locator('.t').click();
+  await expect(page.locator('#preview .pmeta')).toContainText('Docs · Shared · Shared by Another Person · Created');
+  await expect(page.locator('#preview').getByRole('button', { name: 'Rename' })).toHaveCount(0);
+  await row(page, THEIRS.safety).click({ button: 'right' });
+  await expect(page.locator('#menu [role=menuitem]')).toHaveText(['Open in new tab ↗']);
+  await page.keyboard.press('Escape');
+
+  await openArtifacts(page, 'artifacts:shared');
+  expect(await rowTitles(page)).toEqual(['Safety checklist', 'Crew schedule', 'Open day poster']);
+  await expect(row(page, THEIRS.poster).locator('.m')).toContainText('PagesPublicby someone else');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 0 of yours');
+  await hideShared(page).check();
+  await expect(openView(page)).toHaveAttribute('data-view', 'artifacts');
+  await expect(nav(page, 'artifacts:shared')).toHaveCount(0);
+  await expect(page.locator('.row')).toHaveCount(5);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('128. artifacts others shared are read page by page, and apart from the person\'s own', async ({ page }) => {
+  mock.pageSize.artifacts = 2;
+  mock.log.length = 0;
+  await openShared(page, 'artifacts:shared');
+  await expect(page.locator('.row')).toHaveCount(3);
+  expect(artifactLists('shared').map(e => e.query.page_token)).toEqual([undefined, '2']);
+
+  mock.org(TEAM_ORG).sharedArtifacts = null; // claude.ai answers with an error
+  await page.locator('#reload').click();
+  await expect(page.locator('.navnote')).toContainText("Couldn't load the artifacts others shared with you.");
+  await expect(openView(page)).toHaveAttribute('data-view', 'artifacts');
+  await expect(page.locator('.row')).toHaveCount(7);
 });

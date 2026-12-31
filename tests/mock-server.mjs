@@ -60,6 +60,12 @@ export const ARTIFACT = {
   tiles: 'a0000000-0000-4000-8000-000000000006',   // "Tile calculator", a page with no type
   untitled: 'a0000000-0000-4000-8000-000000000007', // a page with no title or picture
 };
+// Artifacts of other people, there once a test calls shareWithMe.
+export const THEIRS = {
+  safety: 'a0000000-0000-4000-8000-000000000051',   // "Safety checklist", a doc from Another Person
+  crew: 'a0000000-0000-4000-8000-000000000052',     // "Crew schedule", a sheet from Zoe Third
+  poster: 'a0000000-0000-4000-8000-000000000053',   // "Open day poster", a public page claude.ai names no owner for
+};
 export const FOLDER = {
   house: 'f0000000-0000-4000-8000-000000000001',   // "House", holds "Paint colors" and the folder below
   kitchen: 'f0000000-0000-4000-8000-000000000002', // "Kitchen", inside House, holds "Tile calculator"
@@ -97,6 +103,7 @@ export function chatId(n, org = TEAM_ORG) {
 
 async function main() {
   const mock = await startMockServer({ port: Number(process.env.PORT || 8790) });
+  shareWithMe(mock.org(TEAM_ORG));
   console.log(`Mock claude.ai at ${mock.url}`);
   console.log('Open it in a browser, then click "Organize chats" or press Alt+Shift+O. Ctrl+C stops it.');
 }
@@ -348,10 +355,11 @@ export async function startMockServer({ port = 0 } = {}) {
   function frameCall(req, res, entry, reply, u, body, org, path) {
     const call = `${req.method} ${path}`;
     if (call === 'GET artifacts') {
-      if (u.searchParams.get('rel') !== 'mine') return reply(400, { error: 'bad rel', reason: 'bad_request' });
+      const list = { mine: org.artifacts, shared: org.sharedArtifacts }[u.searchParams.get('rel')];
+      if (!list) return reply(400, { error: 'bad rel', reason: 'bad_request' });
       const start = Number(u.searchParams.get('page_token') || 0);
       const end = start + Math.min(Number(u.searchParams.get('limit')), pageSize.artifacts);
-      const all = [...org.artifacts.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      const all = [...list.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
       const viewed = u.searchParams.get('with_last_viewed') === 'true';
       const folders = u.searchParams.get('with_folder') === 'true' && org.folders;
       return reply(200, {
@@ -565,6 +573,7 @@ function createOrgs() {
     //   state, error_code, failedStep ([name, error_code])  how it settles
     settings: { version: 1, entries: sidebarSettings() },
     artifacts: new Map(),
+    sharedArtifacts: new Map(),
     trash: { on: false, days: 14, artifacts: [] },
     folders: new Map([
       [FOLDER.house, makeFolder(FOLDER.house, 'House')],
@@ -587,6 +596,7 @@ function createOrgs() {
     channels: new Map(),
     settings: null, // an account whose sidebar was never changed
     artifacts: new Map(),
+    sharedArtifacts: new Map(),
     trash: { on: false, days: 14, artifacts: [] },
     folders: null, // an account whose artifact library has no folders
     conversion: new Map(),
@@ -660,10 +670,18 @@ function addArtifacts(org) {
   add(ARTIFACT.untitled, '', null, 60, { picture: false });
 }
 
-function makeArtifact(id, title, type, { age = 0, openedAge, audience = 'owner', starred = false, description = '', picture = true, folder = null } = {}) {
+// Shares other people's artifacts with the signed-in person.
+export function shareWithMe(org) {
+  const add = (id, title, type, age, more) => org.sharedArtifacts.set(id, makeArtifact(id, title, type, { age, openedAge: age, ...more }));
+  add(THEIRS.safety, 'Safety checklist', TYPE.docs, 2, { audience: 'users', owner: { id: 'e0000000-0000-4000-8000-000000000001', name: 'Another Person' } });
+  add(THEIRS.crew, 'Crew schedule', TYPE.sheets, 6, { audience: 'org', owner: { id: 'e0000000-0000-4000-8000-000000000002', name: 'Zoe Third' } });
+  add(THEIRS.poster, 'Open day poster', null, 90, { audience: 'public', owner: { id: 'e0000000-0000-4000-8000-000000000003' } });
+}
+
+function makeArtifact(id, title, type, { owner = null, age = 0, openedAge, audience = 'owner', starred = false, description = '', picture = true, folder = null } = {}) {
   const at = days => new Date(BASE_TIME - days * DAY).toISOString();
   return {
-    id, title, type, audience, starred, description, picture, folder, created_at: at(age + 5), updated_at: at(age),
+    id, title, type, owner, audience, starred, description, picture, folder, created_at: at(age + 5), updated_at: at(age),
     last_viewed_at: openedAge === undefined ? undefined : at(openedAge),
   };
 }
@@ -794,9 +812,10 @@ function importCheck(chat) {
 // An artifact as claude.ai's library lists it. Pages without a type leave it out.
 function artifactItem(url, a, viewed) {
   return {
-    kind: 'page', id: a.id, rel: 'mine', title: a.title, description: a.description, created_at: a.created_at, updated_at: a.updated_at,
+    kind: 'page', id: a.id, rel: a.owner ? 'shared' : 'mine', title: a.title, description: a.description, created_at: a.created_at,
     open_url: `https://claude.ai${artifactPath(a.id)}`, source: 'chat', audience: a.audience, starred: a.starred,
-    duplicable: true, renamable: true, deletable: true, owner_account: ME,
+    duplicable: true, renamable: !a.owner, deletable: !a.owner, owner_account: a.owner ? a.owner.id : ME,
+    ...(a.owner ? a.owner.name && { owner_display_name: a.owner.name } : { updated_at: a.updated_at }), // others' rows have no change date
     ...(a.type && { type_slug: a.type, type_title: TYPE_TITLES[a.type] }),
     ...(a.picture && { thumbnail_url: `${url}/picture.svg` }),
     ...(viewed && a.last_viewed_at && { last_viewed_at: a.last_viewed_at }),
