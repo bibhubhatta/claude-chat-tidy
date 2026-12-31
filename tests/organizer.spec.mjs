@@ -2610,3 +2610,107 @@ test('123. with every Cowork project hidden, a new one can still be made', async
   await expect(page.getByRole('button', { name: 'New Cowork project' })).toBeVisible();
   await expect(action(page, 'import')).toBeHidden();
 });
+
+// ---------------------------------------------------------------- artifacts grouped by project
+
+const groupBox = page => page.getByRole('checkbox', { name: 'Group by project' });
+const groupHeads = page => page.locator('.ghead');
+// The list as [heading, titles] pairs.
+const groupsShown = page => page.locator('#list').evaluate(list => {
+  const groups = [];
+  for (const el of list.children) {
+    if (el.matches('.ghead')) groups.push([el.querySelector('.gname').textContent, []]);
+    else groups.at(-1)[1].push(el.querySelector('.t').textContent.replace(/^★/, ''));
+  }
+  return groups;
+});
+const linkFile = (channel, id) => mock.org(TEAM_ORG).channels.get(channel).files.push(`${id}.${id}.link`);
+
+test('124. group artifacts by project', async ({ page }) => {
+  await expect(groupBox(page)).toBeHidden(); // only artifacts are grouped
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveCount(1);
+  await groupBox(page).check();
+  const none = ['No project found', ['Site visit notes', 'Kitchen budget', 'Tile calculator', 'Untitled artifact']];
+  expect(await groupsShown(page)).toEqual([
+    ['Field Management app', ['Floor plan ideas']], ['Research notes', ['Floor plan ideas', 'Paint colors']], ['Team launch', ['Launch deck']], none,
+  ]);
+  await expect(groupHeads(page)).toHaveText(['Field Management app1', 'Research notesCowork2', 'Team launchCowork1', 'No project found4']);
+
+  // The sort order, search and sidebar entries work inside the groups.
+  await page.locator('#sort').selectOption('oldest');
+  expect((await groupsShown(page))[1]).toEqual(['Research notes', ['Paint colors', 'Floor plan ideas']]);
+  await page.locator('#sort').selectOption('updated');
+  await page.locator('#q').fill('co');
+  expect(await groupsShown(page)).toEqual([['Research notes', ['Paint colors']]]);
+  await page.locator('#q').fill('nothing like it');
+  await expect(page.locator('#list')).toHaveText('No artifacts match.');
+  await page.locator('#q').fill('');
+  await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
+  expect(await groupsShown(page)).toEqual([['Research notes', ['Paint colors']], ['No project found', ['Site visit notes']]]);
+
+  // Chats aren't grouped, and the setting is remembered.
+  await nav(page, 'all').click();
+  await expect(groupHeads(page)).toHaveCount(0);
+  await expect(groupBox(page)).toBeHidden();
+  await page.reload();
+  await page.getByRole('button', { name: 'Organize chats' }).click();
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  await openArtifacts(page);
+  await expect(groupBox(page)).toBeChecked();
+  await expect(groupHeads(page)).toHaveCount(4);
+  await groupBox(page).uncheck();
+  await expect(groupHeads(page)).toHaveCount(0);
+  await expect(page.locator('.row')).toHaveCount(7);
+  expect(mock.writes()).toEqual([]);
+});
+
+test('125. an artifact in several projects is listed under each, and counted once', async ({ page }) => {
+  for (const channel of [CHANNEL.research, CHANNEL.team]) linkFile(channel, ARTIFACT.visit);
+  await page.locator('#reload').click();
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.visit)).toHaveText(['Research notes', 'Team launch']);
+  await groupBox(page).check();
+  expect(await groupsShown(page)).toEqual([
+    ['Field Management app', ['Floor plan ideas']], ['Research notes', ['Site visit notes', 'Floor plan ideas', 'Paint colors']],
+    ['Team launch', ['Site visit notes', 'Launch deck']], ['No project found', ['Kitchen budget', 'Tile calculator', 'Untitled artifact']],
+  ]);
+  await expect(page.locator('#allLabel')).toHaveText('Select all 7 shown');
+
+  const visit = row(page, ARTIFACT.visit).locator('input');
+  await visit.last().click();
+  await expect(page.locator('#count')).toHaveText('1 selected');
+  for (const box of await visit.all()) await expect(box).toBeChecked();
+  // The range starts at the row that was clicked, not at the artifact's first one.
+  await row(page, ARTIFACT.deck).locator('input').click({ modifiers: ['Shift'] });
+  await expect(page.locator('#count')).toHaveText('2 selected');
+  await visit.last().click({ modifiers: ['Shift'] });
+  await expect(page.locator('#count')).toHaveText('');
+
+  await page.locator('#all').check();
+  await expect(page.locator('#count')).toHaveText('7 selected');
+  await expect(page.locator('#all')).toBeChecked();
+  await visit.first().click();
+  await expect(page.locator('#count')).toHaveText('6 selected');
+  await expect(page.locator('#all')).toHaveJSProperty('indeterminate', true);
+  await row(page, ARTIFACT.visit).last().locator('.t').click();
+  await expect(page.locator('.row.cur')).toHaveCount(2);
+});
+
+test('126. groups fill in as Cowork projects are read, but not during a drag', async ({ page }) => {
+  await expect.poll(() => fileLists().length).toBe(3);
+  await openArtifacts(page);
+  await groupBox(page).check();
+  mock.delay({ method: 'POST', path: `${CHANNEL.research}/files:list`, ms: 1500 });
+  await page.locator('#reload').click();
+  await expect.poll(() => fileLists().length).toBe(4); // under way, and slow to answer
+  expect((await groupsShown(page)).at(-1)[1]).toContain('Paint colors');
+  await row(page, ARTIFACT.paint).locator('input').focus();
+  await row(page, ARTIFACT.paint).dispatchEvent('dragstart', { dataTransfer: await page.evaluateHandle(() => new DataTransfer()) });
+  await expect(row(page, ARTIFACT.paint)).toHaveClass(/dragging/);
+  await page.waitForTimeout(2000); // the answer is in by now
+  expect((await groupsShown(page)).at(-1)[1]).toContain('Paint colors');
+  await row(page, ARTIFACT.paint).dispatchEvent('dragend');
+  await expect.poll(async () => (await groupsShown(page)).find(g => g[0] === 'Research notes')[1]).toEqual(['Floor plan ideas', 'Paint colors']);
+  await expect(row(page, ARTIFACT.paint).locator('input')).toBeFocused();
+});

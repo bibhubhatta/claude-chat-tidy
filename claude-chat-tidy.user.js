@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.12.0
+// @version      0.13.0
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -42,7 +42,9 @@
   // And this one the pinned threads, as "<Cowork project id>:thread:<thread id>".
   const PINS_ENTRY = 'ccd/dframe-pinned-project-outputs';
   const SETTINGS_TRIES = 4;       // reads and writes when something else keeps changing the settings
-  const HIDE_SHARED_KEY = 'claude-chat-tidy:hide-shared'; // where this browser keeps the "Hide shared" setting
+  // Where this browser keeps the "Hide shared" and "Group by project" settings.
+  const HIDE_SHARED_KEY = 'claude-chat-tidy:hide-shared';
+  const GROUP_KEY = 'claude-chat-tidy:group-artifacts';
   const NOT_ALLOWED = 'claude.ai doesn’t let you do this with this folder.';
   const OWNER_ONLY = 'Only the Cowork project’s owner can do this.';
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
@@ -163,13 +165,14 @@
     // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
     // 'artifacts' | 'artifacts:pinned' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
     view: 'all',
-    hideShared: readHideShared(), // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
+    hideShared: readSetting(HIDE_SHARED_KEY), // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
+    groupArtifacts: readSetting(GROUP_KEY), // list artifacts under the projects they're in
     query: '',
     ageDays: 0,
     sort: 'updated',
     selected: new Set(),
-    anchor: null,         // last clicked chat, for shift-click ranges
-    visible: [],          // uuids in display order
+    anchor: null,         // last clicked row, for shift-click ranges: { id, at }, its uuid and place in S.visible
+    visible: [],          // uuids in display order; one listed under several projects repeats
     previewId: null,
     previewSeq: 0,
     drag: null,           // uuids of the chats being dragged
@@ -456,21 +459,31 @@
 
   function setHideShared(on) {
     S.hideShared = on;
-    try {
-      localStorage.setItem(HIDE_SHARED_KEY, on ? '1' : '');
-    } catch { /* storage is blocked, so the setting lasts until the page is reloaded */ }
+    saveSetting(HIDE_SHARED_KEY, on);
     const view = S.view;
     leaveGoneView();
     if (S.view === view) renderAll();
     else openView(S.view);
   }
 
-  function readHideShared() {
+  function setGroupArtifacts(on) {
+    S.groupArtifacts = on;
+    saveSetting(GROUP_KEY, on);
+    renderList();
+  }
+
+  function readSetting(key) {
     try {
-      return localStorage.getItem(HIDE_SHARED_KEY) === '1';
+      return localStorage.getItem(key) === '1';
     } catch {
       return false; // storage is blocked
     }
+  }
+
+  function saveSetting(key, on) {
+    try {
+      localStorage.setItem(key, on ? '1' : '');
+    } catch { /* storage is blocked, so the setting lasts until the page is reloaded */ }
   }
 
   // Opens a sidebar entry. A Cowork project's threads are read each time it's opened.
@@ -521,6 +534,7 @@
       if (known.has(id)) continue; // opened since
       try {
         const answer = await read(S.org, id);
+        while (S.drag && grouped()) await sleep(READ_GAP_MS); // showing it can move rows
         if (seq !== S.countSeq) return;
         show(id, answer);
       } catch (e) {
@@ -534,7 +548,8 @@
     if (unreadChannels().length) renderSide();
   }
 
-  // This, showFiles and markArtifacts change only what's new, so a drag isn't interrupted.
+  // This, showFiles and markArtifacts change only what's new, so a drag isn't
+  // interrupted. Only artifacts grouped by project are listed again.
   function showCount(channelId, threads) {
     noteThreads(channelId, threads);
     const el = ui.side.querySelector(`.nav[data-view="${CSS.escape(channelId)}"] .nc`);
@@ -554,11 +569,20 @@
 
   // Shows the projects of these artifacts where the list or preview has them.
   function markArtifacts(ids) {
-    for (const a of S.artifacts.filter(x => ids.has(x.uuid))) {
+    const found = S.artifacts.filter(a => ids.has(a.uuid));
+    if (found.length && grouped()) regroup();
+    for (const a of found) {
       const meta = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .m`);
       if (meta) meta.innerHTML = rowMeta(a);
       if (S.previewId === a.uuid) ui.preview.querySelector('.pmeta').textContent = previewMeta(a);
     }
+  }
+
+  // Lists the artifacts under the projects known by now. Keyboard focus stays on its row.
+  function regroup() {
+    const id = ui.list.querySelector('.row:focus-within')?.dataset.id;
+    renderList();
+    if (id) ui.list.querySelector(`.row[data-id="${CSS.escape(id)}"] input`)?.focus({ preventScroll: true });
   }
 
   function showThreads(channelId, threads, error = '') {
@@ -1016,7 +1040,10 @@
               <option value="created">Newest</option>
               <option value="title">Title</option>
             </select>
-            <label class="hide" title="Leave shared projects, folders and artifacts out of the sidebar, lists and pickers"><input type="checkbox" id="hideshared"> Hide shared</label>
+            <span class="opts">
+              <label class="opt" id="groupopt" title="List artifacts under the projects they're in"><input type="checkbox" id="group"> Group by project</label>
+              <label class="opt" title="Leave shared projects, folders and artifacts out of the sidebar, lists and pickers"><input type="checkbox" id="hideshared"> Hide shared</label>
+            </span>
           </div>
           <div class="selbar">
             <label class="all"><input type="checkbox" id="all"> <span id="allLabel">Select all</span></label>
@@ -1050,8 +1077,10 @@
       app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), pbar: $('pbar'), q: $('q'), age: $('age'),
       sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
       preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'), ghost: $('ghost'),
-      menu: $('menu'),
+      menu: $('menu'), groupopt: $('groupopt'),
     };
+    $('group').checked = S.groupArtifacts;
+    $('group').addEventListener('change', e => setGroupArtifacts(e.target.checked));
     $('hideshared').checked = S.hideShared;
     $('hideshared').addEventListener('change', e => setHideShared(e.target.checked));
 
@@ -1164,24 +1193,28 @@
     const row = e.target.closest('.row');
     if (!row) return;
     const id = row.dataset.id;
-    if (e.target.matches('input[type=checkbox]')) return toggle(id, e.target.checked, e.shiftKey);
+    if (e.target.matches('input[type=checkbox]')) return toggle(row, e.target.checked, e.shiftKey);
     if (e.target.closest('a')) return; // the open-in-new-tab link
-    if (e.ctrlKey || e.metaKey) return toggle(id, !picked().has(id), false);
-    if (e.shiftKey) return toggle(id, true, true);
+    if (e.ctrlKey || e.metaKey) return toggle(row, !picked().has(id), false);
+    if (e.shiftKey) return toggle(row, true, true);
     openPreview(id);
   }
 
-  function toggle(id, on, range) {
-    if (range && S.anchor && S.visible.includes(S.anchor)) {
-      const a = S.visible.indexOf(S.anchor);
-      const b = S.visible.indexOf(id);
-      assert(b >= 0, 'clicked chat must be visible');
-      for (const x of S.visible.slice(Math.min(a, b), Math.max(a, b) + 1)) on ? picked().add(x) : picked().delete(x);
-    } else {
-      on ? picked().add(id) : picked().delete(id);
-    }
-    S.anchor = id;
+  function toggle(row, on, range) {
+    const at = [...ui.list.querySelectorAll('.row')].indexOf(row);
+    const id = S.visible[at];
+    assert(id === row.dataset.id, 'clicked row must be where S.visible has it');
+    const from = range ? anchorAt() : -1;
+    for (const x of from < 0 ? [id] : S.visible.slice(Math.min(from, at), Math.max(from, at) + 1)) on ? picked().add(x) : picked().delete(x);
+    S.anchor = { id, at };
     renderSelection();
+  }
+
+  // Where the last clicked row is now, or -1. The list may have changed since.
+  function anchorAt() {
+    if (!S.anchor) return -1;
+    const { id, at } = S.anchor;
+    return S.visible[at] === id ? at : S.visible.indexOf(id);
   }
 
   // A gesture on a selected chat acts on the whole selection, as the toolbar
@@ -1551,14 +1584,40 @@
     const sorter = SORTS[S.sort];
     assert(sorter, `unknown sort ${S.sort}`);
     rows.sort(sorter);
-    S.visible = rows.map(c => c.uuid);
+    const groups = grouped() ? byProject(rows) : [{ items: rows }];
+    S.visible = groups.flatMap(g => g.items).map(c => c.uuid);
+    ui.groupopt.hidden = kind !== 'artifact';
     const empty = S.loading || (ch && S.threadsLoading) ? 'Loading…'
       : !ch ? `No ${kind}s match.`
       : S.threadsError ? `Couldn't load its threads. ${S.threadsError}`
       : S.threads.length ? 'No threads match.'
       : 'This Cowork project has no threads.' + (closed(ch) ? '' : ' To import chats into it, drag them onto it in the sidebar, or right-click them.');
-    ui.list.innerHTML = rows.length ? rows.map(rowHtml).join('') : `<p class="empty">${esc(empty)}</p>`;
+    ui.list.innerHTML = rows.length ? groups.map(g => groupHead(g) + g.items.map(rowHtml).join('')).join('') : `<p class="empty">${esc(empty)}</p>`;
     renderSelection();
+  }
+
+  // The artifacts under each project they're in, by name, then those in none.
+  // One that's in several projects is under each of them.
+  function byProject(artifacts) {
+    const groups = new Map();
+    const none = { name: 'No project found', items: [] };
+    for (const a of artifacts) {
+      const projects = projectsOf(a);
+      if (!projects.length) none.items.push(a);
+      for (const p of projects) {
+        if (!groups.has(p.id)) groups.set(p.id, { ...p, items: [] });
+        groups.get(p.id).items.push(a);
+      }
+    }
+    const named = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+    return none.items.length ? [...named, none] : named;
+  }
+
+  // The heading above a group, or '' for a list that isn't grouped.
+  function groupHead(g) {
+    if (!g.name) return '';
+    return `<h3 class="ghead"><span class="gname">${esc(g.name)}</span>${g.kind === 'Cowork project' ? '<span class="tag">Cowork</span>' : ''}`
+      + `<span class="nc">${g.items.length}</span></h3>`;
   }
 
   function rowHtml(c) {
@@ -1593,10 +1652,11 @@
       row.firstElementChild.checked = on;
     }
     const n = picked().size;
-    const shownSelected = S.visible.filter(id => picked().has(id)).length;
-    ui.all.checked = S.visible.length > 0 && shownSelected === S.visible.length;
-    ui.all.indeterminate = shownSelected > 0 && shownSelected < S.visible.length;
-    ui.allLabel.textContent = `Select all ${S.visible.length} shown`;
+    const shown = new Set(S.visible);
+    const shownSelected = [...shown].filter(id => picked().has(id)).length;
+    ui.all.checked = shown.size > 0 && shownSelected === shown.size;
+    ui.all.indeterminate = shownSelected > 0 && shownSelected < shown.size;
+    ui.allLabel.textContent = `Select all ${shown.size} shown`;
     const hidden = n - shownSelected;
     ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
     const anyInProject = n > 0 && [...picked()].some(id => chatById(id)?.project_uuid);
@@ -1606,8 +1666,8 @@
       move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), duplicate: n > 0, folder: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
-    const shown = TOOLBAR[viewKind()].filter(act => (act === 'import' ? openChannels().length : act !== 'folder' || S.folders));
-    for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.hidden = !shown.includes(btn.dataset.act);
+    const acts = TOOLBAR[viewKind()].filter(act => (act === 'import' ? openChannels().length : act !== 'folder' || S.folders));
+    for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.hidden = !acts.includes(btn.dataset.act);
     ui.app.querySelector('.selbar [data-act=pin]').textContent = pinLabel(items);
     ui.all.disabled = S.busy;
     ui.reload.disabled = S.busy;
@@ -3309,6 +3369,10 @@
     return S.view === 'artifacts' || S.view.startsWith('artifacts:');
   }
 
+  function grouped() {
+    return S.groupArtifacts && viewsArtifacts();
+  }
+
   // The sidebar entry for an artifact's type.
   function typeView(a) {
     return `artifacts:type:${a.type}`;
@@ -3331,8 +3395,8 @@
   function projectsOf(a) {
     const chats = S.chats.filter(c => c.started_with === a.uuid && c.project_uuid);
     return [
-      ...S.channels.filter(ch => [S.threadArtifacts, S.fileArtifacts].some(known => known.get(ch.id)?.has(a.uuid))).map(ch => ({ kind: 'Cowork project', name: ch.name })),
-      ...new Map(chats.map(c => [c.project_uuid, { kind: 'Project', name: projectName(c) }])).values(),
+      ...S.channels.filter(ch => [S.threadArtifacts, S.fileArtifacts].some(known => known.get(ch.id)?.has(a.uuid))).map(ch => ({ id: ch.id, kind: 'Cowork project', name: ch.name })),
+      ...new Map(chats.map(c => [c.project_uuid, { id: c.project_uuid, kind: 'Project', name: projectName(c) }])).values(),
     ];
   }
 
@@ -3636,7 +3700,8 @@
     .check.sub { margin-left: 25px; }
     .tools { display: flex; gap: 8px; padding: 10px 16px; flex-wrap: wrap; }
     .tools input[type=search] { flex: 1 1 150px; min-width: 0; }
-    .hide { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; white-space: nowrap; }
+    .opts { display: flex; gap: 8px 18px; align-items: center; flex-wrap: wrap; }
+    .opt { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; white-space: nowrap; }
     .selbar {
       display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 16px 10px;
       border-bottom: 1px solid var(--line);
@@ -3644,6 +3709,12 @@
     .all { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; margin-right: 8px; }
     input[type=checkbox], input[type=radio] { width: 17px; height: 17px; accent-color: var(--acc); margin: 0; flex: none; }
     #list { grid-row: 4; overflow: auto; overscroll-behavior: contain; }
+    .ghead {
+      position: sticky; top: 0; z-index: 1; display: flex; gap: 8px; align-items: center; margin: 0; padding: 8px 16px;
+      background: var(--bg); border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 600;
+    }
+    #list:has(.ghead) { scroll-padding-top: 40px; } /* keeps a focused row out from under the heading */
+    .gname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .row { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
     .row:hover { background: var(--cur); }
     .row.sel { background: var(--sel); }
