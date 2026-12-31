@@ -2530,3 +2530,83 @@ test('119. the sidebar says when a Cowork project could not be read', async ({ p
   await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
   await expect(page.locator('.navnote')).toHaveCount(0);
 });
+
+// ---------------------------------------------------------------- hiding what's shared
+
+const hideShared = page => page.getByRole('checkbox', { name: 'Hide shared' });
+const openView = page => page.locator('#side .nav.on');
+
+test('120. hide shared projects, folders and artifacts', async ({ page }) => {
+  // Private, but in a shared folder, so others can open it.
+  artifacts().get(ARTIFACT.tiles).folder = FOLDER.team;
+  await page.locator('#reload').click();
+  await openArtifacts(page);
+  await expect(nav(page, folderView(FOLDER.team)).locator('.nc')).toHaveText('1');
+  await selectChats(page, [ARTIFACT.budget, ARTIFACT.paint]);
+  await hideShared(page).check();
+  expect(await rowTitles(page)).toEqual(['Site visit notes', 'Floor plan ideas', 'Untitled artifact', 'Paint colors']);
+  await expect(page.locator('#count')).toHaveText('2 selected (1 not shown)');
+  await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('4');
+  await expect(page.locator('#side .nav[data-view^="artifacts:type:"] .nl')).toHaveText(['Docs', 'Pages', 'Whiteboard']);
+  await expect(page.locator('#side .nav[data-view^="artifacts:folder:"] .nl')).toHaveText(['House', 'House / Kitchen']);
+  for (const id of [PROJECT.shared, CHANNEL.team]) await expect(nav(page, id)).toHaveCount(0);
+  for (const id of [PROJECT.private, PROJECT.archived, CHANNEL.research, CHANNEL.archived]) await expect(nav(page, id)).toBeVisible();
+  await expect(page.locator('#side .tag.shared')).toHaveCount(0);
+
+  // The person's own chats stay, and the pickers leave out what's hidden.
+  await nav(page, 'all').click();
+  await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
+  await check(page, importable()[0].uuid);
+  await action(page, 'move').click();
+  await expect(page.locator('label.pick .pn')).toHaveText(['Field Management app', 'New project…']);
+  await page.keyboard.press('Escape');
+  await action(page, 'import').click();
+  await expect(page.locator('label.pick .pn')).toHaveText(['Research notes']);
+  await page.keyboard.press('Escape');
+
+  await hideShared(page).uncheck();
+  for (const id of [PROJECT.shared, CHANNEL.team, folderView(FOLDER.team)]) await expect(nav(page, id)).toBeVisible();
+  await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('7');
+  expect(mock.writes().filter(w => !w.path.endsWith('/thread_import_check'))).toEqual([]);
+});
+
+test('121. hiding what is open shows the full list', async ({ page }) => {
+  for (const [view, list] of [
+    [PROJECT.shared, 'all'], [CHANNEL.team, 'all'], [folderView(FOLDER.team), 'artifacts'], [`artifacts:type:${TYPE.sheets}`, 'artifacts'],
+    [PROJECT.private, PROJECT.private], [`artifacts:type:${TYPE.docs}`, `artifacts:type:${TYPE.docs}`],
+  ]) {
+    await nav(page, view).click();
+    await hideShared(page).check();
+    await expect(openView(page)).toHaveAttribute('data-view', list);
+    await expect(page.locator('#pbar')).toBeVisible({ visible: list === PROJECT.private });
+    await hideShared(page).uncheck();
+  }
+});
+
+test('122. the setting is remembered, and hides new shared projects', async ({ page }) => {
+  await hideShared(page).check();
+  await page.reload();
+  await page.getByRole('button', { name: 'Organize chats' }).click();
+  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats`);
+  await expect(hideShared(page)).toBeChecked();
+  await expect(nav(page, PROJECT.shared)).toHaveCount(0);
+
+  await page.locator('[data-act=newproject]').click();
+  await page.locator('[data-f=name]').fill('Open house');
+  await page.locator('[data-f=private]').uncheck();
+  await confirm(page).click();
+  await expect(page.locator('#status')).toHaveText('Created “Open house”. It’s shared, so “Hide shared” leaves it out.');
+  await expect(page.locator('#side')).not.toContainText('Open house');
+  await hideShared(page).uncheck();
+  await expect(page.locator('#side')).toContainText('Open house');
+});
+
+test('123. with every Cowork project hidden, a new one can still be made', async ({ page }) => {
+  for (const id of [CHANNEL.research, CHANNEL.archived]) mock.org(TEAM_ORG).channels.get(id).members = 2;
+  await page.locator('#reload').click();
+  await expect(nav(page, CHANNEL.research).locator('.tag.shared')).toBeVisible();
+  await hideShared(page).check();
+  await expect(page.locator(`#side .nav[data-view^="chan_"]`)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'New Cowork project' })).toBeVisible();
+  await expect(action(page, 'import')).toBeHidden();
+});

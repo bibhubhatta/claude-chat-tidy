@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.11.0
+// @version      0.12.0
 // @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -42,6 +42,7 @@
   // And this one the pinned threads, as "<Cowork project id>:thread:<thread id>".
   const PINS_ENTRY = 'ccd/dframe-pinned-project-outputs';
   const SETTINGS_TRIES = 4;       // reads and writes when something else keeps changing the settings
+  const HIDE_SHARED_KEY = 'claude-chat-tidy:hide-shared'; // where this browser keeps the "Hide shared" setting
   const NOT_ALLOWED = 'claude.ai doesn’t let you do this with this folder.';
   const OWNER_ONLY = 'Only the Cowork project’s owner can do this.';
   // Why claude.ai won't import a chat into a Cowork project, by the refusal
@@ -162,6 +163,7 @@
     // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
     // 'artifacts' | 'artifacts:pinned' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
     view: 'all',
+    hideShared: readHideShared(), // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
     query: '',
     ageDays: 0,
     sort: 'updated',
@@ -370,8 +372,7 @@
       await loadChannels();
       await loadSidebar();
       await loadArtifacts();
-      const known = ['all', 'none', 'pinned'].includes(S.view) || sectionById(S.view) || S.projects.some(p => p.uuid === S.view) || viewChannel() || viewsArtifacts();
-      if (!known) S.view = 'all';
+      leaveGoneView();
       if (viewChannel()) await loadThreads(viewChannel());
       await loadChats();
       readChannels();
@@ -439,10 +440,37 @@
     S.artifacts = artifacts;
     const ids = new Set(S.artifacts.map(a => a.uuid));
     S.pickedArtifacts = new Set([...S.pickedArtifacts].filter(id => ids.has(id)));
-    // The sidebar lists only types that have artifacts.
-    if (S.view.startsWith('artifacts:type:') && !S.artifacts.some(a => typeView(a) === S.view)) S.view = 'artifacts';
-    if (S.view.startsWith('artifacts:folder:') && !viewFolder()) S.view = 'artifacts';
+    leaveGoneView();
     if (S.previewId && !itemById(S.previewId)) closePreview();
+  }
+
+  // Shows the full list when the open sidebar entry isn't there any more, or is hidden.
+  function leaveGoneView() {
+    const views = [
+      'all', 'none', 'pinned', 'artifacts', 'artifacts:pinned',
+      ...S.sidebar.sections.map(s => s.id), ...unhidden(S.projects).map(p => p.uuid), ...unhidden(S.channels).map(ch => ch.id),
+      ...unhidden(S.artifacts).map(typeView), ...unhidden(S.folders || []).map(folderView),
+    ];
+    if (!views.includes(S.view)) S.view = viewsArtifacts() ? 'artifacts' : 'all';
+  }
+
+  function setHideShared(on) {
+    S.hideShared = on;
+    try {
+      localStorage.setItem(HIDE_SHARED_KEY, on ? '1' : '');
+    } catch { /* storage is blocked, so the setting lasts until the page is reloaded */ }
+    const view = S.view;
+    leaveGoneView();
+    if (S.view === view) renderAll();
+    else openView(S.view);
+  }
+
+  function readHideShared() {
+    try {
+      return localStorage.getItem(HIDE_SHARED_KEY) === '1';
+    } catch {
+      return false; // storage is blocked
+    }
   }
 
   // Opens a sidebar entry. A Cowork project's threads are read each time it's opened.
@@ -988,6 +1016,7 @@
               <option value="created">Newest</option>
               <option value="title">Title</option>
             </select>
+            <label class="hide" title="Leave shared projects, folders and artifacts out of the sidebar, lists and pickers"><input type="checkbox" id="hideshared"> Hide shared</label>
           </div>
           <div class="selbar">
             <label class="all"><input type="checkbox" id="all"> <span id="allLabel">Select all</span></label>
@@ -1023,6 +1052,8 @@
       preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'), ghost: $('ghost'),
       menu: $('menu'),
     };
+    $('hideshared').checked = S.hideShared;
+    $('hideshared').addEventListener('change', e => setHideShared(e.target.checked));
 
     $('close').addEventListener('click', () => S.close());
     refs.reload.addEventListener('click', () => guard(reload));
@@ -1266,7 +1297,7 @@
       { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
       { label: 'Move to section…', run: () => moveToSection(chats), disabled: !!noSections(), why: noSections() },
       inSection.length && { label: 'Remove from section', run: () => fileChats(inSection, null) },
-      S.channels.some(ch => !closed(ch)) && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
+      openChannels().length && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
       { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
       { label: pinLabel(chats), run: () => pinItems(chats) },
       { label: markLabel(chats), run: () => markItems(chats), disabled: !chats.some(c => c.markable), why: 'claude.ai can mark only chats Claude has replied in.' },
@@ -1425,22 +1456,23 @@
         + S.sidebar.sections.map(s => item(s.id, s.name, inSection(s.id))).join('')
         + (S.sidebarError ? `<p class="navnote">Couldn't load the sections of claude.ai's sidebar. ${esc(S.sidebarError)}</p>` : '')
       : '';
-    const projects = [...S.projects].sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
-    const channels = [...S.channels].sort((a, b) => (closed(a) - closed(b)) || a.name.localeCompare(b.name));
-    const cowork = channels.length || S.channelsError
-      ? `<div class="navhead"><span>Cowork projects</span>${channels.length ? '<button type="button" class="link" data-act="newchannel" aria-label="New Cowork project">+ New</button>' : ''}</div>`
+    const projects = unhidden([...S.projects]).sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name));
+    const channels = unhidden([...S.channels]).sort((a, b) => (closed(a) - closed(b)) || a.name.localeCompare(b.name));
+    const cowork = S.channels.length || S.channelsError
+      ? `<div class="navhead"><span>Cowork projects</span>${S.channels.length ? '<button type="button" class="link" data-act="newchannel" aria-label="New Cowork project">+ New</button>' : ''}</div>`
         + channels.map(ch => item(ch.id, ch.name, S.threadCounts.get(ch.id) ?? '', channelTags(ch))).join('')
         + (S.channelsError ? `<p class="navnote">Couldn't load Cowork projects. ${esc(S.channelsError)}</p>` : '')
       : '';
-    const types = new Map(S.artifacts.map(a => [typeView(a), a.typeName]));
+    const mine = unhidden(S.artifacts);
+    const types = new Map(mine.map(a => [typeView(a), a.typeName]));
     const artifacts = S.artifactsError
       ? `<div class="navhead"><span>Artifacts</span></div><p class="navnote">Couldn't load artifacts. ${esc(S.artifactsError)}</p>`
       : '<div class="navhead"><span>Artifacts</span><button type="button" class="link" data-act="newartifact" aria-label="New artifact">+ New</button></div>'
-        + item('artifacts', 'All artifacts', S.artifacts.length) + item('artifacts:pinned', 'Pinned artifacts', S.artifacts.filter(isPinned).length)
-        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, S.artifacts.filter(a => typeView(a) === view).length)).join('')
+        + item('artifacts', 'All artifacts', mine.length) + item('artifacts:pinned', 'Pinned artifacts', mine.filter(isPinned).length)
+        + [...types].sort((a, b) => a[1].localeCompare(b[1])).map(([view, name]) => item(view, name, mine.filter(a => typeView(a) === view).length)).join('')
         + (S.channelsRead && unreadChannels().length ? `<p class="navnote">Couldn't read all of ${plural(unreadChannels().length, 'Cowork project')}, so some artifacts may not show their project.</p>` : '')
         + (S.folders ? '<div class="navhead"><span>Artifact folders</span><button type="button" class="link" data-act="newfolder" aria-label="New folder">+ New</button></div>'
-          + S.folders.map(f => item(folderView(f), f.path, S.artifacts.filter(a => a.folder === f.id).length, f.shared ? '<span class="tag shared">Shared</span>' : '')).join('') : '');
+          + unhidden(S.folders).map(f => item(folderView(f), f.path, mine.filter(a => a.folder === f.id).length, f.shared ? '<span class="tag shared">Shared</span>' : '')).join('') : '');
     ui.side.innerHTML = item('all', 'All chats', S.chats.length) + item('none', 'No project', none) + item('pinned', 'Pinned', pinned)
       + sections
       + `<div class="navhead"><span>Projects</span><button type="button" class="link" data-act="newproject">+ New</button></div>`
@@ -1470,7 +1502,7 @@
       const why = noFolderDelete(f);
       ui.pbar.hidden = false;
       ui.pbar.innerHTML = `<strong class="pname">${esc(f.path)}</strong><span class="tag">Folder</span>${f.shared ? '<span class="tag shared">Shared</span>' : ''}`
-        + `<span class="muted">${plural(S.artifacts.filter(a => a.folder === f.id).length, 'artifact')}</span><span class="grow"></span>`
+        + `<span class="muted">${plural(unhidden(S.artifacts).filter(a => a.folder === f.id).length, 'artifact')}</span><span class="grow"></span>`
         + `<a href="${esc(folderPath(f))}" target="_blank" rel="noopener">Open in claude.ai ↗</a>`
         + `<button type="button" data-act="renamefolder"${f.can.has('rename') ? '' : ` disabled title="${esc(NOT_ALLOWED)}"`}>Rename folder</button>`
         + `<button type="button" data-act="deletefolder" class="danger-outline"${why ? ` disabled title="${esc(why)}"` : ''}>Delete folder</button>`;
@@ -1502,7 +1534,7 @@
     const cutoff = S.ageDays ? Date.now() - S.ageDays * 864e5 : 0;
     const ch = viewChannel();
     const kind = viewKind();
-    let rows = listItems().filter(c => {
+    let rows = unhidden(listItems()).filter(c => {
       if (ch) return true; // S.threads holds only the open Cowork project's threads
       if (S.view === 'artifacts') return true;
       if (S.view === 'artifacts:pinned') return isPinned(c);
@@ -1574,7 +1606,7 @@
       move: n > 0, unproject: anyInProject, import: n > 0, rename: n === 1, pin: n > 0 && !(viewChannel() && S.sidebarError), duplicate: n > 0, folder: n > 0, export: n > 0, more: n > 0, archive: n > 0, delete: n > 0, clear: n > 0,
     };
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.disabled = S.busy || !enabled[btn.dataset.act];
-    const shown = TOOLBAR[viewKind()].filter(act => (act === 'import' ? S.channels.some(ch => !closed(ch)) : act !== 'folder' || S.folders));
+    const shown = TOOLBAR[viewKind()].filter(act => (act === 'import' ? openChannels().length : act !== 'folder' || S.folders));
     for (const btn of ui.app.querySelectorAll('.selbar button[data-act]')) btn.hidden = !shown.includes(btn.dataset.act);
     ui.app.querySelector('.selbar [data-act=pin]').textContent = pinLabel(items);
     ui.all.disabled = S.busy;
@@ -1819,7 +1851,7 @@
   // offered; the confirmation lists the rest with claude.ai's reason.
   async function importChats(chats, channelId) {
     assert(chats.length > 0, 'import needs chats');
-    const open = S.channels.filter(ch => !closed(ch)).sort((a, b) => a.name.localeCompare(b.name));
+    const open = openChannels().sort((a, b) => a.name.localeCompare(b.name));
     assert(open.length > 0, 'import needs a Cowork project that takes chats');
     const preset = channelId === null ? null : open.find(ch => ch.id === channelId);
     assert(channelId === null || preset, 'import target must be a Cowork project that takes chats');
@@ -1982,8 +2014,10 @@
     begin();
     const created = await api.createProject(S.org, choice.name, choice.isPrivate);
     if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
-    S.projects.push(normalizeProject({ ...created, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate }));
+    const made = normalizeProject({ ...created, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate });
+    S.projects.push(made);
     renderSide();
+    if (!unhidden([made]).length) setStatus(`Created “${made.name}”. It’s shared, so “Hide shared” leaves it out.`);
   }
 
   async function exportChats(chats) {
@@ -3014,7 +3048,7 @@
   }
 
   function movePickerHtml() {
-    const projects = S.projects.filter(p => !p.archived).sort((a, b) => a.name.localeCompare(b.name));
+    const projects = unhidden(S.projects).filter(p => !p.archived).sort((a, b) => a.name.localeCompare(b.name));
     return `<input type="search" class="full" data-f="find" placeholder="Find a project" autofocus aria-label="Find a project">
       <div class="plist">${projects.map(p => `<label class="pick" data-name="${esc(p.name.toLowerCase())}">`
         + `<input type="radio" name="target" value="${esc(p.uuid)}"><span class="pn">${esc(p.name)}</span>`
@@ -3417,6 +3451,21 @@
     return `/code/project/${encodeURIComponent(id)}`;
   }
 
+  // What "Hide shared" leaves of a list. Chats and threads always stay.
+  function unhidden(list) {
+    return S.hideShared ? list.filter(x => !isShared(x)) : list;
+  }
+
+  // Whether others can open a project, Cowork project, folder or artifact. What's in a shared folder is shared too.
+  function isShared(x) {
+    return x.artifact ? !!audienceName(x) || !!folderOf(x)?.shared : x.is_private === false || !!x.shared;
+  }
+
+  // The Cowork projects the person can pick to import chats into.
+  function openChannels() {
+    return unhidden(S.channels).filter(ch => !closed(ch));
+  }
+
   // Archived and unavailable Cowork projects are listed, but take no chats.
   function closed(ch) {
     return ch.archived || ch.disabled;
@@ -3586,7 +3635,8 @@
     .pbar a { color: var(--acc); text-decoration: none; }
     .check.sub { margin-left: 25px; }
     .tools { display: flex; gap: 8px; padding: 10px 16px; flex-wrap: wrap; }
-    .tools input[type=search] { flex: 1 1 260px; }
+    .tools input[type=search] { flex: 1 1 150px; min-width: 0; }
+    .hide { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; white-space: nowrap; }
     .selbar {
       display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 16px 10px;
       border-bottom: 1px solid var(--line);
