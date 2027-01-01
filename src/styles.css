@@ -322,6 +322,12 @@ aside:has(> #preview[hidden]) { display: none; }
   .cols, .fold3, .selbar kbd, .lnum, .lrow kbd { display: none; }
 }
 @container (max-width: 700px) { [data-list=pass] > #list { --cols: 160px; } }
+/* No room for where things are: the title matters more, and a row's menu still moves it. */
+@container (max-width: 400px) {
+  :is([data-list=chat], [data-list=thread], [data-list=artifact]) > :is(.selbar, #list) { --cols: 72px 36px; }
+  .row .place, .all, .selbar [data-act=archive] { display: none; }
+  .selbar button { padding: 0 6px; }
+}
 @media (max-width: 1100px) {
   .body { grid-template-columns: 208px minmax(0, 1fr); }
   aside { position: absolute; top: 84px; right: 0; bottom: 0; width: min(420px, 94vw); z-index: 3; box-shadow: var(--shadow); }
@@ -332,6 +338,13 @@ aside:has(> #preview[hidden]) { display: none; }
   .passing .body { grid-template-columns: minmax(0, 1fr) auto; }
   .passing nav { display: none; }
   .passing aside { position: static; width: 480px; box-shadow: none; }
+}
+@media (max-width: 600px) {
+  .app { grid-template-rows: auto auto minmax(0, 1fr); }
+  header { flex-wrap: wrap; min-height: 44px; }
+  .brand { display: none; }
+  .body { grid-template-columns: 150px minmax(0, 1fr); }
+  .passing .body { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 820px) {
   .passing .body { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
