@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.15.0
+// @version      0.16.0
 // @description  Organize claude.ai chats in bulk: move them into projects and sections, go through them one by one, import them into Cowork projects, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand
@@ -380,9 +380,24 @@
   function projectsOf(a) {
     const chats = S.chats.filter(c => c.started_with === a.uuid && c.project_uuid);
     return [
-      ...S.channels.filter(ch => [S.threadArtifacts, S.fileArtifacts].some(known => known.get(ch.id)?.has(a.uuid))).map(ch => ({ id: ch.id, kind: 'Cowork project', name: ch.name })),
+      ...S.channels.filter(ch => inChannel(a, ch)).map(ch => ({ id: ch.id, kind: 'Cowork project', name: ch.name })),
       ...new Map(chats.map(c => [c.project_uuid, { id: c.project_uuid, kind: 'Project', name: projectName(c) }])).values(),
     ];
+  }
+
+  function inChannel(a, ch) {
+    return [S.threadArtifacts, S.fileArtifacts].some(known => !!known.get(ch.id)?.has(a.uuid));
+  }
+
+  // Whether an artifact can be taken out of a Cowork project. claude.ai keeps
+  // showing one in the project whose thread made it.
+  function filedIn(a, ch) {
+    return inChannel(a, ch) && !S.threadArtifacts.get(ch.id)?.has(a.uuid);
+  }
+
+  // Whether there are projects an item can be added to. claude.ai has that for artifacts and Cowork projects.
+  function addable(c) {
+    return !!c.artifact && !c.owner && openChannels().length > 0;
   }
 
   // The Cowork projects whose artifacts aren't all known.
@@ -532,7 +547,7 @@
     return x.artifact ? !!x.owner || !!audienceName(x) || !!folderOf(x)?.shared : x.is_private === false || !!x.shared;
   }
 
-  // The Cowork projects the person can pick to import chats into.
+  // The Cowork projects the person can pick to import chats into or add artifacts to.
   function openChannels() {
     return unhidden(S.channels).filter(ch => !closed(ch));
   }
@@ -577,6 +592,9 @@
     // claude.ai deletes the Cowork project's threads and files with it.
     deleteChannel: (org, id) => code(org, 'DELETE', channelApi(id)),
     channelFiles: (org, id, cursor) => code(org, 'POST', `${channelApi(id)}/files:list`, { recursive: true, limit: FILES_PAGE, ...(cursor && { cursor }) }),
+    openFile: (org, id, path) => code(org, 'POST', `${channelApi(id)}/files:open`, { path }),
+    writeFile: (org, id, path, text) => code(org, 'POST', `${channelApi(id)}/files:write`, { files: [{ path, overwrite: false, content: btoa(text) }] }),
+    deleteFile: (org, id, path) => code(org, 'POST', `${channelApi(id)}/files:delete`, { path }),
     // Without a status, the first threads of every status at once.
     threads: (org, channelId, status, cursor) =>
       code(org, 'GET', `${channelApi(channelId)}/threads?limit=${PAGE_SIZE}${status ? `&status=${status}` : ''}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
@@ -618,6 +636,11 @@
     // skip it and delete the artifact for good.
     trashArtifact: (org, id) => frame(org, 'POST', `trash/artifacts/${id}`),
     removeArtifact: (org, id) => frame(org, 'DELETE', id),
+    // Who can open an artifact, and the id by which that answer names the Claude of a Cowork project.
+    artifactAccess: (org, id) => frame(org, 'GET', `perm/${id}`),
+    projectClaude: (org, id, channelId) => frame(org, 'GET', `agent-space-resolve/${id}/${encodeURIComponent(channelId)}`),
+    shareArtifact: (org, id, claude, role) => frame(org, 'PUT', `agent-space/${id}/${claude}`, { role }),
+    unshareArtifact: (org, id, claude) => frame(org, 'DELETE', `agent-space/${id}/${claude}`),
     folders: org => frame(org, 'GET', 'folders'),
     createFolder: (org, name) => frame(org, 'POST', 'folders', { name }),
     renameFolder: (org, f, name) => frame(org, 'PATCH', `folders/${f.id}`, { name }, {}, { 'if-match': f.etag }),
@@ -831,21 +854,21 @@
     return new Map(res.data.filter(p => byUuid.has(p?.account_uuid) && p.display_name).map(p => [byUuid.get(p.account_uuid), p.display_name]));
   }
 
-  // The artifacts among a Cowork project's files. claude.ai keeps each one there
-  // as a small file whose name ends in ".<artifact id>.link".
+  // The artifacts among a Cowork project's files, each with the paths of its
+  // links there: small files whose names end in ".<artifact id>.link".
   async function fetchFileArtifacts(org, channelId) {
-    const ids = new Set();
+    const links = new Map();
     let cursor = '';
     do {
       const page = await api.channelFiles(org, channelId, cursor);
       if (!page || !Array.isArray(page.entries)) throw new ApiError(200, 'The project files came back in an unexpected shape.');
       for (const f of page.entries) {
         const id = artifactId(/\.([a-z0-9-]+)\.link$/i.exec(f?.path)?.[1]);
-        if (id) ids.add(id);
+        if (id) links.set(id, [...(links.get(id) || []), f.path]);
       }
       cursor = nextCursor({ next_cursor: page.cursor }, cursor);
     } while (cursor);
-    return ids;
+    return links;
   }
 
   // A thread with all of its messages, oldest first, as claude.ai returns them.
@@ -1067,7 +1090,7 @@
     sidebarError: '',     // why they didn't load, if they didn't
     threadCounts: new Map(), // Cowork project id -> how many threads it has, once read
     threadArtifacts: new Map(), // Cowork project id -> ids of the artifacts made in its threads, once read
-    fileArtifacts: new Map(), // Cowork project id -> ids of the artifacts among its files, once read
+    fileArtifacts: new Map(), // Cowork project id -> the artifacts among its files, once read: id -> the paths of its links
     channelsRead: false,  // whether the reads for these three are over
     countSeq: 0,
     threads: [],          // the threads of one Cowork project, read when it's opened
@@ -1295,13 +1318,14 @@
   // Reads the list these threads or artifacts are in again, after a change to
   // them that claude.ai accepted. Answers what's in it, by id. When it can't be
   // read, the line says so, the answer is null, and the list shows the change
-  // as it was made here.
-  async function readAgain(items) {
+  // as it was made here. `more` reads anything else the change was about.
+  async function readAgain(items, more = null) {
     const channel = items[0].thread ? items[0].channel : null;
     const list = channel || 'artifacts';
     const forgetOld = () => { S.problems = S.problems.filter(p => p.unread !== list); };
     try {
       const fresh = channel ? await rereadThreads(channel) : await readArtifacts().then(() => S.artifacts);
+      await more?.();
       forgetOld();
       return new Map(fresh.map(c => [c.uuid, c]));
     } catch (e) {
@@ -1309,7 +1333,7 @@
       const what = channel ? 'threads' : 'artifacts';
       addProblem({
         text: `The change is made, but the ${what} couldn’t be read again to check it. ${e.message}`,
-        again: () => ({ doing: `Reading the ${what} again`, items: [], run: async () => { await readAgain(items); return {}; } }),
+        again: () => ({ doing: `Reading the ${what} again`, items: [], run: async () => { await readAgain(items, more); return {}; } }),
         unread: list,
       });
       return null;
@@ -1426,7 +1450,7 @@
         const answer = await read(S.org, id);
         while (S.drag && showsProjectGroups()) await sleep(READ_GAP_MS); // showing it can move rows
         if (seq !== S.countSeq) return;
-        show(id, answer);
+        if (!known.has(id)) show(id, answer); // or a change has read it since
       } catch (e) {
         if (e.status === 401) return; // signed out, so the rest would fail too
       }
@@ -1463,7 +1487,7 @@
     if (found.length && showsProjectGroups()) renderList();
     for (const a of found) {
       const cell = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .c-proj`);
-      if (cell) cell.innerHTML = projectsText(a);
+      if (cell) showProjects(cell, a);
       if (S.previewId === a.uuid) ui.preview.querySelector('.facts').innerHTML = factsHtml(a);
     }
   }
@@ -1731,6 +1755,319 @@
     };
   }
 
+  // Creating, renaming, archiving and deleting Cowork projects.
+
+
+  async function newChannel() {
+    const name = await showDialog({
+      title: 'New Cowork project',
+      html: '<input class="full" data-f="name" maxlength="200" placeholder="Project name" autofocus aria-label="Project name"><p class="muted">Private: only you can see it.</p>',
+      confirmLabel: 'Create',
+      wire: (d, ok) => {
+        const input = d.querySelector('[data-f=name]');
+        const check = () => { ok.disabled = !input.value.trim(); };
+        input.addEventListener('input', check);
+        check();
+        return () => input.value.trim();
+      },
+    });
+    if (!name) return;
+    await begin();
+    await createChannel(name);
+    noUndo('A new Cowork project isn’t undone from here. Delete it instead.');
+    renderSide();
+  }
+
+  // Makes a private Cowork project, and answers it as the list has it.
+  async function createChannel(name) {
+    const res = await api.createChannel(S.org, name);
+    if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
+    const ch = normalizeChannel(res.channel);
+    S.channels.push(ch);
+    noteThreads(ch.id, []);
+    S.fileArtifacts.set(ch.id, new Map());
+    return ch;
+  }
+
+  async function renameChannel(ch) {
+    assert(ch?.owned, 'rename needs a Cowork project the person owns');
+    const name = await askName('Rename Cowork project', ch.name);
+    if (!name || name === ch.name) return;
+    await begin();
+    await api.renameChannel(S.org, ch.id, name);
+    noUndo('A Cowork project’s new name isn’t undone from here. Rename it again instead.');
+    ch.name = name;
+    renderAll();
+  }
+
+  async function archiveChannel(ch) {
+    assert(ch?.owned, 'archive needs a Cowork project the person owns');
+    if (!ch.archived) {
+      const ok = await showDialog({
+        title: `Archive “${ch.name}”?`,
+        html: '<p>Its threads are kept. It takes no new messages or imports until you restore it.</p>'
+          + (ch.shared ? '<p class="warn">This Cowork project has other members. It is archived for them too.</p>' : ''),
+        confirmLabel: 'Archive',
+      });
+      if (!ok) return;
+    }
+    await begin();
+    await (ch.archived ? api.restoreChannel(S.org, ch.id) : api.archiveChannel(S.org, ch.id));
+    noUndo(`${ch.archived ? 'Restoring' : 'Archiving'} a Cowork project isn’t undone from here. Use its menu instead.`);
+    ch.archived = !ch.archived;
+    renderAll();
+  }
+
+  // claude.ai deletes a Cowork project together with its threads. So the
+  // threads are read before asking, and again right before the delete, which
+  // goes ahead only if every thread is one the person was shown (and, with
+  // backup on, one that is in the backup).
+  async function deleteChannel(ch) {
+    assert(ch?.owned, 'delete needs a Cowork project the person owns');
+    await begin();
+    const threads = await fetchThreads(S.org, ch.id);
+    const n = threads.length;
+    const choice = await showDialog({
+      title: `Delete Cowork project “${ch.name}”?`,
+      html: `<p>claude.ai deletes everything in it: its threads, its own chat with Claude, its files, instructions and memory. This can't be undone.${ch.archived ? '' : ' To keep it out of the way instead, archive it.'}</p>`
+        + (ch.shared ? '<p class="warn" data-f="sharedwarn">This Cowork project has other members. Deleting it deletes it for everyone.</p>' : '')
+        + (n ? `<p>It has ${plural(n, 'thread')}:</p>${titleList(threads)}
+        <label class="check"><input type="checkbox" data-f="backup" checked> Download a backup of the threads' messages first (Markdown and JSON). If any thread can't be backed up, nothing is deleted. The project's own chat, files, instructions and memory aren't in the backup.</label>`
+          : '<p>It has no threads.</p>'),
+      confirmLabel: n ? `Delete project and ${plural(n, 'thread')}` : 'Delete project',
+      danger: true,
+      wire: d => () => ({ backup: !!d.querySelector('[data-f=backup]')?.checked }),
+    });
+    if (!choice) return;
+    await begin();
+    const notes = [];
+    if (choice.backup) {
+      const backup = await fetchConversations(threads, `Backing up ${plural(n, 'thread')}`);
+      if (backup.cancelled || backup.stopReason || backup.failed.length) {
+        const why = backup.failed.length ? `, because ${plural(backup.failed.length, 'thread')} couldn't be backed up` : '';
+        await backup.ui.finish(summaryHtml([`The Cowork project wasn't deleted${why}. Nothing was deleted.`], backup));
+        return;
+      }
+      download(buildZip(backup.ok, 'both'), `claude-threads-backup-${fileStamp()}.zip`);
+      notes.push(`Backup of ${plural(n, 'thread')} downloaded.`);
+    }
+    const agreed = new Map(threads.map(t => [t.uuid, t.updated_at]));
+    let blocked = [];
+    const run = await runSteps({
+      title: `Deleting ${ch.name}`,
+      steps: [ch],
+      label: x => x.name,
+      work: async () => {
+        try {
+          const now = await fetchThreads(S.org, ch.id);
+          blocked = now.filter(t => agreed.get(t.uuid) !== t.updated_at);
+          if (blocked.length) throw new Error(`${plural(blocked.length, 'thread')} changed since you confirmed, so it wasn't deleted.`);
+          await api.deleteChannel(S.org, ch.id);
+        } catch (e) {
+          if (!isGone(e)) throw e; // already gone counts as deleted
+        }
+        noUndo('A deleted Cowork project can’t be brought back.');
+      },
+    });
+    run.ui.note('Checking the result with claude.ai…');
+    S.channels = await fetchChannels(S.org);
+    const gone = !S.channels.some(x => x.id === ch.id);
+    if (gone && S.view === ch.id) openView('all');
+    renderAll();
+    notes.unshift(!run.ok.length ? "The Cowork project wasn't deleted."
+      : gone ? `Cowork project “${esc(ch.name)}” deleted.`
+      : `claude.ai accepted the delete, but “${esc(ch.name)}” is still in its project list.`);
+    await run.ui.finish(summaryHtml(notes, run, 'New or changed threads:', blocked));
+  }
+
+  // Adding artifacts to Cowork projects, and taking them out.
+  //
+  // As claude.ai does it, a small file among the project's files links to the
+  // artifact, and the project's Claude gets access to the artifact. One can be
+  // in several projects.
+
+
+  // The job for a place the picker lists: it adds these to a Cowork project, or
+  // to a new one, or takes out the ones that are in it.
+  function projectJob(place, artifacts) {
+    if (place.make) return newProjectJob(place.name, artifacts);
+    const ch = S.channels.find(x => x.id === place.id);
+    assert(ch, 'the picker lists only loaded Cowork projects');
+    if (place.out) return takeOutJob(artifacts.filter(a => filedIn(a, ch)), ch);
+    const todo = artifacts.filter(a => !inChannel(a, ch));
+    const there = artifacts.length - todo.length;
+    return addJob(todo, ch, { note: there ? `${plural(there, 'artifact')} ${there === 1 ? 'was' : 'were'} already there.` : '' });
+  }
+
+  // Makes the project first. A job before this one may have done that by then,
+  // and a second project with the name is no use.
+  function newProjectJob(name, artifacts) {
+    const job = {
+      doing: `Adding ${plural(artifacts.length, 'artifact')} to “${name}”`,
+      items: artifacts,
+      to: `→ ${name}`,
+      cell: '.c-proj',
+      run: async progress => {
+        const ch = S.channels.find(x => !closed(x) && x.name.toLowerCase() === name.toLowerCase()) || await createChannel(name);
+        const adding = addJob(artifacts, ch);
+        job.kind = adding.kind;
+        const result = await adding.run(progress);
+        const { undo } = result;
+        return { ...result, undo: undo && { job: () => saying(undo.job(), `The new Cowork project “${name}” stays.`) } };
+      },
+    };
+    return job;
+  }
+
+  // A job whose result says one thing more.
+  function saying(job, more) {
+    return { ...job, run: async progress => {
+      const result = await job.run(progress);
+      return { ...result, text: [result.text, more].filter(Boolean).join(' ') };
+    } };
+  }
+
+  // `back` has how each was in the project before, when this puts them back.
+  function addJob(artifacts, ch, { back = null, note = '' } = {}) {
+    const added = new Map(); // id -> how it's in the project now, as add() answers it
+    return changeJob(artifacts, {
+      ...wordsFor(ch),
+      doing: back ? 'Putting back' : 'Adding',
+      where: ` ${back ? 'in' : 'to'} “${ch.name}”`,
+      to: `→ ${ch.name}`,
+      did: () => `${back ? 'put back in' : 'added to'} “${ch.name}”`,
+      note,
+      work: async a => {
+        const how = await add(a, ch, back?.get(a.uuid));
+        if (how.isNew) added.set(a.uuid, how);
+      },
+      holds: a => !!filesOf(ch)?.has(a.uuid),
+      apply: a => filesOf(ch)?.set(a.uuid, [linkPath(a)]),
+      // One that turned out to be there already stays.
+      undo: done => {
+        const mine = done.filter(a => added.has(a.uuid));
+        return mine.length ? takeOutJob(mine, ch, added) : { run: async () => ({ text: 'Nothing was taken out: it was in the project before.', quiet: true }) };
+      },
+    });
+  }
+
+  // `added` has how each was added, when this undoes that: access the project's
+  // Claude had before stays.
+  function takeOutJob(artifacts, ch, added = null) {
+    const was = new Map(); // id -> how it was in the project, as takeOut() answers it
+    return changeJob(artifacts, {
+      ...wordsFor(ch),
+      doing: 'Taking out',
+      where: ` of “${ch.name}”`,
+      did: () => `taken out of “${ch.name}”`,
+      first: () => readFiles(ch), // where the links are now
+      work: async a => was.set(a.uuid, await takeOut$1(a, ch, !added || added.get(a.uuid).role !== null)),
+      holds: a => !filesOf(ch).has(a.uuid),
+      apply: a => filesOf(ch).delete(a.uuid),
+      undo: done => addJob(done, ch, { back: was }),
+    });
+  }
+
+  // What both jobs say, and how their result is checked.
+  function wordsFor(ch) {
+    return { kind: `cowork:${ch.id}`, cell: '.c-proj', check: true, reread: () => readFiles(ch) };
+  }
+
+  function filesOf(ch) {
+    return S.fileArtifacts.get(ch.id);
+  }
+
+  async function readFiles(ch) {
+    S.fileArtifacts.set(ch.id, await fetchFileArtifacts(S.org, ch.id));
+  }
+
+  // Puts one artifact in the project. Answers the link's path, whether it's new,
+  // and the role this gave the project's Claude, or null if it gave none.
+  async function add(a, ch, { path = linkPath(a), role } = {}) {
+    const { claude, role: has, best } = await accessOf(a, ch);
+    const gives = claude && !has && role !== null ? role || best : null;
+    if (gives) await api.shareArtifact(S.org, a.uuid, claude, gives);
+    try {
+      return { path, role: gives, isNew: await writeLink(a, ch, path) };
+    } catch (e) {
+      if (gives) {
+        await api.unshareArtifact(S.org, a.uuid, claude).catch(() => {
+          throw new Error(`${e.message} The project’s Claude can open it, though, and that couldn’t be taken back.`);
+        });
+      }
+      throw e;
+    }
+  }
+
+  // Takes one artifact out of the project. Answers where its link was, and the
+  // role this took from the project's Claude, or null if it took none.
+  async function takeOut$1(a, ch, unshare) {
+    const { claude, role } = await accessOf(a, ch);
+    const links = [];
+    for (const path of filesOf(ch).get(a.uuid)) if (await isLink(a, ch, path)) links.push(path);
+    if (!links.length) throw new Error('claude.ai keeps it there in a way this script doesn’t know. Take it out in claude.ai.');
+    for (const path of links) await api.deleteFile(S.org, ch.id, path);
+    const [path] = links;
+    if (!unshare || !role || role === 'origin') return { path, role: null };
+    try {
+      await api.unshareArtifact(S.org, a.uuid, claude);
+    } catch (e) {
+      await writeLink(a, ch, path).catch(() => {
+        throw new Error(`${e.message} It’s out of the project, but the project’s Claude can still open it.`);
+      });
+      throw e;
+    }
+    return { path, role };
+  }
+
+  // What the project's Claude can do with an artifact: { claude, role, best },
+  // with the id claude.ai knows that Claude by, the role it has ('origin' where
+  // it made the artifact, '' for none) and the one claude.ai would give it.
+  // Without an id, there's nobody to give access to: the account doesn't have
+  // that, or an organization's rules are against it.
+  async function accessOf(a, ch) {
+    const access = await api.artifactAccess(S.org, a.uuid);
+    if (!access || typeof access !== 'object') throw new ApiError(200, 'claude.ai didn’t say who can open it.');
+    if (access.projectsEnabled !== true || access.compartment) return { claude: null, role: '', best: '' };
+    const found = await api.projectClaude(S.org, a.uuid, ch.id);
+    if (found?.outcome === 'denied') return { claude: null, role: '', best: '' };
+    const claude = found?.outcome === 'granted' ? artifactId(found.agent_uuid) : '';
+    if (!claude) throw new ApiError(200, 'claude.ai didn’t say who works on that project.');
+    const isIn = list => Array.isArray(list) && list.some(id => artifactId(id) === claude);
+    const role = isIn([access.origin_agent_space, access.owner_agent?.agent_uuid]) ? 'origin'
+      : isIn(access.agent_space_writers) ? (isIn(access.agent_space_editors) ? 'editor' : 'writer')
+      : isIn(access.agent_space_readers) ? (isIn(access.agent_space_viewers) ? 'viewer' : 'reader')
+      : '';
+    return { claude, role, best: access.spaceEditorsEnabled === true ? 'editor' : 'reader' };
+  }
+
+  function linkPath(a) {
+    return `artifact.${a.uuid}.link`;
+  }
+
+  // The file's text, to the letter as claude.ai writes it: that's how it tells its own links from other files.
+  function linkText(a, ch) {
+    return `${JSON.stringify({ type: 'claude-artifact-link', version: 1, url: `${CLAUDE_URL}/code/artifact/${a.uuid}`, project: { id: ch.id } }, null, 2)}\n`;
+  }
+
+  async function isLink(a, ch, path) {
+    try {
+      return (await api.openFile(S.org, ch.id, path))?.content === linkText(a, ch);
+    } catch (e) {
+      if (isGone(e)) return false;
+      throw e;
+    }
+  }
+
+  // Answers whether the link is new. claude.ai doesn't write over a file, so one that's there already is checked.
+  async function writeLink(a, ch, path) {
+    const written = (await api.writeFile(S.org, ch.id, path, linkText(a, ch)))?.results?.[0];
+    const why = written?.error_reason;
+    if (written?.entry && !why) return true;
+    if (why === 'project_file_write_rejected' && await isLink(a, ch, path)) return false;
+    throw new Error(`claude.ai didn’t put it in the project${why ? ` (${why})` : ''}.`);
+  }
+
   // Creating and deleting projects.
 
 
@@ -1892,22 +2229,28 @@
     await run.ui.finish(summaryHtml(notes, run, problem, problemChats));
   }
 
-  // The picker for where things go: a project, a section or a folder. A click or
-  // Enter moves them at once; only a shared project asks first.
+  // The picker for where things go: a project, a section or a folder, or the
+  // Cowork projects an artifact is in. A click or Enter does it at once; only a
+  // shared project asks first.
 
 
-  let open = null; // the picker while it's open: { items, row, q, at, shown, ask }
+  let open = null; // the picker while it's open: { items, projects, row, q, at, shown, ask }
 
   // Opens it at a place on the screen: { left, top, bottom }. `row` is the id of
-  // the row it was opened from, which gets the keyboard back.
-  function openPicker(at, items, row = null) {
+  // the row it was opened from, which gets the keyboard back. With `projects`
+  // it's for the Cowork projects of artifacts, and otherwise for their folder.
+  function openPicker(at, items, row = null, projects = false) {
     assert(items.length > 0, 'a move needs something to move');
     closePicker();
-    open = { items, row, q: '', at: -1, shown: [], ask: null };
+    open = { items, projects, row, q: '', at: -1, shown: [], ask: null };
     const noun = nounFor(items);
-    ui.picker.innerHTML = `<p class="ttl">Move ${plural(items.length, noun)} to</p>
-    <input type="text" class="full" role="combobox" aria-expanded="true" aria-controls="ops" autocomplete="off" maxlength="200" aria-label="Move to"
-      placeholder="Find or name a ${noun === 'artifact' ? 'folder' : 'project or section'}">
+    const many = plural(items.length, noun);
+    const [name, heading, what] = projects ? ['Add to project', `Cowork projects of ${many}`, 'Cowork project']
+      : ['Move to', `Move ${many} to`, noun === 'artifact' ? 'folder' : 'project or section'];
+    ui.picker.setAttribute('aria-label', name);
+    ui.picker.innerHTML = `<p class="ttl">${heading}</p>
+    <input type="text" class="full" role="combobox" aria-expanded="true" aria-controls="ops" autocomplete="off" maxlength="200" aria-label="${name}"
+      placeholder="Find or name a ${what}">
     <div class="ops" id="ops" role="listbox" aria-label="Places"></div><div class="ask" hidden></div>`;
     ui.picker.hidden = false;
     draw$1();
@@ -1934,9 +2277,9 @@
 
   function onPickerInput() {
     open.q = field$1().value.trim();
-    // Enter picks the first match, but never makes something new out of a typo.
-    const first = found(open.items, open.q)[0];
-    open.at = open.q && first && !first.make && !first.here ? 0 : -1;
+    // Enter picks the first match, but never makes something new out of a typo, or takes anything out.
+    const first = found(open.items, open.q, open.projects)[0];
+    open.at = open.q && first && !first.make && !first.here && !first.out ? 0 : -1;
     draw$1();
   }
 
@@ -1981,7 +2324,8 @@
 
   // Where these can go, each { way, id, name, head, here, shared }. An id of
   // null takes them out. `here` is for a place all of them are in already.
-  function placesFor(items) {
+  function placesFor(items, projects = false) {
+    if (projects) return projectPlaces(items);
     const arts = nounFor(items) === 'artifact';
     const place = (head, way, id, name, shared = false) => ({ head, way, id, name, shared, here: items.every(c => WAYS[way].at(c) === id) });
     const byName = (a, b) => a.name.localeCompare(b.name);
@@ -1999,9 +2343,24 @@
     ];
   }
 
+  // The Cowork projects that artifacts can be taken out of, each with `out`, and
+  // the ones they can be added to.
+  function projectPlaces(items) {
+    const places = openChannels().sort((a, b) => a.name.localeCompare(b.name)).map(ch => ({
+      place: { way: 'cowork', id: ch.id, name: ch.name },
+      shared: ch.shared,
+      out: items.some(a => filedIn(a, ch)),
+      here: items.every(a => inChannel(a, ch)),
+    }));
+    return [
+      ...places.filter(p => p.out).map(({ place }) => ({ ...place, head: 'Take out of', out: true })),
+      ...places.filter(p => !p.here || !p.out).map(({ place, shared, here }) => ({ ...place, head: 'Add to', shared, here })),
+    ];
+  }
+
   // The places a search finds, best first, and then what can be made with that name.
-  function found(items, q) {
-    const places = placesFor(items);
+  function found(items, q, projects = false) {
+    const places = placesFor(items, projects);
     if (!q) return places;
     const low = q.toLowerCase();
     const rank = ({ name }) => {
@@ -2011,7 +2370,7 @@
     const hits = places.filter(p => rank(p) < 3).sort((a, b) => rank(a) - rank(b));
     if (places.some(p => p.name.toLowerCase() === low)) return hits;
     const make = (way, what) => ({ make: true, way, name: q, what });
-    return [...hits, ...(nounFor(items) === 'artifact' ? [make('folder', 'folder')]
+    return [...hits, ...(projects ? [make('cowork', 'Cowork project')] : nounFor(items) === 'artifact' ? [make('folder', 'folder')]
       : [make('project', 'project'), ...(noSections() ? [] : [make('sidebar', 'section')])])];
   }
 
@@ -2019,19 +2378,22 @@
   function opHtml(p, n, { on = false, tagged = false, key = '' } = {}) {
     return `<button type="button" class="op${on ? ' hi' : ''}" role="option" id="op-${n}" data-n="${n}" tabindex="-1" aria-selected="${on}"${p.here ? ' disabled' : ''}>`
       + `${key ? `<kbd>${key}</kbd>` : ''}${p.make ? icon('plus') : ''}<span class="cut">${p.make ? `New ${p.what} “${esc(p.name)}”` : esc(p.name)}</span>`
-      + `${p.here ? '<span class="muted small">Already there</span>' : p.make && p.way === 'project' ? '<span class="muted small">Private</span>' : tagged && !p.make && p.way === 'sidebar' ? '<span class="muted small">Section</span>' : ''}`
+      + `${p.here ? '<span class="muted small">Already there</span>' : p.out ? '<span class="muted small">Take out</span>' : p.make && ['project', 'cowork'].includes(p.way) ? '<span class="muted small">Private</span>' : tagged && !p.make && p.way === 'sidebar' ? '<span class="muted small">Section</span>' : ''}`
       + `${p.shared ? icon('shared', 'Shared, asks first') : ''}${on ? '<kbd>Enter</kbd>' : ''}</button>`;
   }
 
-  function askHtml(p, n) {
-    return `<b>“${esc(p.name)}” is shared</b><p class="warn" data-f="sharedwarn">Others in your organization may be able to see ${n === 1 ? 'this chat' : `these ${n} chats`} once ${n === 1 ? 'it’s' : 'they’re'} in it.</p>`
-      + '<div><button type="button" class="soft" data-act="back">Back</button><button type="button" class="primary" data-act="yes">Move to shared project</button></div>';
+  function askHtml(p, items) {
+    const n = items.length;
+    const noun = nounFor(items);
+    return `<b>“${esc(p.name)}” is shared</b><p class="warn" data-f="sharedwarn">Others in your organization may be able to see ${n === 1 ? `this ${noun}` : `these ${n} ${noun}s`} once ${n === 1 ? 'it’s' : 'they’re'} in it.</p>`
+      + `<div><button type="button" class="soft" data-act="back">Back</button><button type="button" class="primary" data-act="yes">${p.way === 'cowork' ? 'Add' : 'Move'} to shared project</button></div>`;
   }
 
   // Files these in a place the picker lists, or makes it first. A change before
   // this one may have made it by then, and a second one with the name is no use.
   function fileIn(p, items) {
     assert(p && !p.here, 'a move needs a place to go');
+    if (p.way === 'cowork') return projectJob(p, items);
     const chosen = p.way === 'sidebar' && p.id === null ? items.filter(sectionOf) : items;
     const made = () => placesFor(items).find(x => x.way === p.way && x.id !== null && x.name.toLowerCase() === p.name.toLowerCase())?.id;
     const create = {
@@ -2070,13 +2432,13 @@
   }
 
   function draw$1() {
-    const { items, q, at, ask } = open;
-    const places = open.shown = found(items, q);
+    const { items, projects, q, at, ask } = open;
+    const places = open.shown = found(items, q, projects);
     const ops = ui.picker.querySelector('.ops');
     const askBox = ui.picker.querySelector('.ask');
     for (const el of ui.picker.children) el.hidden = (el === askBox) !== !!ask;
     if (ask) {
-      askBox.innerHTML = askHtml(ask, items.length);
+      askBox.innerHTML = askHtml(ask, items);
       return void askBox.querySelector('[data-act=back]').focus();
     }
     const before = (p, i) => {
@@ -2084,7 +2446,8 @@
       if (!q) return p.head === last?.head ? '' : `<div class="oh">${p.head}</div>`;
       return p.make && last && !last.make ? '<hr>' : '';
     };
-    const notes = nounFor(items) === 'chat' ? noSections() && `Sections can’t be picked. ${noSections()}`
+    const notes = projects ? 'The project’s Claude gets access too, as when you add one in claude.ai.' + (S.projects.some(p => !p.archived) ? ' Other projects can’t hold artifacts: one shows there when a chat in the project was started with it.' : '')
+      : nounFor(items) === 'chat' ? noSections() && `Sections can’t be picked. ${noSections()}`
       : S.folders.some(f => f.shared) && 'Shared folders aren’t listed: moving something there shares it, which claude.ai asks about first.';
     ops.innerHTML = places.map((p, i) => before(p, i) + opHtml(p, i, { on: i === at, tagged: !!q })).join('')
       + (notes && !q ? `<p class="muted small">${esc(notes)}</p>` : '');
@@ -2186,7 +2549,7 @@
     if (!item()) return go(0); // it's gone from claude.ai meanwhile
     const n = p.items.length;
     const going = onTheWay();
-    const rows = p.items.map(current).map((c, i) => c && { c, i, o: p.out.get(c.uuid), going: going.get(c.uuid) }).filter(Boolean);
+    const rows = p.items.map(current).map((c, i) => c && { c, i, o: p.out.get(c.uuid), going: going.get(c.uuid)?.to }).filter(Boolean);
     for (const r of rows) r.failed = r.o?.kind === 'file' && !r.going && r.o.job.left.length > 0;
     const count = kind => rows.filter(r => r.o?.kind === kind && !r.failed).length;
     const failed = rows.filter(r => r.failed).length;
@@ -2240,7 +2603,7 @@
     if (p.ask) {
       if (askBox.dataset.id === p.ask.id) return;
       askBox.dataset.id = p.ask.id;
-      askBox.innerHTML = askHtml(p.ask, 1);
+      askBox.innerHTML = askHtml(p.ask, [item()]);
       return void askBox.querySelector('[data-act=back]').focus();
     }
     delete askBox.dataset.id;
@@ -2406,7 +2769,7 @@
   const TOOLBAR = {
     chat: ['move', 'archive', 'delete', 'pin', 'rename', 'export', 'pass', 'more'],
     thread: ['resolve', 'reopen', 'delete', 'pin', 'rename', 'export', 'more'],
-    artifact: ['move', 'duplicate', 'delete', 'pin', 'rename', 'pass', 'more'],
+    artifact: ['move', 'project', 'duplicate', 'delete', 'pin', 'rename', 'pass', 'more'],
   };
 
   // The choices for "not used in", as days and words.
@@ -2420,7 +2783,7 @@
   const REST_MS = 600; // how long the pointer has to rest in the list before its rows may move
   let touched = 0;      // when it last did something there
   let waiting = 0;      // the timer, while changes wait for that
-  const kept = new Map(); // what the rows say of changes that are over but not drawn yet, by id
+  const kept = new Map(); // the jobs that are over but whose rows aren't drawn again yet, by id
 
   function touchList() {
     touched = Date.now();
@@ -2430,7 +2793,7 @@
   // until the pointer rests, so that no row moves away under a click. Until
   // then the rows of the job that's over stay as they were.
   function renderLater(job = null) {
-    for (const c of job?.items || []) if (job.to) kept.set(c.uuid, job.to);
+    for (const c of job?.items || []) if (job.to) kept.set(c.uuid, job);
     clearTimeout(waiting);
     const wait = touched + REST_MS - Date.now();
     if (S.pass || wait <= 0) return renderAll();
@@ -2711,24 +3074,36 @@
     const section = sectionOf(c) && grouping() !== 'section' ? `<span class="sec" title="Section">${esc(sectionOf(c).name)}</span>` : '';
     const where = esc(placeText(c));
     const mover = (cls, label) => `<button type="button" class="${cls}" data-act="place" aria-haspopup="dialog" title="${where || 'Move to…'}" aria-label="${where ? `${where}. ` : ''}Move ${esc(t)} to…">${label}</button>`;
-    const place = !withPlace ? '' : movable(c) ? mover('cell place', `<span class="pl cut">${where}</span><span class="hint cut">Move to…</span>${icon('down')}`)
-      : `<span class="cell place" title="${where}"><span class="pl cut">${where}</span></span>`;
+    const place = !withPlace ? '' : movable(c) ? mover('cell pull place', `<span class="pl cut">${where}</span><span class="hint cut">Move to…</span>${icon('down')}`)
+      : `<span class="cell pull place" title="${where}"><span class="pl cut">${where}</span></span>`;
     const access = c.artifact && accessText(c);
     // Threads and other people's artifacts can't be moved, so they don't drag.
     return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}${c.unread ? ' unread' : ''}" data-id="${esc(c.uuid)}" tabindex="-1" draggable="${!c.thread && !c.owner}">`
       + (c.owner ? '<span class="tick" title="Only its owner can change it"></span>' : `<label class="tick"><input type="checkbox" data-pick="row" aria-label="Select ${esc(t)}"></label>`)
       + `<span class="mark">${c.unread ? icon('dot', 'Unread', 'dot') : isPinned(c) ? icon('star', 'Pinned', 'star') : ''}</span>`
       + `<span class="title"><span class="t" title="${esc(t)}">${esc(t)}</span>${section}</span>`
-      + (c.artifact ? `<span class="cell cut c-type">${esc(c.typeName)}</span>${place}<span class="cell cut c-proj">${projectsText(c)}</span>`
+      + (c.artifact ? `<span class="cell cut c-type">${esc(c.typeName)}</span>${place}${projectsHtml(c)}`
         + `<span class="cell cut c-open${c.audience === 'public' && !c.owner ? ' open-to-all' : ''}" title="${esc(access)}">${esc(access)}</span>` : place)
       + `<span class="cell cut date" title="${esc(fmtDate(date))}">${esc(fmtDay(date))}</span>`
       + `<span class="acts">${withPlace ? '' : mover('mv', 'Move to…')}<a class="btn open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">${icon('out')}</a>`
       + `<button type="button" data-act="rowmenu" aria-haspopup="menu" title="Actions" aria-label="Actions for ${esc(t)}">${icon('more')}</button></span></div>`;
   }
 
-  // The projects an artifact is in, as its row shows them.
-  function projectsText(a) {
-    return projectsOf(a).map(p => `<span title="${p.kind}">${esc(p.name)}</span>`).join(', ');
+  // The projects an artifact is in, as its row shows them. It's also the button to add it to others.
+  function projectsHtml(a) {
+    const projects = projectsOf(a);
+    const names = `<span class="pl cut">${projects.map(p => `<span title="${p.kind}">${esc(p.name)}</span>`).join(', ')}</span>`;
+    const all = esc(projects.map(p => p.name).join(', '));
+    if (!addable(a)) return `<span class="cell pull c-proj" title="${all}">${names}</span>`;
+    return `<button type="button" class="cell pull c-proj" data-act="project" aria-haspopup="dialog" title="${all || 'Add to project…'}" aria-label="${all ? `In ${all}. ` : ''}Add ${esc(title(a))} to a project…">`
+      + `${names}<span class="hint cut">Add to…</span>${icon('down')}</button>`;
+  }
+
+  // Shows them in a row that's drawn already.
+  function showProjects(cell, a) {
+    const focus = cell === focused();
+    cell.outerHTML = projectsHtml(a);
+    if (focus) ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .c-proj`).focus({ preventScroll: true });
   }
 
   // What depends on the selection: the ticks, and the line above the list.
@@ -2737,11 +3112,12 @@
     for (const row of ui.list.querySelectorAll('.row')) {
       const on = picked().has(row.dataset.id);
       row.classList.toggle('sel', on);
-      const to = going.get(row.dataset.id);
-      row.classList.toggle('going', !!to);
-      row.querySelector('.place, .mv')?.setAttribute('data-to', to || '');
+      const job = going.get(row.dataset.id);
+      row.classList.toggle('going', !!job);
+      for (const cell of row.querySelectorAll('[data-to]')) cell.removeAttribute('data-to');
+      if (job) row.querySelector(job.cell || '.place, .mv')?.setAttribute('data-to', job.to);
       const box = row.querySelector('[data-pick]');
-      if (box) Object.assign(box, { checked: on, disabled: !!to && !on });
+      if (box) Object.assign(box, { checked: on, disabled: !!job && !on });
     }
     const setBox = (box, ids) => {
       const on = ids.filter(id => picked().has(id)).length;
@@ -2775,7 +3151,7 @@
     ui.cols.innerHTML = columns().map(([name, cls]) => `<span${cls ? ` class="${cls}"` : ''}>${name}</span>`).join('');
 
     const items = pickedItems();
-    const acts = n ? TOOLBAR[kind].filter(act => !['move', 'pass'].includes(act) || items.every(movable)) : [];
+    const acts = n ? TOOLBAR[kind].filter(act => (act === 'project' ? items.every(addable) : !['move', 'pass'].includes(act) || items.every(movable))) : [];
     const off = {
       resolve: !items.some(resolvable), reopen: !items.some(isResolved), rename: n !== 1, pass: n < 2,
       pin: kind === 'thread' && !!S.sidebarError,
@@ -2840,6 +3216,7 @@
   //   doing   what it does, as "Moving 4 chats to “Garden”"
   //   items   what it changes
   //   to      what their rows say meanwhile, as "→ Garden"
+  //   cell    the selector of the cell that says it, if it isn't the one for where they are
   //   kind    what it changes about them: a later job of the kind can solve this one's problem
   //   keep    whether they stay selected
   //   of      the job it tries again, if it does that
@@ -2892,9 +3269,9 @@
     return idle;
   }
 
-  // What the rows of items on their way say, by id.
+  // The jobs that items are on their way in, by id. Their rows say so.
   function onTheWay() {
-    return new Map([running, ...queue].filter(Boolean).flatMap(job => job.items.map(c => [c.uuid, job.to])));
+    return new Map([running, ...queue].filter(Boolean).flatMap(job => job.items.map(c => [c.uuid, job])));
   }
 
   // Undoes the last change, or else the one a job made. One that's still on its
@@ -2916,6 +3293,7 @@
       items: change.items,
       kind: change.of?.kind,
       to: 'Undoing…',
+      cell: change.of?.cell,
       undoes: change,
       run: async progress => {
         const more = 'Undo one more';
@@ -3877,17 +4255,25 @@
   // agree. Threads and artifacts are read again at once, except for a change to
   // a single one that leaves nothing to `check`. `undo` makes the job that puts
   // back the items it gets, and `cant` says why there's none. With `keep` the
-  // items stay selected.
-  function changeJob(items, { doing, did, work, gone = false, holds = () => !gone, apply = gone ? drop$1 : () => {}, check = gone, undo = null, cant = '', note = '', keep = false }) {
+  // items stay selected. `first` runs before anything else, and `reread` reads
+  // what `holds` goes by where that isn't the items themselves. `where` ends what
+  // the line says while it runs, and `kind`, `to` and `cell` are as in line.js.
+  function changeJob(items, how) {
+    const {
+      doing, where = '', did, work, gone = false, holds = () => !gone, apply = gone ? drop$1 : () => {}, check = gone, undo = null, cant = '', note = '',
+      first = null, reread = null, kind = doing, to = `${doing}…`, cell = '', keep = false,
+    } = how;
     assert(items.length > 0, 'a change needs something to change');
     const noun = nounFor(items);
     return {
-      doing: `${doing} ${plural(items.length, noun)}`,
+      doing: `${doing} ${plural(items.length, noun)}${where}`,
       items,
-      kind: doing,
-      to: `${doing}…`,
+      kind,
+      to,
+      cell,
       keep,
       run: async progress => {
+        await first?.();
         const todo = items.map(current).filter(c => c && !holds(c));
         if (!todo.length) return { text: `There was nothing left to change. ${note}`.trim(), quiet: true };
         const run = await runSteps({ ui: progress, steps: todo, label: title, gap: WRITE_GAP_MS, work });
@@ -3895,7 +4281,7 @@
         for (const c of sent) apply(c);
         const checked = check || items.length > 1; // what one chat's title or mark says isn't worth reading the whole list for
         if (noun === 'chat') expect(doing, sent, c => !c || holds(c), gone ? 'still show in claude.ai’s list' : 'still show as before in claude.ai’s list', checked);
-        const fresh = noun !== 'chat' && checked && sent.length ? await readAgain(todo) : null;
+        const fresh = noun !== 'chat' && checked && sent.length ? await readAgain(todo, reread) : null;
         const done = fresh ? sent.filter(c => !fresh.has(c.uuid) || holds(fresh.get(c.uuid))) : sent;
         for (const c of todo) Object.assign(c, fresh?.get(c.uuid)); // a thread of a project that isn't open has no other copy
         return report({
@@ -3904,7 +4290,7 @@
             ...run.failed.map(f => ({ item: f.step, error: f.error })),
             ...sent.filter(c => !done.includes(c)).map(item => ({ item, error: new Error(`It still shows ${gone ? '' : 'as before '}in claude.ai’s list.`) })),
           ],
-          again: left => changeJob(left, { doing, did, work, gone, holds, apply, check, undo, cant, keep }),
+          again: left => changeJob(left, { ...how, note: '' }),
           undo: undo ? { job: () => undo(done) } : cant ? { cant } : null,
         });
       },
@@ -4141,124 +4527,6 @@
     const trash = await api.trash(org);
     if (typeof trash?.enabled !== 'boolean' || (trash.enabled && !Number.isInteger(trash.days))) throw new ApiError(200, 'The Trash settings came back in an unexpected shape.');
     return { on: trash.enabled, days: trash.days };
-  }
-
-  // Creating, renaming, archiving and deleting Cowork projects.
-
-
-  async function newChannel() {
-    const name = await showDialog({
-      title: 'New Cowork project',
-      html: '<input class="full" data-f="name" maxlength="200" placeholder="Project name" autofocus aria-label="Project name"><p class="muted">Private: only you can see it.</p>',
-      confirmLabel: 'Create',
-      wire: (d, ok) => {
-        const input = d.querySelector('[data-f=name]');
-        const check = () => { ok.disabled = !input.value.trim(); };
-        input.addEventListener('input', check);
-        check();
-        return () => input.value.trim();
-      },
-    });
-    if (!name) return;
-    await begin();
-    const res = await api.createChannel(S.org, name);
-    noUndo('A new Cowork project isn’t undone from here. Delete it instead.');
-    if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
-    S.channels.push(normalizeChannel(res.channel));
-    noteThreads(res.channel.id, []);
-    S.fileArtifacts.set(res.channel.id, new Set());
-    renderSide();
-  }
-
-  async function renameChannel(ch) {
-    assert(ch?.owned, 'rename needs a Cowork project the person owns');
-    const name = await askName('Rename Cowork project', ch.name);
-    if (!name || name === ch.name) return;
-    await begin();
-    await api.renameChannel(S.org, ch.id, name);
-    noUndo('A Cowork project’s new name isn’t undone from here. Rename it again instead.');
-    ch.name = name;
-    renderAll();
-  }
-
-  async function archiveChannel(ch) {
-    assert(ch?.owned, 'archive needs a Cowork project the person owns');
-    if (!ch.archived) {
-      const ok = await showDialog({
-        title: `Archive “${ch.name}”?`,
-        html: '<p>Its threads are kept. It takes no new messages or imports until you restore it.</p>'
-          + (ch.shared ? '<p class="warn">This Cowork project has other members. It is archived for them too.</p>' : ''),
-        confirmLabel: 'Archive',
-      });
-      if (!ok) return;
-    }
-    await begin();
-    await (ch.archived ? api.restoreChannel(S.org, ch.id) : api.archiveChannel(S.org, ch.id));
-    noUndo(`${ch.archived ? 'Restoring' : 'Archiving'} a Cowork project isn’t undone from here. Use its menu instead.`);
-    ch.archived = !ch.archived;
-    renderAll();
-  }
-
-  // claude.ai deletes a Cowork project together with its threads. So the
-  // threads are read before asking, and again right before the delete, which
-  // goes ahead only if every thread is one the person was shown (and, with
-  // backup on, one that is in the backup).
-  async function deleteChannel(ch) {
-    assert(ch?.owned, 'delete needs a Cowork project the person owns');
-    await begin();
-    const threads = await fetchThreads(S.org, ch.id);
-    const n = threads.length;
-    const choice = await showDialog({
-      title: `Delete Cowork project “${ch.name}”?`,
-      html: `<p>claude.ai deletes everything in it: its threads, its own chat with Claude, its files, instructions and memory. This can't be undone.${ch.archived ? '' : ' To keep it out of the way instead, archive it.'}</p>`
-        + (ch.shared ? '<p class="warn" data-f="sharedwarn">This Cowork project has other members. Deleting it deletes it for everyone.</p>' : '')
-        + (n ? `<p>It has ${plural(n, 'thread')}:</p>${titleList(threads)}
-        <label class="check"><input type="checkbox" data-f="backup" checked> Download a backup of the threads' messages first (Markdown and JSON). If any thread can't be backed up, nothing is deleted. The project's own chat, files, instructions and memory aren't in the backup.</label>`
-          : '<p>It has no threads.</p>'),
-      confirmLabel: n ? `Delete project and ${plural(n, 'thread')}` : 'Delete project',
-      danger: true,
-      wire: d => () => ({ backup: !!d.querySelector('[data-f=backup]')?.checked }),
-    });
-    if (!choice) return;
-    await begin();
-    const notes = [];
-    if (choice.backup) {
-      const backup = await fetchConversations(threads, `Backing up ${plural(n, 'thread')}`);
-      if (backup.cancelled || backup.stopReason || backup.failed.length) {
-        const why = backup.failed.length ? `, because ${plural(backup.failed.length, 'thread')} couldn't be backed up` : '';
-        await backup.ui.finish(summaryHtml([`The Cowork project wasn't deleted${why}. Nothing was deleted.`], backup));
-        return;
-      }
-      download(buildZip(backup.ok, 'both'), `claude-threads-backup-${fileStamp()}.zip`);
-      notes.push(`Backup of ${plural(n, 'thread')} downloaded.`);
-    }
-    const agreed = new Map(threads.map(t => [t.uuid, t.updated_at]));
-    let blocked = [];
-    const run = await runSteps({
-      title: `Deleting ${ch.name}`,
-      steps: [ch],
-      label: x => x.name,
-      work: async () => {
-        try {
-          const now = await fetchThreads(S.org, ch.id);
-          blocked = now.filter(t => agreed.get(t.uuid) !== t.updated_at);
-          if (blocked.length) throw new Error(`${plural(blocked.length, 'thread')} changed since you confirmed, so it wasn't deleted.`);
-          await api.deleteChannel(S.org, ch.id);
-        } catch (e) {
-          if (!isGone(e)) throw e; // already gone counts as deleted
-        }
-        noUndo('A deleted Cowork project can’t be brought back.');
-      },
-    });
-    run.ui.note('Checking the result with claude.ai…');
-    S.channels = await fetchChannels(S.org);
-    const gone = !S.channels.some(x => x.id === ch.id);
-    if (gone && S.view === ch.id) openView('all');
-    renderAll();
-    notes.unshift(!run.ok.length ? "The Cowork project wasn't deleted."
-      : gone ? `Cowork project “${esc(ch.name)}” deleted.`
-      : `claude.ai accepted the delete, but “${esc(ch.name)}” is still in its project list.`);
-    await run.ui.finish(summaryHtml(notes, run, 'New or changed threads:', blocked));
   }
 
   // Starting an action.
@@ -4848,6 +5116,7 @@
     const one = artifacts.length === 1;
     if (artifacts[0].owner) return [{ head: title(artifacts[0]) }, { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) }];
     const inFolder = artifacts.filter(a => a.folder);
+    const inProjects = placesFor(artifacts, true).filter(p => p.out);
     const hidden = artifacts.filter(a => !S.visible.includes(a.uuid)).length;
     return [
       { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
@@ -4855,6 +5124,9 @@
       S.folders && { label: 'Move to…', run: (at, row) => openPicker(at, artifacts, row) },
       S.folders && !one && { label: 'Go through one by one', run: () => startPass(artifacts, true) },
       inFolder.length && { label: 'Remove from folder', run: () => takeOut('folder', inFolder, artifacts) },
+      addable(artifacts[0]) && { label: 'Add to project…', run: (at, row) => openPicker(at, artifacts, row, true) },
+      inProjects.length === 1 && { label: `Remove from “${inProjects[0].name}”`, run: () => later(fileIn(inProjects[0], artifacts), artifacts) },
+      inProjects.length > 1 && { label: 'Remove from project…', run: (at, row) => openPicker(at, artifacts, row, true) },
       { label: 'Rename…', run: () => renameOne(artifacts[0]), disabled: !one },
       { label: pinLabel(artifacts), run: () => pinItems(artifacts) },
       { label: 'Duplicate', run: () => duplicateArtifacts(artifacts) },
@@ -4973,6 +5245,7 @@
           <button type="button" class="link" id="foldall"></button>
           <button type="button" class="link" id="placeacts" aria-haspopup="menu"></button>
           <button type="button" class="verb primary" data-act="move" aria-haspopup="dialog">Move to… <kbd>M</kbd></button>
+          <button type="button" class="verb fold2" data-act="project" aria-haspopup="dialog">Add to project…</button>
           <button type="button" class="verb" data-act="resolve">Resolve</button>
           <button type="button" class="verb" data-act="reopen">Reopen</button>
           <button type="button" class="verb" data-act="archive"></button>
@@ -5046,6 +5319,7 @@
       if (!btn) return;
       if (btn.dataset.act === 'more') openSelectionMenu(btn);
       else if (btn.dataset.act === 'move') openPicker(btn.getBoundingClientRect(), pickedItems());
+      else if (btn.dataset.act === 'project') openPicker(btn.getBoundingClientRect(), pickedItems(), null, true);
       else if (btn.dataset.act === 'pass') startPass(pickedItems(), true);
       else action(btn.dataset.act);
     });
@@ -5200,7 +5474,7 @@
     const btn = e.target.closest('[data-act]');
     if (btn && S.held) return;
     if (btn?.dataset.act === 'rowmenu') return openMenuAt(btn, itemMenu(gestureChats(id)), row);
-    if (btn) return openPicker(btn.getBoundingClientRect(), gestureChats(id), id);
+    if (btn) return openPicker(btn.getBoundingClientRect(), gestureChats(id), id, btn.dataset.act === 'project');
     if (itemById(id).owner) return openPreview(id);
     if (e.ctrlKey || e.metaKey) return toggle(row, !picked().has(id), false);
     if (e.shiftKey) return toggle(row, true, true);
@@ -5420,22 +5694,22 @@ select option { background: var(--pop); }
 .unread .t { font-weight: 650; }
 .sec { color: var(--muted); font-size: 12px; margin-left: auto; white-space: nowrap; flex: none; }
 .cell { font-size: 13px; color: var(--muted); padding-left: 9px; }
-.cell.place { color: var(--ink); }
+.cell.pull { color: var(--ink); }
 .cell.open-to-all { color: var(--warn-ink); font-weight: 600; }
-/* Where a row's item is, which is also the button to move it. */
-span.place { display: flex; min-width: 0; }
-button.place { justify-content: space-between; width: 100%; padding: 0 9px; min-width: 0; font-weight: 400; }
-.place .i { opacity: 0; width: 13px; color: var(--muted); }
-.place :is(.hint, .pl:empty) { display: none; }
-.place .hint { color: var(--muted); }
-.row:is(:hover, :focus-within) button.place { background: var(--pop); box-shadow: inset 0 0 0 1px var(--edge); }
-.row:is(:hover, :focus-within) .place .i { opacity: 1; }
+/* Where a row's item is, which is also the button to move it. An artifact has one for its projects too. */
+span.pull { display: flex; min-width: 0; }
+button.pull { justify-content: space-between; width: 100%; padding: 0 9px; min-width: 0; font-weight: 400; }
+.pull .i { opacity: 0; width: 13px; color: var(--muted); }
+.pull :is(.hint, .pl:empty) { display: none; }
+.pull .hint { color: var(--muted); }
+.row:is(:hover, :focus-within) button.pull { background: var(--pop); box-shadow: inset 0 0 0 1px var(--edge); }
+.row:is(:hover, :focus-within) .pull .i { opacity: 1; }
 .row:is(:hover, :focus-within) .pl:empty + .hint { display: inline; }
 .row.going { color: var(--muted); }
 .row.going > :is(.tick, .mark, .acts) { opacity: .45; }
-.row.going button.place { background: none; box-shadow: none; }
-.row.going .place > * { display: none; }
-.row.going .place::before { content: attr(data-to); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row.going button.pull { background: none; box-shadow: none; }
+.pull[data-to] > * { display: none; }
+.pull[data-to]::before { content: attr(data-to); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acts { display: flex; justify-content: flex-end; padding-right: 10px; }
 .acts :is(button, a) { padding: 0 6px; }
 .acts :is(a, .mv) { visibility: hidden; }
@@ -5564,32 +5838,32 @@ aside:has(> #preview[hidden]) { display: none; }
   .c-type { display: none; }
 }
 @container (max-width: 1030px) {
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 150px 128px 96px 80px; }
-  .c-proj { display: none; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 140px 160px 96px 80px; }
+  .c-open { display: none; }
 }
 @container (max-width: 900px) {
-  :is(.selbar, #list) { --cols: 190px 84px 76px; }
-  [data-list=plain] > :is(.selbar, #list) { --cols: 84px 150px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 118px 84px 76px; }
+  :is(.selbar, #list) { --cols: 182px 92px 76px; }
+  [data-list=plain] > :is(.selbar, #list) { --cols: 92px 150px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 122px 126px 92px 76px; }
   .fold1 { display: none; }
 }
 @container (max-width: 700px) {
-  :is(.selbar, #list) { --cols: 150px 76px 44px; }
-  [data-list=plain] > :is(.selbar, #list) { --cols: 76px 120px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 76px 44px; }
-  .sec, .c-open, .fold2, .acts a { display: none; }
+  :is(.selbar, #list) { --cols: 136px 92px 44px; }
+  [data-list=plain] > :is(.selbar, #list) { --cols: 92px 120px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 118px 92px 44px; }
+  .sec, :is(.row, .cols) .c-proj, .fold2, .acts a { display: none; }
 }
 @container (max-width: 560px) {
   .tools { flex-wrap: wrap; gap: 4px 2px; padding: 8px 8px 4px; }
   .find { flex: 1 0 100%; }
-  :is(.selbar, #list) { --cols: 120px 72px 36px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 110px 72px 36px; }
+  :is(.selbar, #list) { --cols: 106px 92px 36px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 100px 92px 36px; }
   .cols, .fold3, .selbar kbd, .lnum, .lrow kbd { display: none; }
 }
 @container (max-width: 700px) { [data-list=pass] > #list { --cols: 160px; } }
 /* No room for where things are: the title matters more, and a row's menu still moves it. */
 @container (max-width: 430px) {
-  :is([data-list=chat], [data-list=thread], [data-list=artifact]) > :is(.selbar, #list) { --cols: 72px 36px; }
+  :is([data-list=chat], [data-list=thread], [data-list=artifact]) > :is(.selbar, #list) { --cols: 92px 36px; }
   .row .place, .all, .selbar [data-act=archive] { display: none; }
   .selbar button { padding: 0 6px; }
 }
