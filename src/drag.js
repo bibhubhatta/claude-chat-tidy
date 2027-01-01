@@ -10,6 +10,7 @@ import {
 import { begin } from './actions.js';
 import { gestureChats } from './app.js';
 import { showDialog, titleList } from './dialogs.js';
+import { renderSide } from './list.js';
 import { runMove } from './move.js';
 
 export function onDragStart(e) {
@@ -24,11 +25,17 @@ export function onDragStart(e) {
   e.dataTransfer.setDragImage(ui.ghost, 14, 14);
   const ids = new Set(S.drag);
   for (const r of ui.list.querySelectorAll('.row')) r.classList.toggle('dragging', ids.has(r.dataset.id));
+  // The sidebar says what a drop there does, and fades the entries that take none.
+  ui.app.classList.add('dragging');
+  for (const nav of ui.side.querySelectorAll('.nav')) nav.classList.toggle('no', !dropOn(nav.dataset.view));
+  for (const head of ui.side.querySelectorAll('[data-dragged]')) head.textContent = head.dataset.dragged;
 }
 
 export function endDrag() {
+  if (!S.drag) return;
   S.drag = null;
-  markDrop(null);
+  ui.app.classList.remove('dragging');
+  renderSide();
   for (const r of ui.list.querySelectorAll('.row.dragging')) r.classList.remove('dragging');
 }
 
@@ -36,31 +43,44 @@ export function endDrag() {
 // No project, or a project the move picker offers (one that isn't archived),
 // or a section, as long as not every dragged chat is already there; or a
 // Cowork project that isn't archived, which starts an import. For artifacts,
-// a folder they can go to and aren't all in.
+// No folder, or a folder they can go to and aren't all in.
 export function dropTarget(e) {
   if (!S.drag || S.busy) return null;
   const nav = e.target.closest('.nav[data-view]');
-  if (!nav) return null;
-  const view = nav.dataset.view;
+  const drop = nav && dropOn(nav.dataset.view);
+  return drop ? { nav, ...drop } : null;
+}
+
+// What dropping what's being dragged on a sidebar entry does, or null for nothing.
+function dropOn(view) {
   if (viewsArtifacts()) {
     const artifacts = S.drag.map(itemById).filter(Boolean);
-    const folder = openFolders().find(f => folderView(f) === view);
-    return folder && artifacts.some(a => a.folder !== folder.id) ? { nav, folder, artifacts } : null;
+    const folder = view === 'artifacts:none' ? null : openFolders().find(f => folderView(f) === view);
+    return folder !== undefined && artifacts.some(a => a.folder !== (folder?.id ?? null)) ? { folder, artifacts } : null;
   }
   const chats = S.drag.map(chatById).filter(Boolean);
   const ch = S.channels.find(x => x.id === view);
-  if (ch) return closed(ch) || !chats.length ? null : { nav, channelId: ch.id, chats };
+  if (ch) return closed(ch) || !chats.length ? null : { channelId: ch.id, chats };
   const section = sectionById(view);
-  if (section) return chats.some(c => sectionOf(c) !== section) ? { nav, section, chats } : null;
+  if (section) return chats.some(c => sectionOf(c) !== section) ? { section, chats } : null;
   const targetId = view === 'none' ? null : S.projects.find(p => p.uuid === view && !p.archived)?.uuid;
   if (targetId === undefined) return null; // All chats, Pinned, an archived project
   if (!chats.some(c => (c.project_uuid || null) !== targetId)) return null;
-  return { nav, targetId, chats };
+  return { targetId, chats };
 }
 
+// Marks the entry under the drag, and has it say how many land there.
 export function markDrop(nav) {
-  for (const n of ui.side.querySelectorAll('.nav.drop')) if (n !== nav) n.classList.remove('drop');
-  nav?.classList.add('drop');
+  for (const n of ui.side.querySelectorAll('.nav.drop')) {
+    if (n === nav) return;
+    n.classList.remove('drop');
+    n.querySelector('.nc').textContent = n.dataset.count;
+  }
+  if (!nav) return;
+  const count = nav.querySelector('.nc');
+  nav.dataset.count = count.textContent;
+  nav.classList.add('drop');
+  count.textContent = S.channels.some(ch => ch.id === nav.dataset.view) ? `Import ${S.drag.length}…` : `Move ${S.drag.length} here`;
 }
 
 // A drop is the confirmation, except into a shared project, where people

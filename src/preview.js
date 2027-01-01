@@ -2,10 +2,10 @@
 
 import { PREVIEW_CHARS, PREVIEW_MESSAGES } from './constants.js';
 import { S, ui } from './state.js';
-import { assert, clip, esc, fmtDate, fmtStamp } from './util.js';
+import { icon } from './icons.js';
+import { assert, clip, esc, fmtDay, fmtStamp } from './util.js';
 import {
-  audienceName, channelName, folderOf, itemById, itemPath, projectName, projectsOf, sectionOf, speaker,
-  threadStatus, title,
+  channelName, folderOf, itemById, itemPath, openTo, projectName, projectsOf, sectionOf, speaker, threadStatus, title,
 } from './lookup.js';
 import { api, fetchThread, threadAsChat } from './api.js';
 import { currentBranch, messageMarkdown } from './export.js';
@@ -18,52 +18,55 @@ export async function openPreview(id) {
   for (const row of ui.list.querySelectorAll('.row')) row.classList.toggle('cur', row.dataset.id === id);
   ui.preview.hidden = false;
   if (c.artifact) return showArtifact(c);
-  ui.preview.innerHTML = previewHead(c) + '<p class="muted">Loading…</p>';
+  show(c, '<p class="muted">Loading…</p>');
   try {
     const conv = c.thread ? threadAsChat(await fetchThread(c), c) : await api.chat(S.org, id);
     if (seq !== S.previewSeq) return;
     const msgs = currentBranch(conv);
-    ui.preview.innerHTML = previewHead(c, msgs.length)
-      + msgs.slice(0, PREVIEW_MESSAGES).map(m => `<div class="msg ${m.sender === 'human' ? 'you' : 'claude'}">`
+    show(c, msgs.slice(0, PREVIEW_MESSAGES).map(m => `<div class="msg ${m.sender === 'human' ? 'you' : 'claude'}">`
         + `<div class="who">${speaker(m)}${m.created_at ? ' · ' + esc(fmtStamp(m.created_at)) : ''}</div>`
         + `<div class="txt">${esc(clip(messageMarkdown(m), PREVIEW_CHARS)) || '<span class="muted">(empty)</span>'}</div></div>`).join('')
-      + (msgs.length > PREVIEW_MESSAGES ? `<p class="muted">${msgs.length - PREVIEW_MESSAGES} more messages. Open the ${c.thread ? 'thread' : 'chat'} to read them.</p>` : '');
+      + (msgs.length > PREVIEW_MESSAGES ? `<p class="muted">${msgs.length - PREVIEW_MESSAGES} more messages. Open the ${c.thread ? 'thread' : 'chat'} to read them.</p>` : ''), msgs.length);
   } catch (e) {
     if (seq !== S.previewSeq) return;
-    ui.preview.innerHTML = previewHead(c) + `<p class="err">${esc(e.message)}</p>`;
+    show(c, `<p class="err">${esc(e.message)}</p>`);
   }
 }
 
 // claude.ai keeps a picture of each artifact. The artifact itself runs on a
 // site of its own that this page can't read.
 function showArtifact(a) {
-  ui.preview.innerHTML = previewHead(a)
-    + (a.description ? `<p>${esc(a.description)}</p>` : '')
-    + (a.picture ? `<img class="picture" src="${esc(a.picture)}" alt="" referrerpolicy="no-referrer">` : '<p class="muted">claude.ai has no picture of it yet.</p>');
+  show(a, (a.description ? `<p>${esc(a.description)}</p>` : '')
+    + (a.picture ? `<img class="picture" src="${esc(a.picture)}" alt="" referrerpolicy="no-referrer">` : '<p class="muted">claude.ai has no picture of it yet.</p>'));
   ui.preview.querySelector('.picture')?.addEventListener('error', e => e.target.remove()); // its address expires
 }
 
-function previewHead(c, count) {
-  return `<div class="phead"><h2>${esc(title(c))}</h2><div class="pbtns">`
-    + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ↗</a>`
+function show(c, body, count) {
+  ui.preview.innerHTML = `<div class="phead"><div class="pbtns"><span class="muted small">${esc(c.artifact ? c.typeName : c.thread ? 'Thread' : 'Chat')}</span><span class="grow"></span>`
+    + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ${icon('out')}</a>`
     + (c.owner ? '' : '<button type="button" data-act="rename-preview">Rename</button>')
-    + `<button type="button" data-act="close-preview" aria-label="Close preview">✕</button></div></div>`
-    + `<p class="muted pmeta">${esc(previewMeta(c, count))}</p>`;
+    + `<button type="button" data-act="close-preview" aria-label="Close preview" title="Close (Esc)">${icon('close')}</button></div>`
+    + `<h2>${esc(title(c))}</h2><dl class="facts">${factsHtml(c, count)}</dl></div><div class="pbody">${body}</div>`;
 }
 
-export function previewMeta(c, count) {
+// Where the item is, who can open it, and its dates.
+export function factsHtml(c, count) {
+  const projects = kind => projectsOf(c).filter(p => p.kind === kind).map(p => p.name).join(', ');
+  const facts = c.thread ? [['In', channelName(c)], ['Status', threadStatus(c)]]
+    : c.artifact ? [
+      ['Folder', c.owner ? '' : folderOf(c)?.path || 'None'],
+      ['Project', projects('Project')],
+      ['Cowork', projects('Cowork project')],
+      ['From', c.owner && (c.owner.name || 'Someone else')],
+      ['Can open it', openTo(c) || (c.owner ? '' : 'Only you')],
+    ]
+    : [['Project', c.project_uuid ? projectName(c) : 'None'], ['Section', sectionOf(c)?.name]];
   return [
-    c.artifact ? c.typeName : c.thread ? `Cowork project: ${channelName(c)}` : c.project_uuid ? `Project: ${projectName(c)}` : 'No project',
-    c.artifact ? audienceName(c) || 'Private' : '',
-    c.owner ? `Shared by ${c.owner.name || 'someone else'}` : '',
-    ...(c.artifact ? projectsOf(c).map(p => `${p.kind}: ${p.name}`) : []),
-    c.artifact && folderOf(c) ? `Folder: ${folderOf(c).path}` : '',
-    c.thread ? threadStatus(c) : '',
-    sectionOf(c) ? `Section: ${sectionOf(c).name}` : '',
-    `${c.artifact ? 'Created' : 'Started'} ${fmtDate(c.created_at)}`,
-    `Last used ${fmtDate(c.updated_at)}`,
-    count === undefined ? '' : `${count} message${count === 1 ? '' : 's'}`,
-  ].filter(Boolean).join(' · ');
+    ...facts,
+    ['Last used', fmtDay(c.updated_at)],
+    [c.artifact ? 'Created' : 'Started', fmtDay(c.created_at)],
+    ['Messages', count],
+  ].filter(([, value]) => value || value === 0).map(([name, value]) => `<dt>${name}</dt><dd>${esc(value)}</dd>`).join('');
 }
 
 export function closePreview() {

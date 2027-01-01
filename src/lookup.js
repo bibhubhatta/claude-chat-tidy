@@ -120,6 +120,23 @@ export function noFolderDelete(f) {
     : f.can.has('delete') && f.can.has('delete_keeps') ? '' : NOT_ALLOWED;
 }
 
+// What a list says about who can open an artifact, or who it's from when it's someone else's.
+export function accessText(a) {
+  return a.owner ? `From ${a.owner.name || 'someone else'}` : openTo(a);
+}
+
+// Who can open an artifact, or '' when only its owner can.
+export function openTo(a) {
+  if (a.audience === 'owner') return folderOf(a)?.shared ? 'Its folder’s people' : '';
+  return { public: 'Anyone', org: 'Organization', users: 'Specific people' }[a.audience] || 'Shared';
+}
+
+// Where an item is, as its row shows it: a chat's project or an artifact's
+// folder. A thread can't be moved, so its row has its status there.
+export function placeText(c) {
+  return c.thread ? threadStatus(c) : c.artifact ? folderOf(c)?.path || '' : c.project_uuid ? projectName(c) : '';
+}
+
 // Who can open an artifact, or '' when only its owner can.
 export function audienceName(a) {
   return a.audience === 'owner' ? '' : a.audience === 'public' ? 'Public' : 'Shared';
@@ -192,6 +209,11 @@ export function title(c) {
 
 export function projectName(c) {
   return S.projects.find(p => p.uuid === c.project_uuid)?.name || c.project_name || 'Unknown project';
+}
+
+// The project open in the sidebar, if one is.
+export function viewProject() {
+  return S.projects.find(p => p.uuid === S.view);
 }
 
 // The Cowork project open in the sidebar, if one is.

@@ -6,7 +6,7 @@ import { allPinned, audienceName, isPinned, itemById, noFolderDelete, title, typ
 import { api, ApiError, fetchFolders } from './api.js';
 import { begin } from './actions.js';
 import { changeEach } from './bulk.js';
-import { askName, showDialog, titleList } from './dialogs.js';
+import { askName, forGood, leavingHtml, showDialog } from './dialogs.js';
 import { renderAll, renderSide } from './list.js';
 import { openView, readArtifacts } from './load.js';
 import { openPreview } from './preview.js';
@@ -139,9 +139,9 @@ export async function deleteArtifacts(artifacts) {
     title: `Delete ${plural(n, 'artifact')}?`,
     html: (trash.on
       ? `<p>claude.ai moves ${it} to its Trash and deletes ${it} for good after ${esc(plural(trash.days, 'day'))}. Until then you can restore ${it} from Trash in claude.ai.</p>`
-      : `<p>Deleted artifacts can't be recovered from claude.ai, and the organizer can't back them up. To keep a copy, open the artifact in claude.ai and save a copy first.</p>`)
+      : forGood('The organizer can’t back artifacts up. To keep a copy, open the artifact in claude.ai and save a copy first.'))
       + (shared ? `<p class="warn" data-f="sharedwarn">${shared === n ? (n === 1 ? 'This artifact is' : 'These artifacts are') : `${shared} of these artifacts ${shared === 1 ? 'is' : 'are'}`} shared. Links to ${shared === 1 ? 'it' : 'them'} stop working for everyone.</p>` : '')
-      + titleList(artifacts),
+      + leavingHtml(artifacts),
     confirmLabel: trash.on ? `Move ${plural(n, 'artifact')} to Trash` : `Delete ${plural(n, 'artifact')}`,
     danger: true,
   });

@@ -9,7 +9,7 @@ import {
 import { api, changeSettings, fetchThreads, fileInState } from './api.js';
 import { begin } from './actions.js';
 import { deleteArtifacts, pinArtifacts } from './artifacts.js';
-import { askName, showDialog, titleList } from './dialogs.js';
+import { askName, forGood, leavingHtml, onlyShown, onScreen, showDialog } from './dialogs.js';
 import { buildZip, download } from './export.js';
 import { renderAll, renderList, renderSelection } from './list.js';
 import { loadChats, loadSidebar, readArtifacts, showThreads } from './load.js';
@@ -122,13 +122,17 @@ export async function resolveThreads(threads, resolved) {
 
 // The organizer doesn't list archived chats, so the dialog says where to find them.
 export async function archiveChats(chats) {
-  const ok = await showDialog({
+  const part = onlyShown('Archive', chats);
+  const chosen = await showDialog({
     title: `Archive ${plural(chats.length, 'chat')}?`,
-    html: `<p>${chats.length === 1 ? 'It leaves' : 'They leave'} your chat list and ${chats.length === 1 ? 'isn’t' : 'aren’t'} deleted. To bring one back, open <b>Your library</b> in claude.ai and change <b>Active</b> to <b>Archived</b>.</p>${titleList(chats)}`,
-    confirmLabel: `Archive ${plural(chats.length, 'chat')}`,
+    html: leavingHtml(chats)
+      + `<p class="muted">${chats.length === 1 ? 'It leaves' : 'They leave'} your chat list and ${chats.length === 1 ? 'isn’t' : 'aren’t'} deleted. To bring one back, open <b>Your library</b> in claude.ai and change <b>Active</b> to <b>Archived</b>.</p>`,
+    confirmLabel: `Archive ${part ? 'all ' : ''}${plural(chats.length, 'chat')}`,
+    alt: part,
+    wire: () => byAlt => (byAlt ? onScreen(chats) : chats),
   });
-  if (!ok) return;
-  await changeEach(chats, {
+  if (!chosen) return;
+  await changeEach(chosen, {
     doing: 'Archiving',
     did: 'archived',
     work: c => api.archive(S.org, c.uuid),
@@ -192,18 +196,20 @@ async function deleteChats(chats) {
   const noun = nounFor(chats);
   const ch = noun === 'thread' ? S.channels.find(x => x.id === chats[0].channel) : null;
   const working = chats.filter(c => c.status === 'working').length;
+  const part = onlyShown('Delete', chats);
   const choice = await showDialog({
     title: `Delete ${plural(chats.length, noun)}?`,
-    html: `<p>Deleted ${noun}s can't be recovered from claude.ai.</p>`
+    html: forGood(`claude.ai can’t recover deleted ${noun}s.`)
       + (ch?.shared ? '<p class="warn" data-f="sharedwarn">This Cowork project has other members. Deleting a thread deletes it for everyone.</p>' : '')
       + (working ? `<p class="warn">Claude is still working in ${plural(working, 'thread')}.</p>` : '')
-      + `${titleList(chats)}
-      <label class="check"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON${ch ? ' of the messages, not of attached files' : ''}). ${ch ? 'Threads' : 'Chats'} that can't be backed up aren't deleted.</label>`,
-    confirmLabel: `Delete ${plural(chats.length, noun)}`,
+      + leavingHtml(chats) + `<label class="check"><input type="checkbox" data-f="backup" checked> Download a backup first (Markdown and JSON${ch ? ' of the messages, not of attached files' : ''}). ${ch ? 'Threads' : 'Chats'} that can't be backed up aren't deleted.</label>`,
+    confirmLabel: `Delete ${part ? 'all ' : ''}${plural(chats.length, noun)}`,
+    alt: part,
     danger: true,
-    wire: d => () => ({ backup: d.querySelector('[data-f=backup]').checked }),
+    wire: d => byAlt => ({ backup: d.querySelector('[data-f=backup]').checked, only: byAlt ? onScreen(chats) : chats }),
   });
   if (!choice) return;
+  chats = choice.only;
   begin();
   let toDelete = chats;
   const notes = [];

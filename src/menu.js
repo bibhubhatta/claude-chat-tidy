@@ -4,7 +4,7 @@ import { NO_SHARED_CONVERT, NOT_ALLOWED, OWNER_ONLY } from './constants.js';
 import { S, ui } from './state.js';
 import { assert, esc, plural } from './util.js';
 import {
-  channelPath, convertible, folderPath, isResolved, itemPath, markLabel, noFolderDelete, noSections, nounFor,
+  channelPath, convertible, folderPath, folderView, isResolved, itemPath, markLabel, noFolderDelete, noSections, nounFor,
   openChannels, pickedItems, pinLabel, resolvable, sectionOf, title,
 } from './lookup.js';
 import { deleteFolder, duplicateArtifacts, renameFolder } from './artifacts.js';
@@ -16,20 +16,31 @@ import { fileArtifacts, fileChats, moveChats, moveToFolder, moveToSection, unpro
 import { refocus } from './preview.js';
 import { deleteProject } from './projects.js';
 
-// The toolbar buttons for each kind of item the list shows.
-export const TOOLBAR = {
-  chat: ['move', 'unproject', 'import', 'rename', 'pin', 'export', 'more', 'archive', 'delete', 'clear'],
-  thread: ['rename', 'pin', 'resolve', 'reopen', 'export', 'more', 'delete', 'clear'],
-  artifact: ['folder', 'rename', 'pin', 'duplicate', 'more', 'delete', 'clear'],
-};
-
 export let menuRuns = []; // what each item of the open context menu does
 let menuMark = null; // the row or sidebar entry the open context menu is for
 
 // The toolbar's More button: everything the selection's own menu offers.
 export function openSelectionMenu(btn) {
+  openMenuAt(btn, itemMenu(pickedItems()), btn);
+}
+
+// The menu of a project, Cowork project or folder, under the button for it.
+export function openPlaceMenu(view, btn) {
+  const nav = btn.previousElementSibling;
+  openMenuAt(btn, placeMenu(view), nav?.matches('.nav') ? nav : btn);
+}
+
+// The menu for a sidebar entry, or null for one that has none.
+export function placeMenu(view) {
+  const p = S.projects.find(x => x.uuid === view);
+  const ch = S.channels.find(x => x.id === view);
+  const f = S.folders?.find(x => folderView(x) === view);
+  return p ? projectMenu(p) : ch ? channelMenu(ch) : f ? folderMenu(f) : null;
+}
+
+export function openMenuAt(btn, items, mark) {
   const { left, bottom } = btn.getBoundingClientRect();
-  openMenu(left, bottom + 4, itemMenu(pickedItems()), btn);
+  openMenu(left, bottom + 4, items, mark);
 }
 
 export function itemMenu(items) {
@@ -63,7 +74,7 @@ function chatMenu(chats) {
   ];
 }
 
-export function projectMenu(p) {
+function projectMenu(p) {
   return [
     { head: p.name },
     { label: 'Open in claude.ai ↗', href: `/project/${p.uuid}` },
@@ -74,7 +85,7 @@ export function projectMenu(p) {
   ];
 }
 
-export function channelMenu(ch) {
+function channelMenu(ch) {
   const owner = { disabled: !ch.owned, why: OWNER_ONLY };
   return [
     { head: ch.name },
@@ -86,7 +97,7 @@ export function channelMenu(ch) {
   ];
 }
 
-export function folderMenu(f) {
+function folderMenu(f) {
   const why = noFolderDelete(f);
   return [
     { head: f.path },
@@ -136,6 +147,7 @@ function artifactMenu(artifacts) {
   ];
 }
 
+// Opens a menu with these items, and marks what it's for.
 export function openMenu(left, top, items, mark) {
   closeMenu();
   const m = ui.menu;

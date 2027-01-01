@@ -40,7 +40,7 @@ export async function renameChannel(ch) {
   begin();
   await api.renameChannel(S.org, ch.id, name);
   ch.name = name;
-  renderSide();
+  renderAll();
 }
 
 export async function archiveChannel(ch) {

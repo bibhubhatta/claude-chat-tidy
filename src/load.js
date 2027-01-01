@@ -2,7 +2,7 @@
 
 import { GROUP_KEY, HIDE_SHARED_KEY, READ_GAP_MS } from './constants.js';
 import { S, ui } from './state.js';
-import { dedupe, esc, plural, saveSetting, sleep } from './util.js';
+import { dedupe, esc, saveSetting, sleep } from './util.js';
 import {
   chatById, folderView, grouping, groupKey, groupSelector, itemById, showsProjectGroups, typeView, unhidden,
   unreadChannels, viewChannel, viewKind, viewsArtifacts,
@@ -12,8 +12,8 @@ import {
   fetchProjects, fetchSettings, fetchThreads, readSidebar, request,
 } from './api.js';
 import { begin, guard } from './actions.js';
-import { hideBanner, renderAll, renderList, renderSide, rowMeta, setStatus } from './list.js';
-import { closePreview, previewMeta, refocus } from './preview.js';
+import { hideBanner, projectsText, renderAll, renderList, renderSide, setStatus } from './list.js';
+import { closePreview, factsHtml, refocus } from './preview.js';
 
 export function start() {
   guard(reload);
@@ -85,7 +85,7 @@ export async function loadChats() {
   S.selected = new Set([...S.selected].filter(id => ids.has(id)));
   if (S.previewId && !itemById(S.previewId)) closePreview();
   const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  setStatus(`${plural(S.chats.length, 'chat')} · ${plural(S.projects.length, 'project')} · loaded ${time}`);
+  setStatus(`Loaded ${time}`, true);
 }
 
 // Cowork projects come from a separate, beta API. If it fails, the sidebar
@@ -154,7 +154,7 @@ async function readShared() {
 // Shows the full list when the open sidebar entry isn't there any more, or is hidden.
 function leaveGoneView() {
   const views = [
-    'all', 'none', 'pinned', 'artifacts', 'artifacts:pinned',
+    'all', 'none', 'pinned', 'artifacts', 'artifacts:pinned', ...(S.folders ? ['artifacts:none'] : []),
     ...S.sidebar.sections.map(s => s.id), ...unhidden(S.projects).map(p => p.uuid), ...unhidden(S.channels).map(ch => ch.id),
     ...unhidden(S.artifacts).map(typeView), ...(unhidden(S.artifacts).some(a => a.owner) ? ['artifacts:shared'] : []), ...unhidden(S.folders || []).map(folderView),
   ];
@@ -177,9 +177,24 @@ export function setGrouping(by) {
   loadPeople();
 }
 
+// Switches between chats and artifacts. Each keeps its own place, search, filter and order.
+export function openTab(tab) {
+  if ((tab === 'artifacts') === viewsArtifacts()) return;
+  const { view, query, ageDays, sort } = S;
+  const next = { view: tab === 'artifacts' ? 'artifacts' : 'all', query: '', ageDays: 0, sort: 'updated', ...S.tabs[tab] };
+  S.tabs[tab === 'artifacts' ? 'chats' : 'artifacts'] = { view, query, ageDays, sort };
+  Object.assign(S, { query: next.query, ageDays: next.ageDays, sort: next.sort });
+  ui.q.value = S.query;
+  closePreview();
+  S.view = next.view;
+  leaveGoneView();
+  openView(S.view);
+}
+
 // Opens a sidebar entry. A Cowork project's threads are read each time it's opened.
 export function openView(view) {
   S.view = view;
+  S.before = null;
   if (S.previewId && !chatById(S.previewId)) closePreview(); // a thread's preview belongs to its project
   const ch = viewChannel();
   if (ch) loadThreads(ch);
@@ -263,9 +278,9 @@ function markArtifacts(ids) {
   const found = S.artifacts.filter(a => ids.has(a.uuid));
   if (found.length && showsProjectGroups()) relist();
   for (const a of found) {
-    const meta = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .m`);
-    if (meta) meta.innerHTML = rowMeta(a);
-    if (S.previewId === a.uuid) ui.preview.querySelector('.pmeta').textContent = previewMeta(a);
+    const cell = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .c-proj`);
+    if (cell) cell.innerHTML = projectsText(a);
+    if (S.previewId === a.uuid) ui.preview.querySelector('.facts').innerHTML = factsHtml(a);
   }
 }
 
@@ -273,7 +288,7 @@ function markArtifacts(ids) {
 function relist() {
   const held = ui.list.querySelector('.row:focus-within, .ghead:focus-within');
   const at = held?.matches('.ghead') ? `${groupSelector(held.parentElement.dataset.group)} .ghead button`
-    : held && `.row[data-id="${CSS.escape(held.dataset.id)}"] :is(input:enabled, .open)`;
+    : held && `.row[data-id="${CSS.escape(held.dataset.id)}"] :is([data-pick], .open)`;
   renderList();
   if (!held) return;
   const el = ui.list.querySelector(at);
@@ -293,7 +308,7 @@ export function toggleGroup(id) {
 
 // Closes every group in the list, or opens them all when none is open.
 export function toggleAllGroups() {
-  const keys = [...ui.list.querySelectorAll('.group')].map(g => groupKey(g.dataset.group));
+  const keys = S.groups.map(g => groupKey(g.id));
   const close = keys.some(key => !S.collapsed.has(key));
   for (const key of keys) close ? S.collapsed.add(key) : S.collapsed.delete(key);
   relist();

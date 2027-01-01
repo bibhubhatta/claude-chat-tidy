@@ -14,7 +14,7 @@ test.beforeEach(async ({ page }) => {
   mock = await startMockServer();
   await page.goto(mock.url);
   await page.getByRole('button', { name: 'Organize chats' }).click();
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats`);
+  await loaded(page);
 });
 
 test.afterEach(async () => {
@@ -32,6 +32,23 @@ const row = (page, id) => page.locator(`.row[data-id="${id}"]`);
 const check = (page, id) => row(page, id).locator('input[type=checkbox]').click();
 const selectChats = async (page, ids) => { for (const id of ids) await check(page, id); };
 const action = (page, name) => page.locator(`.selbar button[data-act=${name}]`);
+const clearSelection = page => page.locator('#clear').click();
+// Once the organizer has read everything. The number on the Chats tab is how many chats it has.
+const loaded = async (page, chats = TEAM_CHAT_COUNT) => {
+  await expect(page.locator('#status')).toContainText('Loaded');
+  await expect(chatTab(page)).toHaveText(`Chats ${chats}`);
+};
+const chatTab = page => page.locator('#tabs [data-tab=chats]');
+const artifactTab = page => page.locator('#tabs [data-tab=artifacts]');
+// An action that's only in the selection's menu, or in the menu of the open project, Cowork project or folder.
+const fromMore = async (page, name) => {
+  await action(page, 'more').click();
+  await page.locator('#menu').getByRole('menuitem', { name }).click();
+};
+const fromPlace = async (page, name) => {
+  await page.locator('#placeacts').click();
+  await page.locator('#menu').getByRole('menuitem', { name }).click();
+};
 const dialog = page => page.locator('#modal .dialog');
 const confirm = page => page.locator('#modal [data-d=ok]');
 const deletes = () => mock.log.filter(e => e.method === 'DELETE');
@@ -79,12 +96,18 @@ async function readDownloadZip(download) {
 
 // ---------------------------------------------------------------- tests
 
+// The sidebar's project entries: those under the Projects heading, before any Cowork projects.
+const projectEntries = page => page.locator('#side .navhead:has([data-act=newproject]) ~ .navrow:not(.navhead:has-text("Cowork projects") ~ .navrow) .nav');
+// A fact about what's previewed.
+const fact = (page, name) => page.locator(`#preview .facts dt:text-is("${name}") + dd`);
+
 test('1. load', async ({ page }) => {
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats · 3 projects · loaded`);
+  await loaded(page, TEAM_CHAT_COUNT);
+  await expect(projectEntries(page)).toHaveCount(3);
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
   await expect(page.locator('#org')).toBeVisible();
   await expect(page.locator('#org')).toHaveValue(TEAM_ORG);
-  await expect(page.locator(`.nav[data-view="${PROJECT.shared}"] .tag.shared`)).toHaveText('Shared');
+  await expect(nav(page, PROJECT.shared).getByRole('img', { name: 'Shared' })).toBeVisible();
   const gets = listGets();
   expect(gets.every(g => g.query.limit === '100')).toBe(true);
   expect(gets.map(g => Number(g.query.offset))).toEqual([0, 100, 200]);
@@ -93,7 +116,8 @@ test('1. load', async ({ page }) => {
 
 test('2. account switch', async ({ page }) => {
   await page.locator('#org').selectOption(PERSONAL_ORG);
-  await expect(page.locator('#status')).toContainText('3 chats · 1 project');
+  await loaded(page, 3);
+  await expect(projectEntries(page)).toHaveCount(1);
   await expect(page.locator('.row')).toHaveCount(3);
 });
 
@@ -140,7 +164,17 @@ test('3. filters, sort and sidebar views', async ({ page }) => {
 
 test('4. selection', async ({ page }) => {
   const rows = page.locator('.row');
-  for (const a of ['move', 'unproject', 'rename', 'export', 'delete', 'clear']) await expect(action(page, a)).toBeDisabled();
+  const noActions = async () => {
+    for (const a of ['move', 'rename', 'export', 'delete', 'more']) await expect(action(page, a)).toBeHidden();
+    await expect(page.locator('#clear')).toBeHidden();
+  };
+  // An item of the selection's menu, checked and then closed again.
+  const inMore = async (name, enabled) => {
+    await action(page, 'more').click();
+    await expect(menuItem(page, name)).toBeEnabled({ enabled });
+    await page.keyboard.press('Escape');
+  };
+  await noActions();
 
   await rows.nth(2).locator('input[type=checkbox]').click();
   await rows.nth(7).locator('input[type=checkbox]').click({ modifiers: ['Shift'] });
@@ -152,22 +186,24 @@ test('4. selection', async ({ page }) => {
   await expect(page.locator('#count')).toHaveText('6 selected');
   await expect(page.locator('#preview')).toBeHidden();
 
-  await action(page, 'clear').click();
+  await clearSelection(page);
   await expect(page.locator('#count')).toHaveText('');
-  for (const a of ['move', 'rename', 'export', 'delete', 'clear']) await expect(action(page, a)).toBeDisabled();
+  await noActions();
 
   // select-all only covers rows shown by the search
   const vim = teamChats().filter(c => c.name.includes('Vim')).length;
   await page.locator('#q').fill('vim');
   await expect(page.locator('.row')).toHaveCount(vim);
-  await expect(page.locator('#allLabel')).toHaveText(`Select all ${vim} shown`);
+  await expect(page.locator('#allLabel')).toHaveText(`Select all ${vim}`);
+  await expect(page.locator('#total')).toHaveText(`of ${TEAM_CHAT_COUNT}`);
+  await expect(page.locator('#showall')).toBeVisible();
   await page.locator('#all').check();
   await expect(page.locator('#count')).toHaveText(`${vim} selected`);
   await page.locator('#q').fill('docker');
   await expect(page.locator('#count')).toHaveText(`${vim} selected (${vim} not shown)`);
   await page.locator('#q').fill('');
   await expect(page.locator('#count')).toHaveText(`${vim} selected`);
-  await action(page, 'clear').click();
+  await clearSelection(page);
   await expect(page.locator('#count')).toHaveText('');
 
   // toolbar states
@@ -175,22 +211,22 @@ test('4. selection', async ({ page }) => {
   const inProject = ordered(c => c.project_uuid)[0];
   await check(page, free.uuid);
   await expect(action(page, 'rename')).toBeEnabled();
-  await expect(action(page, 'unproject')).toBeDisabled();
+  await inMore('Remove from project', false);
   await expect(action(page, 'move')).toBeEnabled();
   await check(page, inProject.uuid);
   await expect(action(page, 'rename')).toBeDisabled();
-  await expect(action(page, 'unproject')).toBeEnabled();
+  await inMore('Remove from project', true);
   await check(page, free.uuid);
   await expect(page.locator('#count')).toHaveText('1 selected');
   await expect(action(page, 'rename')).toBeEnabled();
-  await expect(action(page, 'unproject')).toBeEnabled();
+  await inMore('Remove from project', true);
 });
 
 test('5. preview', async ({ page }) => {
   await row(page, chatId(BRANCHED_CHAT)).locator('.t').click();
   await expect(page.locator('#preview')).toContainText('CURRENT BRANCH reply.');
   await expect(page.locator('#preview')).not.toContainText('OLD BRANCH');
-  await expect(page.locator('#preview .pmeta')).toContainText('4 messages');
+  await expect(fact(page, 'Messages')).toHaveText('4');
   const gets = mock.log.filter(e => e.method === 'GET' && e.path.endsWith(`/chat_conversations/${chatId(BRANCHED_CHAT)}`));
   expect(gets.length).toBeGreaterThan(0);
   expect(gets.every(g => g.query.tree === 'True')).toBe(true);
@@ -276,7 +312,7 @@ test('10. remove from project', async ({ page }) => {
   const ids = (await page.locator('.row').evaluateAll(els => els.map(e => e.dataset.id))).slice(0, 2);
   expect(ids).toHaveLength(2);
   await selectChats(page, ids);
-  await action(page, 'unproject').click();
+  await fromMore(page, 'Remove from project');
   await confirm(page).click();
   await expect(page.locator('#modal .dbody')).toContainText('2 chats removed from their projects.');
   const moves = mock.writes().filter(w => w.path.endsWith('/chat_conversations/move_many'));
@@ -347,7 +383,7 @@ test('13. delete with backup', async ({ page }) => {
   expect([...deleted].sort()).toEqual([...ids].sort());
   for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(false);
   await finishDialog(page);
-  await expect(page.locator('#status')).toContainText('226 chats');
+  await loaded(page, 226);
 });
 
 test('70. a stray Enter or Space does not confirm a delete', async ({ page }) => {
@@ -465,26 +501,32 @@ const projectDeletes = () => deletes().filter(d => /\/projects\/[^/]+$/.test(d.p
 
 async function openProjectDelete(page, uuid = PROJECT.private, name = PROJECT_NAME) {
   await projectNav(page, uuid).click();
-  await page.locator('#pbar button[data-act=deleteproject]').click();
+  await fromPlace(page, 'Delete project…');
   await expect(dialog(page).locator('h2')).toHaveText(`Delete project “${name}”?`);
 }
 
-test('21. project bar', async ({ page }) => {
+test('21. project actions', async ({ page }) => {
   await projectNav(page, PROJECT.private).click();
-  const bar = page.locator('#pbar');
-  await expect(bar).toBeVisible();
-  await expect(bar.locator('.pname')).toHaveText(PROJECT_NAME);
-  await expect(bar).toContainText('23 chats');
-  await expect(bar.locator('button[data-act=deleteproject]')).toBeEnabled();
-  await expect(bar.locator('button[data-act=deleteproject]')).toHaveText('Delete project');
-  await expect(bar.getByRole('link', { name: 'Open in claude.ai' })).toHaveAttribute('href', new RegExp(`/project/${PROJECT.private}$`));
+  const actions = page.locator('#placeacts');
+  await expect(actions).toBeVisible();
+  await expect(actions).toHaveText('Project actions');
+  await expect(page.locator('#q')).toHaveAttribute('placeholder', `Search titles in ${PROJECT_NAME}`);
+  await expect(projectNav(page, PROJECT.private).locator('.nc')).toHaveText('23');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 23');
+  await actions.click();
+  await expect(menuItem(page, 'Delete project…')).toBeEnabled();
+  await expect(menuItem(page, 'Delete project…')).toHaveText('Delete project…');
+  await expect(menuItem(page, 'Open in claude.ai')).toHaveAttribute('href', new RegExp(`/project/${PROJECT.private}$`));
+  await page.keyboard.press('Escape');
 
   await projectNav(page, PROJECT.shared).click();
-  await expect(bar).toBeVisible();
-  await expect(bar.locator('button[data-act=deleteproject]')).toBeDisabled();
+  await expect(actions).toBeVisible();
+  await actions.click();
+  await expect(menuItem(page, 'Delete project…')).toBeDisabled();
+  await page.keyboard.press('Escape');
 
   await page.locator('.nav[data-view="all"]').click();
-  await expect(bar).toBeHidden();
+  await expect(actions).toBeHidden();
 });
 
 test('22. delete project dialog and cancel', async ({ page }) => {
@@ -528,10 +570,11 @@ test('23. delete project, keep chats', async ({ page }) => {
     expect(chat.project_uuid ?? null).toBeNull();
   }
   await finishDialog(page);
-  await expect(page.locator('#status')).toContainText('230 chats · 2 projects');
+  await loaded(page, 230);
+  await expect(projectEntries(page)).toHaveCount(2);
   await expect(projectNav(page, PROJECT.private)).toHaveCount(0);
   await expect(page.locator('.nav[data-view="all"]')).toHaveClass(/\bon\b/);
-  await expect(page.locator('#pbar')).toBeHidden();
+  await expect(page.locator('#placeacts')).toBeHidden();
 });
 
 test('24. delete project and chats with backup', async ({ page }) => {
@@ -555,7 +598,8 @@ test('24. delete project and chats with backup', async ({ page }) => {
   expect(mock.org(TEAM_ORG).projects.has(PROJECT.private)).toBe(false);
   for (const id of ids) expect(mock.org(TEAM_ORG).chats.has(id)).toBe(false);
   await finishDialog(page);
-  await expect(page.locator('#status')).toContainText('207 chats · 2 projects');
+  await loaded(page, 207);
+  await expect(projectEntries(page)).toHaveCount(2);
 });
 
 test('25. project backup failure blocks everything', async ({ page }) => {
@@ -610,10 +654,9 @@ test('28. shared project with no chats', async ({ page }) => {
   const created = [...mock.org(TEAM_ORG).projects.values()].find(p => p.name === 'Team space');
   expect(created).toBeTruthy();
   await projectNav(page, created.uuid).click();
-  const bar = page.locator('#pbar');
-  await expect(bar).toContainText('Shared');
-  await expect(bar).toContainText('0 chats');
-  await bar.locator('button[data-act=deleteproject]').click();
+  await expect(projectNav(page, created.uuid).getByRole('img', { name: 'Shared' })).toBeVisible();
+  await expect(projectNav(page, created.uuid).locator('.nc')).toHaveText('0');
+  await fromPlace(page, 'Delete project…');
   await expect(dialog(page).locator('h2')).toHaveText('Delete project “Team space”?');
   await expect(page.locator('[data-f=sharedwarn]')).toBeVisible();
   await expect(page.locator('input[name=chats]')).toHaveCount(0);
@@ -652,7 +695,7 @@ test('30. a failed re-read after a move leaves the organizer usable', async ({ p
   await expect(page.locator('#modal')).toBeHidden();
   expect(mock.org(TEAM_ORG).chats.get(id).project_uuid).toBe(PROJECT.private);
   await page.locator('#reload').click();
-  await expect(page.locator('#status')).toContainText('230 chats');
+  await loaded(page, 230);
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Organize chats' })).toBeVisible();
 });
@@ -804,6 +847,7 @@ test('38. closing the context menu', async ({ page }) => {
   await expect(page.locator('.ctx')).toHaveCount(0);
 
   // the ↗ link keeps the browser's own menu
+  await row(page, id).hover(); // it shows only on the row under the pointer
   await row(page, id).locator('a.open').click({ button: 'right' });
   await expect(menu(page)).toBeHidden();
   // so does All chats, which isn't a project
@@ -826,7 +870,8 @@ test('39. context menu on a project', async ({ page }) => {
   await expect(body(page)).toContainText(`Project “${PROJECT_NAME}” deleted.`);
   expect(projectDeletes()).toHaveLength(1);
   await finishDialog(page);
-  await expect(page.locator('#status')).toContainText('230 chats · 2 projects');
+  await loaded(page, 230);
+  await expect(projectEntries(page)).toHaveCount(2);
   await expect(nav(page, 'all')).toHaveClass(/\bon\b/);
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
 });
@@ -843,24 +888,27 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
     'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01',
     'anthropic-client-feature': 'ccr', 'x-organization-uuid': TEAM_ORG,
   });
-  const entries = page.locator('#side .navhead:has-text("Cowork projects") ~ .nav:not([data-view^="artifacts"])');
+  const entries = page.locator('#side .navhead:has-text("Cowork projects") ~ .navrow .nav');
   await expect(entries.locator('.nl')).toHaveText(['Research notes', 'Team launch', 'Old Cowork project']);
   await expect(entries.locator('.nc')).toHaveText(['4', '1', '0']); // their threads, counted
-  await expect(nav(page, CHANNEL.team).locator('.tag.shared')).toHaveText('Shared');
-  await expect(nav(page, CHANNEL.research).locator('.tag')).toHaveCount(0);
-  await expect(nav(page, CHANNEL.archived).locator('.tag')).toHaveText('Archived');
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats · 3 projects · loaded`);
+  await expect(nav(page, CHANNEL.team).getByRole('img', { name: 'Shared' })).toBeVisible();
+  await expect(nav(page, CHANNEL.research).getByRole('img')).toHaveCount(0);
+  await expect(nav(page, CHANNEL.archived).getByRole('img', { name: 'Archived' })).toBeVisible();
+  await loaded(page);
+  await expect(projectEntries(page)).toHaveCount(3);
 
   await nav(page, CHANNEL.research).click();
   await expect(nav(page, CHANNEL.research)).toHaveClass(/\bon\b/);
-  await expect(page.locator('#pbar .pname')).toHaveText('Research notes');
-  await expect(page.locator('#pbar').getByRole('link', { name: 'Open in claude.ai' })).toHaveAttribute('href', `/code/project/${CHANNEL.research}`);
-  await expect(page.locator('#pbar [data-act=deleteproject]')).toHaveCount(0);
+  await expect(page.locator('#q')).toHaveAttribute('placeholder', 'Search titles in Research notes');
+  await page.locator('#placeacts').click();
+  await expect(menuItem(page, 'Open in claude.ai')).toHaveAttribute('href', `/code/project/${CHANNEL.research}`);
+  await expect(menuItem(page, 'Delete project…')).toHaveCount(0);
+  await page.keyboard.press('Escape');
   await expect(page.locator('.row')).toHaveCount(4); // its threads, not chats
 
   // Reload keeps the Cowork project open.
   await page.locator('#reload').click();
-  await expect(page.locator('#status')).toContainText('loaded');
+  await loaded(page);
   await expect(nav(page, CHANNEL.research)).toHaveClass(/\bon\b/);
 
   await nav(page, CHANNEL.team).click({ button: 'right' });
@@ -873,7 +921,8 @@ test('40. Cowork projects show in the sidebar', async ({ page }) => {
 
 test('41. accounts without Cowork projects show no Cowork section', async ({ page }) => {
   await page.locator('#org').selectOption(PERSONAL_ORG);
-  await expect(page.locator('#status')).toContainText('3 chats · 1 project');
+  await loaded(page, 3);
+  await expect(projectEntries(page)).toHaveCount(1);
   expect(channelGets().at(-1).headers['x-organization-uuid']).toBe(PERSONAL_ORG);
   await expect(page.locator('#side')).not.toContainText('Cowork');
 });
@@ -882,7 +931,8 @@ test('42. a Cowork project list failure leaves a note and the rest working', asy
   await nav(page, CHANNEL.research).click();
   mock.fail({ method: 'GET', path: '/v1/code/channels', status: 500 });
   await page.locator('#reload').click();
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats · 3 projects · loaded`);
+  await loaded(page);
+  await expect(projectEntries(page)).toHaveCount(3);
   await expect(page.locator('#side .navnote')).toContainText("Couldn't load Cowork projects. claude.ai answered 500: Injected 500.");
   await expect(page.locator('#banner')).toBeHidden();
   await expect(nav(page, 'all')).toHaveClass(/\bon\b/); // the open Cowork project is gone, so All chats opens
@@ -897,7 +947,7 @@ test('42. a Cowork project list failure leaves a note and the rest working', asy
 
 const checks = () => mock.log.filter(e => e.method === 'POST' && e.path === '/v1/code/channels/thread_import_check');
 const imports = () => mock.log.filter(e => e.method === 'POST' && e.path.endsWith('/threads:import'));
-const importButton = page => action(page, 'import');
+const importSelection = page => fromMore(page, 'Import into Cowork project…');
 // Projectless chats whose import check raises nothing.
 const importable = () => projectless().filter(c => ![FILES_LEFT_OUT_CHAT, ROUTINES_CHAT].includes(c.n));
 const pickChannel = (page, name) => page.locator('label.pick', { hasText: name }).locator('input[type=radio]').check();
@@ -913,7 +963,7 @@ test('43. import chats into a Cowork project from the toolbar', async ({ page })
   const inProject = ordered(c => c.project_uuid === PROJECT.private)[0];
   const picked = [...plain, files, routines, inProject];
   await selectChats(page, picked.map(c => c.uuid));
-  await importButton(page).click();
+  await importSelection(page);
   await expect(dialog(page).locator('h2')).toHaveText('Import 2 chats into a Cowork project');
   expect(checks().map(e => e.body.source.conversation_id).sort()).toEqual(picked.map(c => c.uuid).sort());
   expect(checks().every(e => e.body.source.type === 'chat')).toBe(true);
@@ -929,7 +979,7 @@ test('43. import chats into a Cowork project from the toolbar', async ({ page })
   await expect(page.locator('[data-f=sharedwarn]')).toBeHidden();
   await expect(body(page)).toContainText(`deletes it after ${DELETE_DAYS} days`);
   await expect(body(page)).toContainText("The organizer can't undo this");
-  await expect(body(page).locator('.titles').first().locator('li')).toHaveText(plain.map(titleOf));
+  await expect(body(page).locator('.titles').first().locator('li .cut')).toHaveText(plain.map(titleOf));
   await expect(body(page)).toContainText("1 chat can't be imported:");
   await expect(body(page)).toContainText(`${titleOf(inProject)} · in a project; remove it from the project first`);
   await expect(body(page)).toContainText("2 chats need claude.ai's own import");
@@ -958,7 +1008,7 @@ test('43. import chats into a Cowork project from the toolbar', async ({ page })
   expect(mock.org(TEAM_ORG).channels.get(CHANNEL.research).threads.map(t => t.conversation_id).filter(Boolean)).toEqual(plain.map(c => c.uuid));
 
   await finishDialog(page);
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT - 2} chats`);
+  await loaded(page, TEAM_CHAT_COUNT - 2);
   for (const c of plain) await expect(row(page, c.uuid)).toHaveCount(0);
   await expect(page.locator('#count')).toHaveText('3 selected');
 });
@@ -1012,8 +1062,13 @@ test('45. the context menu imports one chat, and only where there are Cowork pro
   await expect(page.locator('#count')).toHaveText('1 selected');
 
   await page.locator('#org').selectOption(PERSONAL_ORG);
-  await expect(page.locator('#status')).toContainText('3 chats · 1 project');
-  await expect(importButton(page)).toBeHidden();
+  await loaded(page, 3);
+  await expect(projectEntries(page)).toHaveCount(1);
+  await page.locator('.row').first().locator('input[type=checkbox]').click();
+  await action(page, 'more').click();
+  await expect(menuItem(page, 'Move to project…')).toBeVisible();
+  await expect(menuItem(page, 'Import into Cowork project…')).toHaveCount(0);
+  await page.keyboard.press('Escape');
   await page.locator('.row').first().click({ button: 'right' });
   await expect(menuItem(page, 'Move to project…')).toBeVisible();
   await expect(menuItem(page, 'Import into Cowork project…')).toHaveCount(0);
@@ -1026,7 +1081,7 @@ test('46. when no chat can be imported, nothing is offered', async ({ page }) =>
   const moved = importable()[0];
   mock.org(TEAM_ORG).chats.get(moved.uuid).moved_to = CHANNEL.research;
   await selectChats(page, [files.uuid, inProject.uuid, moved.uuid]);
-  await importButton(page).click();
+  await importSelection(page);
   await expect(body(page)).toContainText('Nothing can be imported.');
   await expect(dialog(page).locator('h2')).toHaveText('Checking 3 chats with claude.ai');
   await expect(body(page)).toContainText("2 chats can't be imported:");
@@ -1046,7 +1101,7 @@ test('47. import failures are reported, and the chat list is checked afterwards'
   mock.fail({ method: 'POST', path: 'threads:import', status: 500 });
   // claude.ai accepts the next one, but the chat stays in the list.
   mock.fail({ method: 'POST', path: 'threads:import', status: 200, body: {} });
-  await importButton(page).click();
+  await importSelection(page);
   await expect(dialog(page).locator('h2')).toHaveText('Import 3 chats into a Cowork project');
   await expect(body(page)).toContainText("1 chat couldn't be checked:");
   await expect(body(page)).toContainText(`${titleOf(chats[0])} · claude.ai answered 500: Injected 500.`);
@@ -1057,7 +1112,7 @@ test('47. import failures are reported, and the chat list is checked afterwards'
   await expect(body(page)).toContainText('1 step failed:');
   await expect(body(page)).toContainText(`${titleOf(chats[1])}: claude.ai answered 500: Injected 500.`);
   await expect(body(page)).toContainText("1 chat still shows in claude.ai's chat list, so it may not have been imported:");
-  await expect(body(page).locator('.titles').last()).toHaveText(titleOf(chats[2]));
+  await expect(body(page).locator('.titles').last().locator('li .cut')).toHaveText([titleOf(chats[2])]);
   await expect(body(page)).toContainText('1 chat was left alone');
   expect(imports()).toHaveLength(3);
   await finishDialog(page);
@@ -1088,8 +1143,7 @@ test('48. convert a project into a Cowork project', async ({ page }) => {
   const chats = projectChats();
   conversionPlan().polls = 2; // claude.ai answers while it's still converting
   await projectNav(page, PROJECT.private).click();
-  const bar = page.locator('#pbar');
-  await bar.locator('button[data-act=convertproject]').click();
+  await fromPlace(page, 'Convert to Cowork project…');
   await expect(dialog(page).locator('h2')).toHaveText(`Convert “${PROJECT_NAME}” into a Cowork project?`);
   expect(conversionPosts().map(e => e.body)).toEqual([{
     source: { chat_project_id: PRIVATE_PROJECT_TAGGED }, validate_only: true, include_availability: true, options: { shows_paused_tasks: true },
@@ -1119,9 +1173,11 @@ test('48. convert a project into a Cowork project', async ({ page }) => {
   await finishDialog(page);
 
   // The project shows as moved, with a link to the Cowork project the sidebar now lists.
-  await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveText('Moved to Cowork');
-  await expect(bar.locator('button[data-act=convertproject]')).toHaveCount(0);
-  await expect(bar.getByRole('link', { name: 'Open its Cowork project' })).toHaveAttribute('href', `/code/project/${channel.id}`);
+  await expect(projectNav(page, PROJECT.private).getByRole('img', { name: 'Moved to Cowork' })).toBeVisible();
+  await page.locator('#placeacts').click();
+  await expect(menuItem(page, 'Open its Cowork project')).toHaveAttribute('href', `/code/project/${channel.id}`);
+  await expect(menuItem(page, 'Convert to Cowork project…')).toHaveCount(0);
+  await page.keyboard.press('Escape');
   await expect(nav(page, channel.id)).toBeVisible();
   await expect(page.locator('.row')).toHaveCount(chats.length);
   await projectNav(page, PROJECT.private).click({ button: 'right' });
@@ -1137,9 +1193,14 @@ test('49. projects claude.ai would refuse or warn about are left alone', async (
   await expect(menuItem(page, 'Convert to Cowork project…')).toBeDisabled();
   await page.keyboard.press('Escape');
   await nav(page, PROJECT.shared).click();
-  await expect(page.locator('#pbar button[data-act=convertproject]')).toBeDisabled();
+  await page.locator('#placeacts').click();
+  await expect(menuItem(page, 'Convert to Cowork project…')).toBeDisabled();
+  await page.keyboard.press('Escape');
   await nav(page, PROJECT.archived).click();
-  await expect(page.locator('#pbar button[data-act=convertproject]')).toHaveCount(0);
+  await page.locator('#placeacts').click();
+  await expect(menuItem(page, 'Delete project…')).toBeVisible();
+  await expect(menuItem(page, 'Convert to Cowork project…')).toHaveCount(0);
+  await page.keyboard.press('Escape');
   await nav(page, PROJECT.archived).click({ button: 'right' });
   await expect(menuItem(page, 'Convert to Cowork project…')).toHaveCount(0);
   await page.keyboard.press('Escape');
@@ -1208,7 +1269,7 @@ test('50. conversion problems are reported', async ({ page }) => {
   await convertNow(page);
   await expect(body(page).locator('.err')).toHaveText(`claude.ai couldn't finish converting “${PROJECT_NAME}”: claude.ai gave up after several tries.`);
   await finishDialog(page);
-  await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveCount(0);
+  await expect(projectNav(page, PROJECT.private).getByRole('img')).toHaveCount(0);
 
   // The person stops waiting while it runs.
   Object.assign(conversionPlan(), { state: undefined, error_code: undefined, polls: 50 });
@@ -1224,7 +1285,7 @@ test('50. conversion problems are reported', async ({ page }) => {
   await expect(body(page)).toContainText(`“${PROJECT_NAME}” is now a Cowork project.`);
   await expect(body(page).locator('.warn')).toHaveText('claude.ai finished with warnings. These parts failed: memory (memory_copy_failed). Check the Cowork project in claude.ai.');
   await finishDialog(page);
-  await expect(projectNav(page, PROJECT.private).locator('.tag')).toHaveText('Moved to Cowork');
+  await expect(projectNav(page, PROJECT.private).getByRole('img', { name: 'Moved to Cowork' })).toBeVisible();
 });
 
 // ---------------------------------------------------------------- threads in Cowork projects
@@ -1248,22 +1309,23 @@ test('51. a Cowork project lists its threads', async ({ page }) => {
   mock.log.length = 0;
   await openChannel(page, CHANNEL.research);
   expect(await threadRows(page)).toEqual(['Compare floor plans', 'Draft the schedule', 'Old vendor list', 'Summarize the site visit']);
-  await expect(page.locator('#pbar')).toContainText('4 threads');
+  await expect(nav(page, CHANNEL.research).locator('.nc')).toHaveText('4');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 4');
   expect(threadLists()).toHaveLength(1); // one read covers every status
   expect(threadLists()[0].headers).toEqual(CODE_HEADERS);
 
   const plans = threadNamed(CHANNEL.research, 'Compare');
-  await expect(row(page, plans.id).locator('.tag')).toHaveText('Needs input');
-  await expect(row(page, threadNamed(CHANNEL.research, 'Draft').id).locator('.tag')).toHaveText('Working');
-  await expect(row(page, threadNamed(CHANNEL.research, 'Old').id).locator('.tag')).toHaveText('Resolved');
-  await expect(row(page, threadNamed(CHANNEL.research, 'Summarize').id).locator('.tag')).toHaveCount(0);
+  await expect(row(page, plans.id).locator('.place')).toHaveText('Needs input');
+  await expect(row(page, threadNamed(CHANNEL.research, 'Draft').id).locator('.place')).toHaveText('Working');
+  await expect(row(page, threadNamed(CHANNEL.research, 'Old').id).locator('.place')).toHaveText('Resolved');
+  await expect(row(page, threadNamed(CHANNEL.research, 'Summarize').id).locator('.place')).toHaveText('');
   await expect(row(page, plans.id).locator('a.open')).toHaveAttribute('href', `/code/project/${CHANNEL.research}?thread=${plans.id}`);
 
   // The filters above the list work on threads too.
   await page.locator('#q').fill('schedule');
   await expect(page.locator('.row')).toHaveCount(1);
   await page.locator('#q').fill('nothing like this');
-  await expect(page.locator('#list .empty')).toHaveText('No threads match.');
+  await expect(page.locator('#list .empty')).toHaveText('No threads match. Search looks at titles, not at what’s in them.');
   await page.locator('#q').fill('');
   await page.locator('#age').selectOption('180');
   await expect(page.locator('.row .t')).toHaveText(['Summarize the site visit']);
@@ -1292,7 +1354,7 @@ test('53. a thread list failure shows in the list', async ({ page }) => {
   mock.fail({ method: 'GET', path: `${CHANNEL.research}/threads`, status: 500 });
   await nav(page, CHANNEL.research).click();
   await expect(page.locator('#list .empty')).toHaveText("Couldn't load its threads. claude.ai answered 500: Injected 500.");
-  await expect(page.locator('#pbar')).not.toContainText('0 threads');
+  await expect(nav(page, CHANNEL.research).locator('.nc')).not.toHaveText('0');
   await openChannel(page, CHANNEL.team);
   await openChannel(page, CHANNEL.research); // opening it again reads it again
 });
@@ -1312,11 +1374,15 @@ test('55. chats and threads have separate selections', async ({ page }) => {
   await selectChats(page, [chatId(12), chatId(13)]);
   await openChannel(page, CHANNEL.research);
   await expect(page.locator('#count')).toHaveText('');
-  await expect(action(page, 'delete')).toBeDisabled();
+  await expect(action(page, 'delete')).toBeHidden();
   await check(page, threadNamed(CHANNEL.research, 'Old').id);
   await expect(page.locator('#count')).toHaveText('1 selected');
-  for (const act of ['move', 'unproject', 'import']) await expect(action(page, act)).toBeHidden();
+  await expect(action(page, 'move')).toBeHidden();
   for (const act of ['rename', 'export', 'delete']) await expect(action(page, act)).toBeVisible();
+  await action(page, 'more').click();
+  await expect(menuItem(page, 'Delete…')).toBeVisible();
+  for (const name of ['Move to project…', 'Remove from project', 'Import into Cowork project…']) await expect(menuItem(page, name)).toHaveCount(0);
+  await page.keyboard.press('Escape');
 
   await nav(page, 'all').click();
   await expect(page.locator('#count')).toHaveText('2 selected');
@@ -1330,8 +1396,9 @@ test('56. preview a thread', async ({ page }) => {
   await openChannel(page, CHANNEL.research);
   await row(page, threadNamed(CHANNEL.research, 'Compare').id).locator('.t').click();
   const preview = page.locator('#preview');
-  await expect(preview.locator('.pmeta')).toContainText('Cowork project: Research notes · Needs input');
-  await expect(preview.locator('.pmeta')).toContainText('4 messages');
+  await expect(fact(page, 'In')).toHaveText('Research notes');
+  await expect(fact(page, 'Status')).toHaveText('Needs input');
+  await expect(fact(page, 'Messages')).toHaveText('4');
   await expect(preview.locator('.who')).toHaveText([/^You/, /^Claude/, /^Claude/, /^You/]);
   await expect(preview.locator('.txt').nth(0)).toContainText('plans.pdf');
   await expect(preview.locator('.txt').nth(1)).toContainText('✓ Read the PDF');
@@ -1422,8 +1489,9 @@ test('60. delete threads with a backup', async ({ page }) => {
   expect(mock.writes().map(w => [w.method, w.path]).sort()).toEqual(doomed.map(t => ['DELETE', threadPath(CHANNEL.research, t)]).sort());
   await finishDialog(page);
   await expect(page.locator('.row')).toHaveCount(2);
-  await expect(page.locator('#pbar')).toContainText('2 threads');
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats`);
+  await expect(nav(page, CHANNEL.research).locator('.nc')).toHaveText('2');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 2');
+  await loaded(page);
 });
 
 test('61. a thread whose backup fails is not deleted', async ({ page }) => {
@@ -1455,11 +1523,15 @@ test('62. a thread deleted elsewhere counts as deleted', async ({ page }) => {
 // ---------------------------------------------------------------- managing Cowork projects
 
 const channelWrites = () => mock.writes().map(w => [w.method, w.path, w.body]);
-const pbarButton = (page, act) => page.locator(`#pbar button[data-act=${act}]`);
+// An icon that says something about an entry.
+const mark = (loc, name) => loc.getByRole('img', { name });
+// The status of a thread, or the folder of an artifact, as its row shows it.
+const placeOf = (page, id) => row(page, id).locator('.place');
+const places = page => page.locator('.row .place');
 
 async function openChannelDelete(page, id) {
   await openChannel(page, id);
-  await pbarButton(page, 'deletechannel').click();
+  await fromPlace(page, 'Delete Cowork project…');
   await expect(dialog(page).locator('h2')).toHaveText(`Delete Cowork project “${channel(id).name}”?`);
 }
 
@@ -1473,18 +1545,18 @@ test('63. create, rename, archive and restore a Cowork project', async ({ page }
   const id = await entry.getAttribute('data-view');
 
   await entry.click();
-  await pbarButton(page, 'renamechannel').click();
+  await fromPlace(page, 'Rename…');
   await page.locator('[data-f=name]').fill('Garden');
   await confirm(page).click();
-  await expect(page.locator('#pbar .pname')).toHaveText('Garden');
+  await expect(page.locator('#q')).toHaveAttribute('placeholder', 'Search titles in Garden');
 
-  await pbarButton(page, 'archivechannel').click();
+  await fromPlace(page, 'Archive…');
   await expect(dialog(page).locator('h2')).toHaveText('Archive “Garden”?');
   await confirm(page).click();
-  await expect(nav(page, id).locator('.tag')).toHaveText('Archived');
+  await expect(mark(nav(page, id), 'Archived')).toBeVisible();
   await nav(page, id).click({ button: 'right' });
   await menuItem(page, 'Restore').click();
-  await expect(nav(page, id).locator('.tag')).toHaveCount(0);
+  await expect(nav(page, id).getByRole('img')).toHaveCount(0);
 
   const path = `/v1/code/channels/${id}`;
   expect(channelWrites()).toEqual([
@@ -1543,7 +1615,10 @@ test('68. shared Cowork projects warn, and only owners can change them', async (
 
   channel(CHANNEL.team).owner = false;
   await page.locator('#reload').click();
-  for (const act of ['renamechannel', 'archivechannel', 'deletechannel']) await expect(pbarButton(page, act)).toBeDisabled();
+  await loaded(page);
+  await page.locator('#placeacts').click();
+  for (const name of ['Rename…', 'Archive…', 'Delete Cowork project…']) await expect(menuItem(page, name)).toBeDisabled();
+  await page.keyboard.press('Escape');
   await nav(page, CHANNEL.team).click({ button: 'right' });
   for (const name of ['Rename…', 'Archive…', 'Delete Cowork project…']) await expect(menuItem(page, name)).toBeDisabled();
   await expect(menuItem(page, 'Open in claude.ai')).toBeEnabled();
@@ -1610,7 +1685,7 @@ test('74. counting waits while chats are being changed', async ({ page }) => {
   await counted(page);
   mock.delay({ method: 'GET', path: `${CHANNEL.research}/threads`, ms: 700 }); // the second one counted
   await page.locator('#reload').click();
-  await expect(page.locator('#status')).toContainText('loaded');
+  await loaded(page);
   await openDelete(page, [12, 13, 14].map(n => chatId(n)));
   await page.locator('[data-f=backup]').uncheck();
   mock.log.length = 0;
@@ -1629,10 +1704,11 @@ test('74. counting waits while chats are being changed', async ({ page }) => {
 const threadPatches = () => mock.writes().map(w => [w.method, w.path, w.body]);
 
 test('75. resolve and reopen threads from the toolbar', async ({ page }) => {
+  await check(page, chatId(12));
   await expect(action(page, 'resolve')).toBeHidden(); // chats have no such state
   await openChannel(page, CHANNEL.research);
   const [plans, draft, old] = ['Compare', 'Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
-  await expect(action(page, 'resolve')).toBeDisabled();
+  await expect(action(page, 'resolve')).toBeHidden(); // nothing is ticked
   await check(page, old.id);
   await expect(action(page, 'resolve')).toBeDisabled(); // it's resolved already
   await expect(action(page, 'reopen')).toBeEnabled();
@@ -1642,26 +1718,26 @@ test('75. resolve and reopen threads from the toolbar', async ({ page }) => {
   await expect(body(page)).toContainText('2 threads resolved.');
   expect(threadPatches().sort()).toEqual([plans, draft].map(t => ['PATCH', threadPath(CHANNEL.research, t), { resolved: true }]).sort());
   await finishDialog(page);
-  await expect(page.locator('.row .tag')).toHaveText(['Resolved', 'Resolved', 'Resolved']);
+  await expect(places(page)).toHaveText(['Resolved', 'Resolved', 'Resolved', '']);
   await expect(page.locator('#count')).toHaveText('1 selected');
 
   await action(page, 'reopen').click();
   await expect(body(page)).toContainText('1 thread reopened.');
   expect(threadPatches().at(-1)).toEqual(['PATCH', threadPath(CHANNEL.research, old), { resolved: false }]);
   await finishDialog(page);
-  await expect(row(page, old.id).locator('.tag')).toHaveCount(0);
+  await expect(placeOf(page, old.id)).toHaveText('');
 });
 
 test('76. resolve and reopen from the context menu', async ({ page }) => {
   await openChannel(page, CHANNEL.research);
   const [plans, draft, old] = ['Compare', 'Draft', 'Old'].map(name => threadNamed(CHANNEL.research, name));
   await row(page, plans.id).locator('.t').click();
-  await expect(page.locator('#preview .pmeta')).toContainText('Needs input');
+  await expect(fact(page, 'Status')).toHaveText('Needs input');
   await row(page, plans.id).click({ button: 'right' });
   await expect(menuItem(page, 'Reopen')).toHaveCount(0);
   await menuItem(page, 'Resolve').click();
   await finishDialog(page);
-  await expect(page.locator('#preview .pmeta')).toContainText('Resolved');
+  await expect(fact(page, 'Status')).toHaveText('Resolved');
 
   await selectChats(page, [plans.id, draft.id, old.id]);
   await row(page, old.id).click({ button: 'right' });
@@ -1669,7 +1745,7 @@ test('76. resolve and reopen from the context menu', async ({ page }) => {
   await menuItem(page, 'Reopen 2 threads').click();
   await expect(body(page)).toContainText('2 threads reopened.');
   await finishDialog(page);
-  await expect(page.locator('.row .tag')).toHaveText(['Working']);
+  await expect(places(page)).toHaveText(['', 'Working', '', '']);
 });
 
 test('77. a thread that could not be resolved is reported', async ({ page }) => {
@@ -1681,7 +1757,7 @@ test('77. a thread that could not be resolved is reported', async ({ page }) => 
   await expect(body(page)).toContainText('1 thread resolved.');
   await expect(body(page)).toContainText('Compare floor plans: claude.ai answered 500');
   await finishDialog(page);
-  await expect(row(page, plans.id).locator('.tag')).toHaveText('Needs input');
+  await expect(placeOf(page, plans.id)).toHaveText('Needs input');
   await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
 });
 
@@ -1785,7 +1861,7 @@ async function more(page, name) {
 test('82. mark one chat as unread and read again', async ({ page }) => {
   const id = chatId(12);
   await expect(page.locator('.row .dot')).toHaveCount(0);
-  await expect(action(page, 'more')).toBeDisabled();
+  await expect(action(page, 'more')).toBeHidden();
   await check(page, id);
   await more(page, 'Mark as unread');
   await expect(dot(page, id)).toBeVisible();
@@ -1900,6 +1976,8 @@ test('88. a chat that could not be archived stays selected, and threads have no 
   await finishDialog(page);
   await expect(page.locator('#count')).toHaveText('1 selected');
   await openChannel(page, CHANNEL.research);
+  await check(page, threadNamed(CHANNEL.research, 'Compare').id);
+  await expect(action(page, 'delete')).toBeVisible();
   await expect(action(page, 'archive')).toBeHidden();
 });
 
@@ -1933,7 +2011,7 @@ test('89. move chats into a new section, then another, then out', async ({ page 
   await finishDialog(page);
   await expect(page.locator('#count')).toHaveText('');
   await expect(sectionNav(page, 'Taxes').locator('.nc')).toHaveText('2');
-  await expect(row(page, ids[0]).locator('.tag')).toHaveText('Taxes');
+  await expect(row(page, ids[0]).locator('.sec')).toHaveText('Taxes');
   // As claude.ai stores it: the chats are starred, noted as starred by filing, and not shown as pinned.
   const [group] = sidebar().customGroups;
   expect(group).toEqual({ id: expect.stringMatching(/^cg-[0-9a-f-]{36}$/), name: 'Taxes', mode: 'cowork' });
@@ -1993,7 +2071,7 @@ test('91. a chat is pinned or in a section, not both', async ({ page }) => {
   await row(page, pinned).click({ button: 'right' });
   await menuItem(page, 'Pin').click();
   await expect(row(page, pinned).locator('.star')).toBeVisible();
-  await expect(row(page, pinned).locator('.tag')).toHaveCount(0);
+  await expect(row(page, pinned).locator('.sec')).toHaveCount(0);
   expect(sidebar().customGroupAssignments).toEqual({});
   expect(starredNow(pinned)).toBe(true);
 
@@ -2067,7 +2145,7 @@ test('96. without readable sidebar settings, only sections are off', async ({ pa
   await expect(row(page, chatId(12)).locator('.star')).toBeVisible();
 
   await page.locator('#org').selectOption(PERSONAL_ORG); // never had settings saved
-  await expect(page.locator('#status')).toContainText('3 chats');
+  await loaded(page, 3);
   await expect(page.locator('.navnote')).toHaveCount(0);
   await page.locator('.row').first().click({ button: 'right' });
   await expect(menuItem(page, 'Move to section…')).toBeDisabled();
@@ -2087,6 +2165,7 @@ test('97. a thread that could not be pinned is reported', async ({ page }) => {
   mock.fail({ method: 'GET', path: 'user_settings', status: 500 });
   await page.locator('#reload').click();
   await expect(page.locator('.navnote')).toBeVisible();
+  await expect(page.locator('#count')).toHaveText('1 selected');
   await expect(action(page, 'pin')).toBeDisabled();
 });
 
@@ -2096,20 +2175,28 @@ const artifacts = () => mock.org(TEAM_ORG).artifacts;
 const rowTitles = page => page.locator('.row .t').evaluateAll(els => els.map(e => e.textContent.replace(/^★/, '')));
 
 async function openArtifacts(page, view = 'artifacts') {
+  await artifactTab(page).click();
   await nav(page, view).click();
-  await expect(page.locator('.row .tag').first()).toBeVisible();
+  await expect(page.locator('.row .c-type').first()).toBeVisible();
+}
+
+// The chats' places, which the sidebar shows on their own tab.
+async function openAllChats(page) {
+  await chatTab(page).click();
+  await nav(page, 'all').click();
 }
 
 test('98. list artifacts by type', async ({ page }) => {
+  await artifactTab(page).click();
   await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('7');
   await expect(page.locator('#side .nav[data-view^="artifacts:type:"] .nl')).toHaveText(['Docs', 'Pages', 'Sheets', 'Slides', 'Whiteboard']);
   await openArtifacts(page);
   // Last opened or changed first.
   const titles = ['Site visit notes', 'Kitchen budget', 'Floor plan ideas', 'Launch deck', 'Tile calculator', 'Untitled artifact', 'Paint colors'];
   expect(await rowTitles(page)).toEqual(titles);
-  await expect(row(page, ARTIFACT.budget).locator('.tag')).toHaveText(['Sheets', 'Public']);
-  await expect(row(page, ARTIFACT.deck).locator('.tag')).toHaveText(['Slides', 'Shared']);
-  await expect(row(page, ARTIFACT.tiles).locator('.tag')).toHaveText(['Pages', 'House / Kitchen']);
+  await expect(row(page, ARTIFACT.budget).locator('.c-type, .place, .c-open')).toHaveText(['Sheets', '', 'Anyone']);
+  await expect(row(page, ARTIFACT.deck).locator('.c-type, .place, .c-open')).toHaveText(['Slides', '', 'Organization']);
+  await expect(row(page, ARTIFACT.tiles).locator('.c-type, .place, .c-open')).toHaveText(['Pages', 'House / Kitchen', '']);
 
   await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
   expect(await rowTitles(page)).toEqual(['Site visit notes', 'Paint colors']);
@@ -2135,8 +2222,12 @@ test('99. search, age and sort work on artifacts, and each list keeps its own se
 
   await selectChats(page, [ARTIFACT.paint, ARTIFACT.deck]);
   await expect(page.locator('#count')).toHaveText('2 selected');
-  for (const act of ['move', 'unproject', 'import', 'export', 'archive', 'resolve', 'reopen']) await expect(action(page, act)).toBeHidden();
-  await nav(page, 'all').click();
+  for (const act of ['move', 'export', 'archive', 'resolve', 'reopen']) await expect(action(page, act)).toBeHidden();
+  await action(page, 'more').click();
+  await expect(menuItem(page, 'Move to folder…')).toBeVisible();
+  for (const name of ['Move to project…', 'Remove from project', 'Import into Cowork project…', 'Export…', 'Archive 2 chats…']) await expect(menuItem(page, name)).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await openAllChats(page);
   await expect(page.locator('#count')).toHaveText('1 selected');
   await expect(action(page, 'move')).toBeVisible();
 });
@@ -2146,7 +2237,10 @@ test('100. preview an artifact and open it from the menu', async ({ page }) => {
   await row(page, ARTIFACT.visit).locator('.t').click();
   await expect(page.locator('#preview')).toContainText('Site visit notes');
   await expect(page.locator('#preview')).toContainText('What we saw on <site>.');
-  await expect(page.locator('#preview')).toContainText('Docs · Private · Created');
+  await expect(page.locator('#preview .phead')).toContainText('Docs');
+  await expect(fact(page, 'Can open it')).toHaveText('Only you');
+  await expect(fact(page, 'Created')).toBeVisible();
+  for (const name of ['Project', 'Cowork']) await expect(fact(page, name)).toHaveCount(0);
   await expect(page.locator('#preview .picture')).toBeVisible();
   await row(page, ARTIFACT.untitled).locator('.t').click();
   await expect(page.locator('#preview')).toContainText('no picture');
@@ -2167,9 +2261,13 @@ test('101. artifacts are read page by page', async ({ page }) => {
 test('102. artifacts that cannot be read leave the rest working', async ({ page }) => {
   mock.fail({ method: 'GET', path: '/api/frame/artifacts', status: 404, body: { error: 'not found' } });
   await page.locator('#reload').click();
+  await artifactTab(page).click();
   await expect(page.locator('.navnote')).toContainText("Couldn't load artifacts.");
+  await chatTab(page).click();
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
   await page.locator('#reload').click();
+  await loaded(page);
+  await artifactTab(page).click();
   await expect(page.locator('.navnote')).toHaveCount(0);
 
   // The last doc is gone, so its entry goes too.
@@ -2179,7 +2277,8 @@ test('102. artifacts that cannot be read leave the rest working', async ({ page 
   await expect(nav(page, `artifacts:type:${TYPE.sheets}`)).toHaveCount(0);
   await expect(page.locator('.row')).toHaveCount(6);
   await page.locator('#org').selectOption(PERSONAL_ORG);
-  await expect(page.locator('#status')).toContainText('3 chats');
+  await loaded(page, 3);
+  await artifactTab(page).click();
   await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('0');
 });
 
@@ -2190,7 +2289,7 @@ test('103. rename an artifact', async ({ page }) => {
   await openArtifacts(page);
   await row(page, ARTIFACT.visit).locator('.t').click();
   await check(page, ARTIFACT.visit);
-  await action(page, 'rename').click();
+  await fromMore(page, 'Rename…'); // beside the preview there's no room for its button
   await expect(dialog(page).locator('h2')).toHaveText('Rename artifact');
   await page.locator('[data-f=name]').fill('Second visit');
   await confirm(page).click();
@@ -2199,7 +2298,7 @@ test('103. rename an artifact', async ({ page }) => {
   expect(frameWrites()).toEqual([['POST', `retitle/${ARTIFACT.visit}`, { title: 'Second visit' }]]);
 
   mock.fail({ method: 'POST', path: 'retitle', status: 403, body: { error: 'no', reason: 'content_refused' } });
-  await action(page, 'rename').click();
+  await fromMore(page, 'Rename…');
   await page.locator('[data-f=name]').fill('Third visit');
   await confirm(page).click();
   await expect(page.locator('#banner')).toHaveText(/claude\.ai refused: ask Claude to update it with the new name instead\./);
@@ -2207,6 +2306,7 @@ test('103. rename an artifact', async ({ page }) => {
 });
 
 test('104. pin and unpin artifacts', async ({ page }) => {
+  await artifactTab(page).click();
   await expect(nav(page, 'artifacts:pinned').locator('.nc')).toHaveText('1');
   await openArtifacts(page);
   await expect(row(page, ARTIFACT.ideas).locator('.star')).toBeVisible();
@@ -2245,10 +2345,10 @@ test('106. delete artifacts for good', async ({ page }) => {
   await selectChats(page, [ARTIFACT.budget, ARTIFACT.paint]);
   await action(page, 'delete').click();
   await expect(dialog(page).locator('h2')).toHaveText('Delete 2 artifacts?');
-  await expect(dialog(page)).toContainText("can't be recovered");
+  await expect(dialog(page)).toContainText('This can’t be undone.');
   await expect(dialog(page)).toContainText('save a copy first');
   await expect(page.locator('[data-f=sharedwarn]')).toContainText('1 of these artifacts is shared');
-  await expect(dialog(page).locator('.titles li')).toHaveText(['Kitchen budget · Sheets', 'Paint colors · Docs']);
+  await expect(dialog(page).locator('.titles li')).toHaveText([/^Kitchen budgetSheets, \S/, /^Paint colorsDocs, House, \S/]);
   await page.locator('#modal [data-d=cancel]').click();
   expect(mock.writes()).toEqual([]);
 
@@ -2269,7 +2369,7 @@ test('107. where Trash is on, deleted artifacts go there', async ({ page }) => {
   await row(page, ARTIFACT.tiles).click({ button: 'right' });
   await menuItem(page, 'Delete…').click();
   await expect(dialog(page)).toContainText('deletes it for good after 14 days');
-  await expect(dialog(page)).not.toContainText("can't be recovered");
+  await expect(dialog(page)).not.toContainText('can’t be undone');
   await expect(page.locator('[data-f=sharedwarn]')).toHaveCount(0);
   await expect(confirm(page)).toHaveText('Move 1 artifact to Trash');
   await confirm(page).click();
@@ -2301,6 +2401,7 @@ test('108. nothing is deleted while Trash cannot be read', async ({ page }) => {
 
 test('109. make a new artifact', async ({ page }) => {
   await openChannel(page, CHANNEL.research);
+  await artifactTab(page).click();
   await page.getByRole('button', { name: 'New artifact' }).click();
   await expect(page.locator('label.pick')).toHaveText(['Docs', 'Sheets', 'Slides', 'Whiteboard']); // no Widgets, as in claude.ai's menu
   await expect(confirm(page)).toBeDisabled();
@@ -2309,7 +2410,8 @@ test('109. make a new artifact', async ({ page }) => {
   await page.locator('label.pick', { hasText: 'Whiteboard' }).locator('input').check();
   await confirm(page).click();
   await expect(page.locator('#preview h2')).toHaveText('Garden sketch');
-  await expect(page.locator('#preview')).toContainText('Whiteboard · Private');
+  await expect(page.locator('#preview .phead')).toContainText('Whiteboard');
+  await expect(fact(page, 'Can open it')).toHaveText('Only you');
   await expect(page.locator('.row')).toHaveCount(8);
   await expect(nav(page, `artifacts:type:${TYPE.whiteboard}`).locator('.nc')).toHaveText('2');
   expect(frameWrites()).toEqual([['POST', `types/${TYPE.whiteboard}/create`, { title: 'Garden sketch' }]]);
@@ -2330,28 +2432,38 @@ const folderView = id => `artifacts:folder:${id}`;
 const moves = () => frameWrites().filter(w => w[1] === 'folders/moves').map(w => w[2]);
 
 test('110. browse artifact folders', async ({ page }) => {
+  await artifactTab(page).click();
   const entries = page.locator('#side .nav[data-view^="artifacts:folder:"]');
   await expect(entries.locator('.nl')).toHaveText(['House', 'House / Kitchen', 'Team plans']);
   await expect(entries.locator('.nc')).toHaveText(['1', '1', '0']);
-  await expect(nav(page, folderView(FOLDER.team)).locator('.tag.shared')).toHaveText('Shared');
+  await expect(mark(nav(page, folderView(FOLDER.team)), 'Shared')).toBeVisible();
   await openArtifacts(page, folderView(FOLDER.kitchen));
   expect(await rowTitles(page)).toEqual(['Tile calculator']);
-  await expect(page.locator('#pbar')).toContainText('House / Kitchen');
-  await expect(page.locator('#pbar')).toContainText('1 artifact');
-  await expect(page.locator('#pbar a')).toHaveAttribute('href', `/artifacts?folder=${FOLDER.kitchen}`);
+  await expect(page.locator('#q')).toHaveAttribute('placeholder', 'Search titles in House / Kitchen');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 1');
+  await page.locator('#placeacts').click();
+  await expect(menuItem(page, 'Open in claude.ai')).toHaveAttribute('href', `/artifacts?folder=${FOLDER.kitchen}`);
+  await page.keyboard.press('Escape');
   await nav(page, folderView(FOLDER.team)).click();
-  await expect(page.locator('#list')).toContainText('No artifacts match.');
-  await expect(pbarButton(page, 'deletefolder')).toBeDisabled();
-  await expect(pbarButton(page, 'deletefolder')).toHaveAttribute('title', /shared/);
+  await expect(page.locator('#list')).toHaveText('No artifacts here.');
+  await page.locator('#placeacts').click();
+  await expect(menuItem(page, 'Delete folder…')).toBeDisabled();
+  await expect(menuItem(page, 'Delete folder…')).toHaveAttribute('title', /shared/);
+  await page.keyboard.press('Escape');
   await nav(page, folderView(FOLDER.house)).click({ button: 'right' });
   await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in claude.ai ↗', 'Rename…', 'Delete folder…']);
 
   // An account without folders shows none of this.
   await page.keyboard.press('Escape');
+  mock.org(PERSONAL_ORG).artifacts.set(ARTIFACT.visit, mock.org(TEAM_ORG).artifacts.get(ARTIFACT.visit)); // one to tick
   await page.locator('#org').selectOption(PERSONAL_ORG);
-  await expect(page.locator('#status')).toContainText('3 chats');
-  await expect(page.locator('#side')).not.toContainText('Artifact folders');
-  await nav(page, 'artifacts').click();
+  await loaded(page, 3);
+  await openArtifacts(page);
+  await expect(page.locator('#side .navhead', { hasText: 'Folders' })).toHaveCount(0);
+  await expect(page.locator('#side .nav[data-view^="artifacts:folder:"], #side .nav[data-view="artifacts:none"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'New folder' })).toHaveCount(0);
+  await check(page, ARTIFACT.visit);
+  await expect(action(page, 'delete')).toBeVisible();
   await expect(action(page, 'folder')).toBeHidden();
   expect(mock.writes()).toEqual([]);
 });
@@ -2371,15 +2483,15 @@ test('111. move artifacts to a folder and out again', async ({ page }) => {
     { kind: 'frame', id: ARTIFACT.visit, to: FOLDER.kitchen, from: null },
     { kind: 'frame', id: ARTIFACT.paint, to: FOLDER.kitchen, from: FOLDER.house },
   ]);
-  await expect(row(page, ARTIFACT.visit).locator('.tag')).toHaveText(['Docs', 'House / Kitchen']);
+  await expect(row(page, ARTIFACT.visit).locator('.c-type, .place')).toHaveText(['Docs', 'House / Kitchen']);
 
   // One artifact goes without a report.
   await row(page, ARTIFACT.visit).locator('.t').click();
-  await expect(page.locator('#preview')).toContainText('Folder: House / Kitchen');
+  await expect(fact(page, 'Folder')).toHaveText('House / Kitchen');
   await row(page, ARTIFACT.visit).click({ button: 'right' });
   await menuItem(page, 'Remove from folder').click();
-  await expect(row(page, ARTIFACT.visit).locator('.tag')).toHaveText(['Docs']);
-  await expect(page.locator('#preview')).not.toContainText('Folder:');
+  await expect(row(page, ARTIFACT.visit).locator('.c-type, .place')).toHaveText(['Docs', '']);
+  await expect(fact(page, 'Folder')).toHaveText('None');
   expect(artifacts().get(ARTIFACT.visit).folder).toBe(null);
 });
 
@@ -2405,32 +2517,34 @@ test('113. drag artifacts onto a folder', async ({ page }) => {
   await row(page, ARTIFACT.visit).dragTo(nav(page, folderView(FOLDER.house)));
   await expect(body(page)).toContainText('2 artifacts moved to “House”.');
   await finishDialog(page);
-  // Nothing happens on a shared folder, a project, a type, or the folder it's in.
-  for (const view of [folderView(FOLDER.team), PROJECT.private, CHANNEL.research, `artifacts:type:${TYPE.docs}`, folderView(FOLDER.house)]) {
+  // Nothing happens on a shared folder, a type, or the folder it's in. Projects aren't there to drop on.
+  for (const view of [PROJECT.private, CHANNEL.research]) await expect(nav(page, view)).toHaveCount(0);
+  for (const view of [folderView(FOLDER.team), `artifacts:type:${TYPE.docs}`, folderView(FOLDER.house)]) {
     await row(page, ARTIFACT.paint).dragTo(nav(page, view));
   }
-  await nav(page, 'all').click();
-  await row(page, chatId(12)).dragTo(nav(page, folderView(FOLDER.house))); // nor for a chat
+  await openAllChats(page);
+  await expect(nav(page, folderView(FOLDER.house))).toHaveCount(0); // nor can a chat go to a folder
   await expect(page.locator('#modal')).toBeHidden();
   expect(mock.writes()).toHaveLength(2);
 });
 
 test('114. make and rename folders', async ({ page }) => {
+  await artifactTab(page).click();
   await page.getByRole('button', { name: 'New folder' }).click();
   await page.locator('[data-f=name]').fill('Attic');
   await confirm(page).click();
   await expect(page.locator('#side .nav[data-view^="artifacts:folder:"] .nl')).toHaveText(['Attic', 'House', 'House / Kitchen', 'Team plans']);
 
   await openArtifacts(page, folderView(FOLDER.house));
-  await pbarButton(page, 'renamefolder').click();
+  await fromPlace(page, 'Rename…');
   await page.locator('[data-f=name]').fill('Home');
   await confirm(page).click();
-  await expect(page.locator('#pbar .pname')).toHaveText('Home');
+  await expect(page.locator('#q')).toHaveAttribute('placeholder', 'Search titles in Home');
   await expect(nav(page, folderView(FOLDER.kitchen)).locator('.nl')).toHaveText('Home / Kitchen');
   expect(mock.writes().at(-1).headers).toEqual({ 'if-match': '1' });
 
   folders().get(FOLDER.house).etag++; // changed meanwhile in claude.ai
-  await pbarButton(page, 'renamefolder').click();
+  await fromPlace(page, 'Rename…');
   await page.locator('[data-f=name]').fill('Our house');
   await confirm(page).click();
   await expect(page.locator('#banner')).toContainText('the folder changed meanwhile; reload and try again');
@@ -2439,12 +2553,12 @@ test('114. make and rename folders', async ({ page }) => {
 
 test('115. deleting a folder keeps what is in it', async ({ page }) => {
   await openArtifacts(page, folderView(FOLDER.kitchen));
-  await pbarButton(page, 'deletefolder').click();
+  await fromPlace(page, 'Delete folder…');
   await expect(dialog(page).locator('h2')).toHaveText('Delete folder “House / Kitchen”?');
   await expect(dialog(page)).toContainText('Nothing in it is deleted: claude.ai moves its 1 artifact to “House”.');
   await page.locator('#modal [data-d=cancel]').click();
   expect(mock.writes()).toEqual([]);
-  await pbarButton(page, 'deletefolder').click();
+  await fromPlace(page, 'Delete folder…');
   await confirm(page).click();
   await expect(nav(page, folderView(FOLDER.kitchen))).toHaveCount(0);
   await expect(nav(page, 'artifacts')).toHaveClass(/on/);
@@ -2462,7 +2576,7 @@ test('115. deleting a folder keeps what is in it', async ({ page }) => {
 
 // ---------------------------------------------------------------- the projects of artifacts
 
-const projectTags = (page, id) => row(page, id).locator('.ptag');
+const projectTags = (page, id) => row(page, id).locator('.c-proj span');
 const fileLists = () => mock.log.filter(e => e.path.endsWith('/files:list'));
 
 test('116. artifacts show the projects they are in', async ({ page }) => {
@@ -2475,14 +2589,18 @@ test('116. artifacts show the projects they are in', async ({ page }) => {
   await expect(projectTags(page, ARTIFACT.visit)).toHaveCount(0);
   await expect(page.locator('.navnote')).toHaveCount(0);
   await row(page, ARTIFACT.ideas).locator('.t').click();
-  await expect(page.locator('#preview')).toContainText('Whiteboard · Private · Cowork project: Research notes · Project: Field Management app · Created');
+  await expect(page.locator('#preview .phead')).toContainText('Whiteboard');
+  await expect(fact(page, 'Can open it')).toHaveText('Only you');
+  await expect(fact(page, 'Cowork')).toHaveText('Research notes');
+  await expect(fact(page, 'Project')).toHaveText('Field Management app');
+  await expect(fact(page, 'Created')).toBeVisible();
   await expect.poll(() => fileLists().map(e => e.body)).toEqual(Object.values(CHANNEL).map(() => ({ recursive: true, limit: 500 })));
   expect(mock.writes()).toEqual([]);
 
   // Out of the project, the chat no longer links the artifact to it.
-  await nav(page, 'all').click();
+  await openAllChats(page);
   await check(page, chatId(ARTIFACT_CHAT));
-  await action(page, 'unproject').click();
+  await fromMore(page, 'Remove from project');
   await confirm(page).click();
   await finishDialog(page);
   await openArtifacts(page);
@@ -2496,10 +2614,14 @@ test('117. projects appear on artifacts already showing, once read', async ({ pa
   await openArtifacts(page);
   await row(page, ARTIFACT.paint).locator('.t').click();
   await check(page, ARTIFACT.paint);
-  await expect(page.locator('#preview .pmeta')).toContainText('Docs · Private · Folder: House');
+  await expect(page.locator('#preview .phead')).toContainText('Docs');
+  await expect(fact(page, 'Can open it')).toHaveText('Only you');
+  await expect(fact(page, 'Folder')).toHaveText('House');
+  await expect(fact(page, 'Cowork')).toHaveCount(0);
   await expect(projectTags(page, ARTIFACT.paint)).toHaveCount(0);
   await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
-  await expect(page.locator('#preview .pmeta')).toContainText('Docs · Private · Cowork project: Research notes · Folder: House');
+  await expect(fact(page, 'Cowork')).toHaveText('Research notes');
+  await expect(fact(page, 'Folder')).toHaveText('House');
   await expect(row(page, ARTIFACT.paint).locator('input')).toBeChecked();
 });
 
@@ -2518,13 +2640,15 @@ test('119. the sidebar says when a Cowork project could not be read', async ({ p
   mock.fail({ method: 'POST', path: `${CHANNEL.research}/files:list`, status: 500 });
   mock.fail({ method: 'GET', path: `${CHANNEL.team}/threads`, status: 500 });
   await page.locator('#reload').click();
+  await artifactTab(page).click();
   await expect(page.locator('.navnote')).toHaveText("Couldn't read all of 2 Cowork projects, so some artifacts may not show their project.");
   await openArtifacts(page);
   await expect(projectTags(page, ARTIFACT.ideas)).toHaveCount(2); // the threads of Research notes were read
   await expect(projectTags(page, ARTIFACT.paint)).toHaveCount(0);
+  await chatTab(page).click();
   await openChannel(page, CHANNEL.team); // opening it reads its threads again
-  await expect(page.locator('.navnote')).toContainText('all of 1 Cowork project,');
   await openArtifacts(page);
+  await expect(page.locator('.navnote')).toContainText('all of 1 Cowork project,');
   await expect(projectTags(page, ARTIFACT.deck)).toHaveText(['Team launch']);
   await page.locator('#reload').click();
   await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
@@ -2542,6 +2666,7 @@ test('120. hide shared projects, folders and artifacts', async ({ page }) => {
   await page.locator('#reload').click();
   await openArtifacts(page);
   await expect(nav(page, folderView(FOLDER.team)).locator('.nc')).toHaveText('1');
+  await expect(mark(page.locator('#side'), 'Shared')).toHaveCount(1);
   await selectChats(page, [ARTIFACT.budget, ARTIFACT.paint]);
   await hideShared(page).check();
   expect(await rowTitles(page)).toEqual(['Site visit notes', 'Floor plan ideas', 'Untitled artifact', 'Paint colors']);
@@ -2549,23 +2674,26 @@ test('120. hide shared projects, folders and artifacts', async ({ page }) => {
   await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('4');
   await expect(page.locator('#side .nav[data-view^="artifacts:type:"] .nl')).toHaveText(['Docs', 'Pages', 'Whiteboard']);
   await expect(page.locator('#side .nav[data-view^="artifacts:folder:"] .nl')).toHaveText(['House', 'House / Kitchen']);
-  for (const id of [PROJECT.shared, CHANNEL.team]) await expect(nav(page, id)).toHaveCount(0);
-  for (const id of [PROJECT.private, PROJECT.archived, CHANNEL.research, CHANNEL.archived]) await expect(nav(page, id)).toBeVisible();
-  await expect(page.locator('#side .tag.shared')).toHaveCount(0);
+  await expect(mark(page.locator('#side'), 'Shared')).toHaveCount(0);
 
   // The person's own chats stay, and the pickers leave out what's hidden.
-  await nav(page, 'all').click();
+  await openAllChats(page);
+  for (const id of [PROJECT.shared, CHANNEL.team]) await expect(nav(page, id)).toHaveCount(0);
+  for (const id of [PROJECT.private, PROJECT.archived, CHANNEL.research, CHANNEL.archived]) await expect(nav(page, id)).toBeVisible();
+  await expect(mark(page.locator('#side'), 'Shared')).toHaveCount(0);
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
   await check(page, importable()[0].uuid);
   await action(page, 'move').click();
   await expect(page.locator('label.pick .pn')).toHaveText(['Field Management app', 'New project…']);
   await page.keyboard.press('Escape');
-  await action(page, 'import').click();
+  await fromMore(page, 'Import into Cowork project…');
   await expect(page.locator('label.pick .pn')).toHaveText(['Research notes']);
   await page.keyboard.press('Escape');
 
   await hideShared(page).uncheck();
-  for (const id of [PROJECT.shared, CHANNEL.team, folderView(FOLDER.team)]) await expect(nav(page, id)).toBeVisible();
+  for (const id of [PROJECT.shared, CHANNEL.team]) await expect(nav(page, id)).toBeVisible();
+  await artifactTab(page).click();
+  await expect(nav(page, folderView(FOLDER.team))).toBeVisible();
   await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('7');
   expect(mock.writes().filter(w => !w.path.endsWith('/thread_import_check'))).toEqual([]);
 });
@@ -2575,10 +2703,11 @@ test('121. hiding what is open shows the full list', async ({ page }) => {
     [PROJECT.shared, 'all'], [CHANNEL.team, 'all'], [folderView(FOLDER.team), 'artifacts'], [`artifacts:type:${TYPE.sheets}`, 'artifacts'],
     [PROJECT.private, PROJECT.private], [`artifacts:type:${TYPE.docs}`, `artifacts:type:${TYPE.docs}`],
   ]) {
+    await (view.startsWith('artifacts') ? artifactTab : chatTab)(page).click();
     await nav(page, view).click();
     await hideShared(page).check();
     await expect(openView(page)).toHaveAttribute('data-view', list);
-    await expect(page.locator('#pbar')).toBeVisible({ visible: list === PROJECT.private });
+    await expect(page.locator('#placeacts')).toBeVisible({ visible: list === PROJECT.private });
     await hideShared(page).uncheck();
   }
 });
@@ -2587,7 +2716,7 @@ test('122. the setting is remembered, and hides new shared projects', async ({ p
   await hideShared(page).check();
   await page.reload();
   await page.getByRole('button', { name: 'Organize chats' }).click();
-  await expect(page.locator('#status')).toContainText(`${TEAM_CHAT_COUNT} chats`);
+  await loaded(page);
   await expect(hideShared(page)).toBeChecked();
   await expect(nav(page, PROJECT.shared)).toHaveCount(0);
 
@@ -2604,17 +2733,22 @@ test('122. the setting is remembered, and hides new shared projects', async ({ p
 test('123. with every Cowork project hidden, a new one can still be made', async ({ page }) => {
   for (const id of [CHANNEL.research, CHANNEL.archived]) mock.org(TEAM_ORG).channels.get(id).members = 2;
   await page.locator('#reload').click();
-  await expect(nav(page, CHANNEL.research).locator('.tag.shared')).toBeVisible();
+  await expect(mark(nav(page, CHANNEL.research), 'Shared')).toBeVisible();
   await hideShared(page).check();
   await expect(page.locator(`#side .nav[data-view^="chan_"]`)).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'New Cowork project' })).toBeVisible();
-  await expect(action(page, 'import')).toBeHidden();
+  await check(page, importable()[0].uuid);
+  await action(page, 'more').click();
+  await expect(menuItem(page, 'Move to project…')).toBeVisible();
+  await expect(menuItem(page, 'Import into Cowork project…')).toHaveCount(0);
 });
 
 // ---------------------------------------------------------------- groups
 
 const groupMenu = page => page.getByRole('combobox', { name: 'Group', exact: true });
 const groupHeads = page => page.locator('.ghead');
+// Each heading's name, what kind it is, and how many are in it.
+const headCounts = page => groupHeads(page).evaluateAll(heads => heads.map(h => [...h.querySelectorAll('.gname, .tag, svg[role=img] title, .nc')].map(e => e.textContent).join('')));
 // The list as [heading, titles] pairs.
 const groupsShown = page => page.locator('.group').evaluateAll(groups => groups.map(g => [
   g.querySelector('.gname').textContent, [...g.querySelectorAll('.t')].map(t => t.textContent.replace(/^[●★]+/, '')),
@@ -2629,7 +2763,7 @@ test('124. group artifacts by project', async ({ page }) => {
   expect(await groupsShown(page)).toEqual([
     ['Field Management app', ['Floor plan ideas']], ['Research notes', ['Floor plan ideas', 'Paint colors']], ['Team launch', ['Launch deck']], none,
   ]);
-  await expect(groupHeads(page)).toHaveText(['Field Management app1', 'Research notesCowork2', 'Team launchCowork1', 'No project found4']);
+  await expect.poll(() => headCounts(page)).toEqual(['Field Management app1', 'Research notesCowork2', 'Team launchCowork1', 'No project found4']);
 
   // The sort order, search and sidebar entries work inside the groups.
   await page.locator('#sort').selectOption('oldest');
@@ -2638,13 +2772,13 @@ test('124. group artifacts by project', async ({ page }) => {
   await page.locator('#q').fill('co');
   expect(await groupsShown(page)).toEqual([['Research notes', ['Paint colors']]]);
   await page.locator('#q').fill('nothing like it');
-  await expect(page.locator('#list')).toHaveText('No artifacts match.');
+  await expect(page.locator('#list')).toHaveText('No artifacts match. Search looks at titles, not at what’s in them.');
   await page.locator('#q').fill('');
   await openArtifacts(page, `artifacts:type:${TYPE.docs}`);
   expect(await groupsShown(page)).toEqual([['Research notes', ['Paint colors']], ['No project found', ['Site visit notes']]]);
 
   // Chats have a setting of their own, and each is remembered.
-  await nav(page, 'all').click();
+  await openAllChats(page);
   await expect(groupHeads(page)).toHaveCount(0);
   await expect(groupMenu(page)).toHaveValue('');
   await page.reload();
@@ -2669,7 +2803,7 @@ test('125. an artifact in several projects is listed under each, and counted onc
     ['Field Management app', ['Floor plan ideas']], ['Research notes', ['Site visit notes', 'Floor plan ideas', 'Paint colors']],
     ['Team launch', ['Site visit notes', 'Launch deck']], ['No project found', ['Kitchen budget', 'Tile calculator', 'Untitled artifact']],
   ]);
-  await expect(page.locator('#allLabel')).toHaveText('Select all 7 shown');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 7');
 
   const visit = row(page, ARTIFACT.visit).locator('input');
   await visit.last().click();
@@ -2715,23 +2849,26 @@ const artifactLists = rel => mock.log.filter(e => e.path === '/api/frame/artifac
 
 async function openShared(page, view) {
   shareWithMe(mock.org(TEAM_ORG));
+  await artifactTab(page).click();
   await page.locator('#reload').click();
   await expect(nav(page, 'artifacts:shared')).toBeVisible();
   await openArtifacts(page, view);
 }
 
 test('127. list artifacts others shared, to view only', async ({ page }) => {
+  await artifactTab(page).click();
+  await expect(nav(page, 'artifacts')).toBeVisible();
   await expect(nav(page, 'artifacts:shared')).toHaveCount(0); // nothing is shared yet
   await openShared(page);
   await expect(nav(page, 'artifacts').locator('.nc')).toHaveText('10');
   await expect(nav(page, `artifacts:type:${TYPE.docs}`).locator('.nc')).toHaveText('3');
-  await expect(row(page, THEIRS.crew).locator('.m')).toContainText('SheetsSharedby Zoe Third');
+  await expect(row(page, THEIRS.crew).locator('.c-type, .c-open')).toHaveText(['Sheets', 'From Zoe Third']);
 
   // They can't be selected, one by one, in a range or all at once.
-  await expect(row(page, THEIRS.safety).locator('input')).toBeDisabled();
+  await expect(row(page, THEIRS.safety).locator('input')).toHaveCount(0);
   await row(page, THEIRS.safety).locator('.t').click({ modifiers: ['ControlOrMeta'] });
   await expect(page.locator('#count')).toHaveText('');
-  await expect(page.locator('#allLabel')).toHaveText('Select all 7 shown that are yours');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 7 of yours');
   await row(page, ARTIFACT.visit).locator('input').click();
   await row(page, ARTIFACT.paint).locator('input').click({ modifiers: ['Shift'] });
   await expect(page.locator('#count')).toHaveText('7 selected');
@@ -2739,7 +2876,10 @@ test('127. list artifacts others shared, to view only', async ({ page }) => {
   await expect(row(page, THEIRS.crew)).toHaveAttribute('draggable', 'false');
 
   await row(page, THEIRS.safety).locator('.t').click();
-  await expect(page.locator('#preview .pmeta')).toContainText('Docs · Shared · Shared by Another Person · Created');
+  await expect(page.locator('#preview .phead')).toContainText('Docs');
+  await expect(fact(page, 'From')).toHaveText('Another Person');
+  await expect(fact(page, 'Can open it')).toHaveText('Specific people');
+  await expect(fact(page, 'Created')).toBeVisible();
   await expect(page.locator('#preview').getByRole('button', { name: 'Rename' })).toHaveCount(0);
   await row(page, THEIRS.safety).click({ button: 'right' });
   await expect(page.locator('#menu [role=menuitem]')).toHaveText(['Open in new tab ↗']);
@@ -2747,8 +2887,8 @@ test('127. list artifacts others shared, to view only', async ({ page }) => {
 
   await openArtifacts(page, 'artifacts:shared');
   expect(await rowTitles(page)).toEqual(['Safety checklist', 'Crew schedule', 'Open day poster']);
-  await expect(row(page, THEIRS.poster).locator('.m')).toContainText('PagesPublicby someone else');
-  await expect(page.locator('#allLabel')).toHaveText('Select all 0 shown that are yours');
+  await expect(row(page, THEIRS.poster).locator('.c-type, .c-open')).toHaveText(['Pages', 'From someone else']);
+  await expect(page.locator('#allLabel')).toHaveText('View only');
   await hideShared(page).check();
   await expect(openView(page)).toHaveAttribute('data-view', 'artifacts');
   await expect(nav(page, 'artifacts:shared')).toHaveCount(0);
@@ -2784,13 +2924,15 @@ test('129. collapse and expand groups', async ({ page }) => {
   await heading(page, 'Research notes').click();
   await expect(heading(page, 'Research notes')).toHaveAttribute('aria-expanded', 'false');
   await expect(heading(page, 'Research notes')).toBeFocused();
-  await expect(groupHeads(page)).toHaveText(['Field Management app1', 'Research notesCowork2', 'Team launchCowork1', 'No project found4']);
+  await expect.poll(() => headCounts(page)).toEqual(['Field Management app1', 'Research notesCowork2', 'Team launchCowork1', 'No project found4']);
   await expect(row(page, ARTIFACT.paint)).toHaveCount(0);
   await expect(row(page, ARTIFACT.ideas)).toHaveCount(1); // still in its other project
 
   // What a closed group holds isn't shown, so "Select all" leaves it alone.
   await expect(page.locator('#count')).toHaveText('1 selected (1 not shown)');
-  await expect(page.locator('#allLabel')).toHaveText('Select all 6 shown');
+  await clearSelection(page);
+  await expect(page.locator('#allLabel')).toHaveText('Select all 6');
+  await page.locator('#back').click();
   await page.locator('#all').check();
   await expect(page.locator('#count')).toHaveText('7 selected (1 not shown)');
   await page.locator('#all').uncheck();
@@ -2803,20 +2945,22 @@ test('129. collapse and expand groups', async ({ page }) => {
   await expect(row(page, ARTIFACT.paint).locator('input')).toBeChecked();
 
   await openArtifacts(page);
+  await expect(page.locator('#foldall')).toBeHidden(); // not while something is ticked
+  await clearSelection(page);
   await page.locator('#foldall').click();
   await expect(page.locator('.row')).toHaveCount(0);
   await expect(groupHeads(page)).toHaveCount(4);
-  await expect(page.locator('#allLabel')).toHaveText('Select all 0 shown');
+  await expect(page.locator('#allLabel')).toHaveText('Select all 0');
   await expect(page.locator('#all')).not.toBeChecked();
   await heading(page, 'Team launch').click();
-  await expect(page.locator('#foldall')).toHaveText('Collapse all');
+  await expect(page.locator('#foldall')).toHaveText('Close all groups');
   await page.locator('#foldall').click();
-  await expect(page.locator('#foldall')).toHaveText('Expand all');
+  await expect(page.locator('#foldall')).toHaveText('Open all groups');
   await page.locator('#foldall').click();
   await expect(page.locator('.row')).toHaveCount(8);
 
   await groupMenu(page).selectOption('type'); // another grouping has groups of its own
-  await expect(page.locator('#foldall')).toHaveText('Collapse all');
+  await expect(page.locator('#foldall')).toHaveText('Close all groups');
 });
 
 test('130. closing a group from further down keeps its heading in view', async ({ page }) => {
@@ -2824,11 +2968,13 @@ test('130. closing a group from further down keeps its heading in view', async (
   expect(await headings(page)).toEqual(['Contracts', 'Field Management app', 'Old archived project', 'No project']);
   await expect(page.locator('.row')).toHaveCount(TEAM_CHAT_COUNT);
   const list = page.locator('#list');
-  await list.evaluate(el => { el.scrollTop = 1800; });
+  await list.evaluate(el => { el.scrollTop = 1200; });
   const top = async name => Math.round((await group(page, name).boundingBox()).y - (await list.boundingBox()).y);
   expect(await top('Field Management app')).toBeLessThan(0);
   await expect(heading(page, 'Field Management app')).toBeInViewport(); // its heading sticks to the top
-  await heading(page, 'Field Management app').click();
+  // Clicked where it is. A locator's click would scroll the list by a few pixels first.
+  const at = await heading(page, 'Field Management app').boundingBox();
+  await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
   expect(await top('Field Management app')).toBeCloseTo(0);
   await expect(heading(page, 'Field Management app')).toBeInViewport();
   await expect(heading(page, 'Old archived project')).toBeInViewport();
@@ -2849,7 +2995,7 @@ test.describe('groups by time', () => {
     expect(await headings(page)).toEqual([...recent, ...months].map(g => g[0]).reverse());
     await page.locator('#sort').selectOption('updated');
 
-    await nav(page, 'all').click();
+    await openAllChats(page);
     for (const [by, field] of [['used', 'updated_at'], ['created', 'created_at']]) {
       await groupMenu(page).selectOption(by);
       const expected = new Map();
@@ -2925,11 +3071,11 @@ test('134. group artifacts by who shared them, who can open them, type and folde
   mock.org(TEAM_ORG).sharedArtifacts.get(THEIRS.safety).audience = undefined; // claude.ai doesn't say
   await page.locator('#reload').click();
   await expect.poll(() => headings(page)).toEqual(['Anyone with the link', 'Your organization', 'People who can open its folder', 'Shared', 'Only you']);
-  await expect(row(page, THEIRS.safety).locator('.tag.shared')).toHaveText('Shared');
+  await expect(row(page, THEIRS.safety).locator('.c-open')).toHaveText('From Another Person');
   await groupMenu(page).selectOption('type');
   expect(await headings(page)).toEqual(['Docs', 'Pages', 'Sheets', 'Slides', 'Whiteboard']);
   await groupMenu(page).selectOption('folder');
-  await expect(groupHeads(page)).toHaveText(['House1', 'Team plansShared1', 'No folder8']);
+  await expect.poll(() => headCounts(page)).toEqual(['House1', 'Team plansShared1', 'No folder8']);
   await hideShared(page).check();
   await groupMenu(page).selectOption('person');
   expect(await groupsShown(page)).toEqual([['Not shared', mine]]);

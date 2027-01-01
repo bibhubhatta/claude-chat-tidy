@@ -34,18 +34,23 @@ export const S = {
   loading: false,
   busy: false,
   // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
-  // 'artifacts' | 'artifacts:pinned' | 'artifacts:shared' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
+  // 'artifacts' | 'artifacts:none' | 'artifacts:pinned' | 'artifacts:shared' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
   view: 'all',
   hideShared: readSetting(HIDE_SHARED_KEY) === '1', // leave shared projects, folders and artifacts out of the sidebar, lists and pickers
   groupBy: readGroupings(), // kind of list -> how it's grouped, or '' when it isn't
   collapsed: new Set(), // the groups that are closed, as groupKey names them
   people: new Map(),    // account id in the Cowork API -> name, or '' when claude.ai didn't give one
+  tabs: {},             // what the tab that isn't open goes back to: its view, search, filter and order
   query: '',
   ageDays: 0,
   sort: 'updated',
   selected: new Set(),
   anchor: null,         // last clicked row, for shift-click ranges: { id, at }, its uuid and place in S.visible
+  before: null,         // the selection as it was before a whole list or group was ticked, or null
   visible: [],          // uuids in display order; one listed under several projects repeats
+  groups: [],           // the groups of the list, or [] when it isn't grouped
+  total: 0,             // how many items the open sidebar entry has
+  filtered: false,      // whether the search or the filter leaves some of them out
   previewId: null,
   previewSeq: 0,
   drag: null,           // uuids of the chats being dragged

@@ -1,16 +1,17 @@
 // The organizer’s elements and their events.
 
+import { icon } from './icons.js';
 import { S, ui } from './state.js';
 import { assert } from './util.js';
-import { folderView, itemById, picked, pickedItems, selectable } from './lookup.js';
+import { itemById, picked, pickedItems, selectable } from './lookup.js';
 import { action, guard } from './actions.js';
 import { renameOne } from './bulk.js';
 import { dropMove, dropTarget, endDrag, markDrop, onDragStart } from './drag.js';
 import { importChats } from './import.js';
 import { renderList, renderSelection } from './list.js';
-import { openView, reload, setGrouping, setHideShared, toggleAllGroups, toggleGroup } from './load.js';
+import { openTab, openView, reload, setGrouping, setHideShared, toggleAllGroups, toggleGroup } from './load.js';
 import {
-  channelMenu, closeMenu, folderMenu, itemMenu, menuRuns, onMenuKey, openMenu, openSelectionMenu, projectMenu,
+  closeMenu, itemMenu, menuRuns, onMenuKey, openMenu, openMenuAt, openPlaceMenu, openSelectionMenu, placeMenu,
 } from './menu.js';
 import { fileArtifacts, fileChats } from './move.js';
 import { closePreview, openPreview, refocus } from './preview.js';
@@ -23,107 +24,118 @@ export function buildApp(root) {
   app.innerHTML = `
     <header>
       <strong class="brand">Chat Tidy</strong>
+      <div class="tabs" id="tabs" role="group" aria-label="What to organize"></div>
+      <span class="grow"></span>
+      <label class="opt" title="Leave shared projects, folders and artifacts out of the sidebar, lists and pickers"><input type="checkbox" id="hideshared"> Hide shared</label>
       <select id="org" aria-label="Account" hidden></select>
       <span id="status" class="muted"></span>
-      <span class="grow"></span>
       <button type="button" id="reload">Reload</button>
-      <button type="button" id="close" aria-label="Close" title="Close (Esc)">✕</button>
+      <button type="button" id="close" aria-label="Close" title="Close (Esc)">${icon('close')}</button>
     </header>
     <div id="banner" class="banner" role="alert" hidden></div>
     <div class="body">
-      <nav id="side" aria-label="Projects"></nav>
-      <section class="main">
-        <div id="pbar" class="pbar" hidden></div>
+      <nav id="side" aria-label="Places"></nav>
+      <section class="main" id="main">
         <div class="tools">
-          <input id="q" type="search" placeholder="Search titles   ( / )" aria-label="Search titles">
-          <select id="age" aria-label="Last used">
-            <option value="0">Any time</option>
-            <option value="30">Not used in 30 days</option>
-            <option value="90">Not used in 90 days</option>
-            <option value="180">Not used in 6 months</option>
-            <option value="365">Not used in a year</option>
-          </select>
-          <select id="sort" aria-label="Sort">
-            <option value="updated">Recently used</option>
-            <option value="oldest">Least recently used</option>
-            <option value="created">Newest</option>
-            <option value="title">Title</option>
-          </select>
-          <select id="group" aria-label="Group"></select>
-          <span class="opts">
-            <button type="button" class="link" id="foldall"></button>
-            <label class="opt" title="Leave shared projects, folders and artifacts out of the sidebar, lists and pickers"><input type="checkbox" id="hideshared"> Hide shared</label>
-          </span>
+          <label class="find">${icon('search')}<input id="q" type="search" aria-label="Search titles"><kbd>/</kbd></label>
+          <span class="filter"><select id="age" aria-label="Last used"></select><button type="button" id="noage" aria-label="Clear this filter" title="Clear this filter">${icon('close')}</button></span>
+          <span class="filter"><select id="sort" aria-label="Sort">
+            <option value="updated">Recently used first</option>
+            <option value="created">Newest first</option>
+            <option value="oldest">Least recently used first</option>
+            <option value="title">By title</option>
+          </select></span>
+          <span class="filter"><select id="group" aria-label="Group"></select></span>
         </div>
-        <div class="selbar">
-          <label class="all"><input type="checkbox" id="all"> <span id="allLabel">Select all</span></label>
-          <span id="count" class="muted"></span>
-          <span class="grow"></span>
-          <button type="button" data-act="move">Move to project</button>
-          <button type="button" data-act="unproject">Remove from project</button>
-          <button type="button" data-act="import" hidden>Import to Cowork</button>
-          <button type="button" data-act="folder" hidden>Move to folder</button>
-          <button type="button" data-act="rename">Rename</button>
-          <button type="button" data-act="pin">Pin</button>
-          <button type="button" data-act="resolve" hidden>Resolve</button>
-          <button type="button" data-act="reopen" hidden>Reopen</button>
-          <button type="button" data-act="duplicate" hidden>Duplicate</button>
-          <button type="button" data-act="export">Export</button>
-          <button type="button" data-act="more" aria-haspopup="menu">More ▾</button>
-          <button type="button" data-act="archive">Archive</button>
-          <button type="button" data-act="delete" class="danger-outline">Delete</button>
-          <button type="button" data-act="clear">Clear</button>
+        <div class="selbar" id="selbar">
+          <label class="tick"><input type="checkbox" id="all" aria-label="Select all shown"></label>
+          <label class="all" id="allLabel" for="all"></label>
+          <strong id="count"></strong>
+          <span id="total" class="muted"></span>
+          <button type="button" class="link" id="showall">Show all</button>
+          <button type="button" class="link" id="clear">Clear</button>
+          <button type="button" class="link" id="back"></button>
+          <button type="button" class="link" id="foldall"></button>
+          <button type="button" class="link" id="placeacts" aria-haspopup="menu"></button>
+          <button type="button" class="verb primary" data-act="move">Move to project…</button>
+          <button type="button" class="verb primary" data-act="folder">Move to folder…</button>
+          <button type="button" class="verb" data-act="resolve">Resolve</button>
+          <button type="button" class="verb" data-act="reopen">Reopen</button>
+          <button type="button" class="verb" data-act="archive"></button>
+          <button type="button" class="verb fold2" data-act="duplicate">Duplicate</button>
+          <button type="button" class="verb danger-text fold3" data-act="delete"></button>
+          <button type="button" class="verb fold1" data-act="pin"></button>
+          <button type="button" class="verb fold1" data-act="rename">Rename</button>
+          <button type="button" class="verb fold1" data-act="export">Export</button>
+          <button type="button" class="verb" data-act="more" aria-haspopup="menu">More ${icon('down')}</button>
+          <span class="cols" id="cols"></span>
         </div>
         <div id="list"></div>
       </section>
-      <aside id="preview" hidden></aside>
+      <aside id="preview" aria-label="Preview" hidden></aside>
     </div>
     <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>
     <div id="menu" class="menu" role="menu" hidden></div>
     <div id="ghost" class="ghost" aria-hidden="true"></div>`;
   root.appendChild(app);
-  const $ = id => app.querySelector('#' + id);
-  const refs = {
-    app, org: $('org'), status: $('status'), banner: $('banner'), side: $('side'), pbar: $('pbar'), q: $('q'), age: $('age'),
-    sort: $('sort'), all: $('all'), allLabel: $('allLabel'), count: $('count'), list: $('list'),
-    preview: $('preview'), modal: $('modal'), dialog: app.querySelector('.dialog'), reload: $('reload'), ghost: $('ghost'),
-    menu: $('menu'), group: $('group'), foldall: $('foldall'),
-  };
-  refs.group.addEventListener('change', () => setGrouping(refs.group.value));
-  refs.foldall.addEventListener('click', toggleAllGroups);
-  $('hideshared').checked = S.hideShared;
-  $('hideshared').addEventListener('change', e => setHideShared(e.target.checked));
+  const refs = { app, dialog: app.querySelector('.dialog') };
+  for (const el of app.querySelectorAll('[id]')) refs[el.id] = el;
 
-  $('close').addEventListener('click', () => S.close());
+  refs.tabs.addEventListener('click', e => {
+    const tab = e.target.closest('[data-tab]');
+    if (tab) openTab(tab.dataset.tab);
+  });
+  refs.hideshared.checked = S.hideShared;
+  refs.hideshared.addEventListener('change', () => setHideShared(refs.hideshared.checked));
+  refs.close.addEventListener('click', () => S.close());
   refs.reload.addEventListener('click', () => guard(reload));
   refs.org.addEventListener('change', () => {
     S.org = refs.org.value;
     S.selected.clear();
+    S.before = null;
+    S.tabs = {};
     S.view = 'all';
     closePreview();
     guard(reload);
   });
+
   refs.q.addEventListener('input', () => { S.query = refs.q.value; renderList(); });
   refs.age.addEventListener('change', () => { S.ageDays = Number(refs.age.value); renderList(); });
   refs.sort.addEventListener('change', () => { S.sort = refs.sort.value; renderList(); });
-  refs.all.addEventListener('change', () => {
-    pick(S.visible, refs.all.checked);
-    renderSelection();
+  refs.group.addEventListener('change', () => setGrouping(refs.group.value));
+  refs.noage.addEventListener('click', () => { S.ageDays = 0; renderList(); refs.age.focus(); });
+  refs.showall.addEventListener('click', () => {
+    S.ageDays = 0;
+    S.query = refs.q.value = '';
+    renderList();
+    refocus();
   });
+
+  refs.all.addEventListener('change', () => pickAll(S.visible, refs.all.checked));
+  refs.clear.addEventListener('click', () => pickAll([...picked()], false));
+  refs.back.addEventListener('click', () => {
+    picked().clear();
+    for (const id of S.before) picked().add(id);
+    S.before = null;
+    renderSelection();
+    refocus();
+  });
+  refs.foldall.addEventListener('click', toggleAllGroups);
+  refs.placeacts.addEventListener('click', () => openPlaceMenu(S.view, refs.placeacts));
+  refs.selbar.addEventListener('click', e => {
+    const btn = e.target.closest('.verb');
+    if (!btn) return;
+    if (btn.dataset.act === 'more') openSelectionMenu(btn);
+    else action(btn.dataset.act);
+  });
+
   refs.side.addEventListener('click', e => {
     const act = e.target.closest('[data-act]');
+    if (act?.dataset.act === 'placemenu') return openPlaceMenu(act.previousElementSibling.dataset.view, act);
     if (act) return void action(act.dataset.act);
     const nav = e.target.closest('[data-view]');
     if (nav) openView(nav.dataset.view);
   });
-  for (const bar of [app.querySelector('.selbar'), refs.pbar]) {
-    bar.addEventListener('click', e => {
-      const btn = e.target.closest('button[data-act]');
-      if (!btn || btn.disabled) return;
-      if (btn.dataset.act === 'more') openSelectionMenu(btn);
-      else action(btn.dataset.act);
-    });
-  }
   refs.list.addEventListener('click', onListClick);
   refs.list.addEventListener('dragstart', onDragStart);
   refs.list.addEventListener('dragend', endDrag);
@@ -142,7 +154,7 @@ export function buildApp(root) {
     endDrag();
     if (!drop) return;
     e.preventDefault();
-    guard(() => (drop.folder ? fileArtifacts(drop.artifacts, drop.folder)
+    guard(() => (drop.artifacts ? fileArtifacts(drop.artifacts, drop.folder)
       : drop.channelId ? importChats(drop.chats, drop.channelId)
       : drop.section ? fileChats(drop.chats, drop.section)
       : dropMove(drop.chats, drop.targetId)));
@@ -150,19 +162,15 @@ export function buildApp(root) {
   refs.list.addEventListener('contextmenu', e => {
     const row = e.target.closest('.row');
     if (!row || e.target.closest('a') || S.busy) return; // the ↗ link keeps the browser's own menu
-    const items = gestureChats(row.dataset.id);
     e.preventDefault();
-    openMenu(e.clientX, e.clientY, itemMenu(items), row);
+    openMenu(e.clientX, e.clientY, itemMenu(gestureChats(row.dataset.id)), row);
   });
   refs.side.addEventListener('contextmenu', e => {
     const nav = e.target.closest('.nav[data-view]');
-    if (!nav || S.busy) return;
-    const p = S.projects.find(x => x.uuid === nav.dataset.view);
-    const ch = S.channels.find(x => x.id === nav.dataset.view);
-    const folder = S.folders?.find(f => folderView(f) === nav.dataset.view);
-    if (!p && !ch && !folder) return;
+    const items = nav && !S.busy && placeMenu(nav.dataset.view);
+    if (!items) return;
     e.preventDefault();
-    openMenu(e.clientX, e.clientY, p ? projectMenu(p) : ch ? channelMenu(ch) : folderMenu(folder), nav);
+    openMenu(e.clientX, e.clientY, items, nav);
   });
   refs.menu.addEventListener('click', e => {
     if (e.target.closest('a')) return void closeMenu(); // the browser opens the link
@@ -200,13 +208,18 @@ export function buildApp(root) {
 }
 
 function onListClick(e) {
+  const box = e.target.closest('[data-pick=group]');
+  if (box) return pickAll(S.groups.find(g => g.id === box.closest('.group').dataset.group).items.map(c => c.uuid), box.checked);
   const heading = e.target.closest('.ghead button');
   if (heading) return toggleGroup(heading.closest('.group').dataset.group);
   const row = e.target.closest('.row');
   if (!row) return;
   const id = row.dataset.id;
-  if (e.target.matches('input[type=checkbox]')) return toggle(row, e.target.checked, e.shiftKey);
-  if (e.target.closest('a')) return; // the open-in-new-tab link
+  if (e.target.matches('[data-pick]')) return toggle(row, e.target.checked, e.shiftKey);
+  if (e.target.closest('a, .tick')) return; // the open-in-new-tab link, or the label whose box gets a click of its own
+  const more = e.target.closest('[data-act=rowmenu]');
+  if (more) return openMenuAt(more, itemMenu(gestureChats(id)), row);
+  if (itemById(id).owner) return openPreview(id);
   if (e.ctrlKey || e.metaKey) return toggle(row, !picked().has(id), false);
   if (e.shiftKey) return toggle(row, true, true);
   openPreview(id);
@@ -219,6 +232,16 @@ function toggle(row, on, range) {
   const from = range ? anchorAt() : -1;
   pick(from < 0 ? [id] : S.visible.slice(Math.min(from, at), Math.max(from, at) + 1), on);
   S.anchor = { id, at };
+  S.before = null;
+  renderSelection();
+}
+
+// Ticks or clears a whole list or group. That can replace a selection made by
+// hand, so the one before it can be brought back.
+function pickAll(ids, on) {
+  const before = new Set(picked());
+  pick(ids, on);
+  S.before = before.size > 0 && before.size !== picked().size ? before : null;
   renderSelection();
 }
 
