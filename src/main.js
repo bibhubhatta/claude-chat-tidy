@@ -1,0 +1,54 @@
+// The launch button, and opening and closing the organizer.
+
+import { S, ui } from './state.js';
+import { applyStyles, isDark } from './util.js';
+import { buildApp } from './app.js';
+import css from './styles.css';
+import { start } from './load.js';
+import { closeMenu } from './menu.js';
+
+function main() {
+  const host = document.createElement('div');
+  host.id = 'claude-chat-tidy';
+  const attach = () => { if (!host.isConnected) (document.body || document.documentElement).appendChild(host); };
+  attach();
+  setInterval(attach, 3000); // claude.ai's page code may replace the body
+  const root = host.attachShadow({ mode: 'open' });
+  applyStyles(root, css);
+  const launch = document.createElement('button');
+  launch.className = 'launch';
+  launch.type = 'button';
+  launch.textContent = 'Organize chats';
+  launch.title = 'Open Claude Chat Tidy (Alt+Shift+O)';
+  launch.addEventListener('click', open);
+  root.appendChild(launch);
+
+  function open() {
+    attach();
+    host.dataset.theme = isDark() ? 'dark' : 'light';
+    if (!ui.app) {
+      Object.assign(ui, buildApp(root));
+      start();
+    }
+    ui.app.hidden = false;
+    launch.hidden = true;
+    ui.q.focus();
+  }
+  function close() {
+    if (!ui.app || S.busy) return;
+    closeMenu();
+    ui.app.hidden = true;
+    launch.hidden = false;
+  }
+  S.close = close;
+
+  if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Organize chats', open);
+  document.addEventListener('keydown', e => {
+    if (e.altKey && e.shiftKey && e.code === 'KeyO') {
+      e.preventDefault();
+      if (ui.app && !ui.app.hidden) close(); else open();
+    }
+  }, true);
+}
+
+main();

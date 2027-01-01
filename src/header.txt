@@ -1,0 +1,15 @@
+// ==UserScript==
+// @name         Claude Chat Tidy
+// @namespace    claude-chat-tidy
+// @version      0.14.0
+// @description  Organize claude.ai chats in bulk: move them into projects or import them into Cowork projects, sort them into sections, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
+// @match        https://claude.ai/*
+// @grant        GM_registerMenuCommand
+// @inject-into  content
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+// Uses claude.ai's internal web API, the same calls the claude.ai web app makes.
+// It is unofficial and can change without notice; when a call fails, the
+// organizer stops and shows the error rather than guessing.

@@ -1,0 +1,232 @@
+// Finding and describing what’s loaded.
+
+import { NO_SIDEBAR, NOT_ALLOWED, THREAD_STATUS } from './constants.js';
+import { S } from './state.js';
+
+export function chatById(id) {
+  return S.chats.find(c => c.uuid === id);
+}
+
+// The list shows chats, the open Cowork project's threads, or artifacts, each
+// with a selection of its own. These five answer for whichever is showing.
+export function viewKind() {
+  return viewChannel() ? 'thread' : viewsArtifacts() ? 'artifact' : 'chat';
+}
+
+export function listItems() {
+  return { chat: S.chats, thread: S.threads, artifact: S.artifacts }[viewKind()];
+}
+
+export function picked() {
+  return { chat: S.selected, thread: S.pickedThreads, artifact: S.pickedArtifacts }[viewKind()];
+}
+
+export function pickedItems() {
+  return listItems().filter(c => picked().has(c.uuid));
+}
+
+export function itemById(id) {
+  return listItems().find(c => c.uuid === id) || chatById(id);
+}
+
+// These ids without other people's artifacts, which can only be viewed.
+export function selectable(ids) {
+  const theirs = new Set(S.artifacts.filter(a => a.owner).map(a => a.uuid));
+  return ids.filter(id => !theirs.has(id));
+}
+
+export function itemPath(c) {
+  return c.artifact ? c.path : c.thread ? `${channelPath(c.channel)}?thread=${encodeURIComponent(c.uuid)}` : `/chat/${c.uuid}`;
+}
+
+export function nounFor(items) {
+  return items[0].thread ? 'thread' : items[0].artifact ? 'artifact' : 'chat';
+}
+
+export function viewsArtifacts() {
+  return S.view === 'artifacts' || S.view.startsWith('artifacts:');
+}
+
+// How the list showing is grouped, or '' when it isn't.
+export function grouping() {
+  return S.groupBy[viewKind()];
+}
+
+// Whether the list has a heading for each project artifacts are in, which reading a Cowork project can change.
+export function showsProjectGroups() {
+  return viewsArtifacts() && grouping() === 'project';
+}
+
+// The name S.collapsed has for a group of the list showing. A project closed
+// in one list of artifacts is closed in the others.
+export function groupKey(id) {
+  return `${viewKind()}:${grouping()}:${id}`;
+}
+
+export function groupSelector(id) {
+  return `.group[data-group="${CSS.escape(id)}"]`;
+}
+
+// The sidebar entry for an artifact's type.
+export function typeView(a) {
+  return `artifacts:type:${a.type}`;
+}
+
+export function folderView(f) {
+  return `artifacts:folder:${f.id}`;
+}
+
+export function viewFolder() {
+  return S.folders?.find(f => folderView(f) === S.view);
+}
+
+export function folderOf(a) {
+  return S.folders?.find(f => f.id === a.folder);
+}
+
+// The projects an artifact is in: Cowork projects that have it among their
+// files or made it in a thread, and projects with a chat started with it.
+export function projectsOf(a) {
+  const chats = S.chats.filter(c => c.started_with === a.uuid && c.project_uuid);
+  return [
+    ...S.channels.filter(ch => [S.threadArtifacts, S.fileArtifacts].some(known => known.get(ch.id)?.has(a.uuid))).map(ch => ({ id: ch.id, kind: 'Cowork project', name: ch.name })),
+    ...new Map(chats.map(c => [c.project_uuid, { id: c.project_uuid, kind: 'Project', name: projectName(c) }])).values(),
+  ];
+}
+
+// The Cowork projects whose artifacts aren't all known.
+export function unreadChannels() {
+  return S.channels.filter(ch => !S.threadArtifacts.has(ch.id) || !S.fileArtifacts.has(ch.id));
+}
+
+// An artifact's id as one of claude.ai's APIs gives it, in the form all share.
+export function artifactId(id) {
+  return typeof id === 'string' ? id.toLowerCase() : '';
+}
+
+export function folderPath(f) {
+  return `/artifacts?folder=${encodeURIComponent(f.id)}`;
+}
+
+// The folders artifacts can be moved to. Moving one to a shared folder
+// shares it, which claude.ai asks about first, so that's left to claude.ai.
+export function openFolders() {
+  return (S.folders || []).filter(f => !f.shared && f.can.has('add_artifact'));
+}
+
+// Why a folder can't be deleted from here, or ''.
+export function noFolderDelete(f) {
+  return f.shared ? 'This folder is shared. Delete it in claude.ai, which shows who loses access.'
+    : f.can.has('delete') && f.can.has('delete_keeps') ? '' : NOT_ALLOWED;
+}
+
+// Who can open an artifact, or '' when only its owner can.
+export function audienceName(a) {
+  return a.audience === 'owner' ? '' : a.audience === 'public' ? 'Public' : 'Shared';
+}
+
+// The tag for a thread's status. One this script doesn't know shows as claude.ai names it.
+export function threadStatus(t) {
+  return THREAD_STATUS[t.status] ?? t.status;
+}
+
+export function sectionById(id) {
+  return S.sidebar.sections.find(s => s.id === id);
+}
+
+// The section of claude.ai's sidebar a chat is in, if it's in one.
+export function sectionOf(c) {
+  return sectionById(S.sidebar.sectionOf.get(c.uuid));
+}
+
+// Why chats can't go into sections, or '' when they can.
+export function noSections() {
+  return S.sidebarError ? `The sidebar settings couldn't be read. ${S.sidebarError}` : S.sidebar.saved ? '' : NO_SIDEBAR;
+}
+
+// claude.ai stars the chats in its sections too, but shows only the others as pinned.
+export function isPinned(c) {
+  return c.artifact ? c.starred : c.thread ? S.sidebar.pins.has(threadPin(c)) : !!c.is_starred && !sectionOf(c);
+}
+
+export function threadPin(t) {
+  return `${t.channel}:thread:${t.uuid}`;
+}
+
+export function allPinned(items) {
+  return items.length > 0 && items.every(isPinned);
+}
+
+export function pinLabel(items) {
+  return allPinned(items) ? 'Unpin' : 'Pin';
+}
+
+export function allUnread(items) {
+  const markable = items.filter(c => c.markable);
+  return markable.length > 0 && markable.every(c => c.unread);
+}
+
+export function markLabel(items) {
+  return allUnread(items) ? 'Mark as read' : 'Mark as unread';
+}
+
+export function isResolved(t) {
+  return t.status === 'resolved';
+}
+
+export function resolvable(t) {
+  return !!t.thread && !isResolved(t) && t.status !== 'archived';
+}
+
+export function channelName(t) {
+  return S.channels.find(ch => ch.id === t.channel)?.name || 'Unknown Cowork project';
+}
+
+export function speaker(m) {
+  return m.sender !== 'human' ? 'Claude' : m.other ? 'Another member' : 'You';
+}
+
+export function title(c) {
+  return c?.name || 'Untitled chat';
+}
+
+export function projectName(c) {
+  return S.projects.find(p => p.uuid === c.project_uuid)?.name || c.project_name || 'Unknown project';
+}
+
+// The Cowork project open in the sidebar, if one is.
+export function viewChannel() {
+  return S.channels.find(ch => ch.id === S.view);
+}
+
+export function channelPath(id) {
+  return `/code/project/${encodeURIComponent(id)}`;
+}
+
+// What "Hide shared" leaves of a list. Chats and threads always stay.
+export function unhidden(list) {
+  return S.hideShared ? list.filter(x => !isShared(x)) : list;
+}
+
+// Whether others can open a project, Cowork project, folder or artifact, or
+// own the artifact. What's in a shared folder is shared too.
+export function isShared(x) {
+  return x.artifact ? !!x.owner || !!audienceName(x) || !!folderOf(x)?.shared : x.is_private === false || !!x.shared;
+}
+
+// The Cowork projects the person can pick to import chats into.
+export function openChannels() {
+  return unhidden(S.channels).filter(ch => !closed(ch));
+}
+
+// Archived and unavailable Cowork projects are listed, but take no chats.
+export function closed(ch) {
+  return ch.archived || ch.disabled;
+}
+
+// Projects the organizer offers to convert: open ones not converted already,
+// while the Cowork API answers. Shared ones are offered but disabled, as
+// claude.ai refuses them.
+export function convertible(p) {
+  return !p.archived && !p.moved_to && !S.channelsError;
+}
