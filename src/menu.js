@@ -22,8 +22,9 @@ export const TOOLBAR = {
   thread: ['rename', 'pin', 'resolve', 'reopen', 'export', 'more', 'delete', 'clear'],
   artifact: ['folder', 'rename', 'pin', 'duplicate', 'more', 'delete', 'clear'],
 };
-export let menuRuns = [];      // what each item of the open context menu does
-let menuMark = null;    // the row or sidebar entry the open context menu is for
+
+export let menuRuns = []; // what each item of the open context menu does
+let menuMark = null; // the row or sidebar entry the open context menu is for
 
 // The toolbar's More button: everything the selection's own menu offers.
 export function openSelectionMenu(btn) {

@@ -120,12 +120,17 @@ pnpm install
 pnpm exec playwright install chromium         # browser for the tests
 pnpm test                                     # browser tests against a mock claude.ai
 pnpm dev                                      # mock claude.ai at http://127.0.0.1:8790 (set PORT to change)
+pnpm build                                    # join src/ into claude-chat-tidy.user.js
 ```
+
+The code is in `src/`, and `pnpm build` joins it into the one file people install, comments included and not minified. Don't edit that file by hand: the next build overwrites it. The tests and `pnpm dev` build from `src/` as they go, so they don't need `pnpm build` first. For a new version, change `@version` in `src/header.txt`, run `pnpm build`, and commit the built file on its own.
 
 `pnpm dev` serves a stand-in for claude.ai with sample chats, so you can try the organizer without touching a real account. The tests start their own copy of it, drive the organizer in headless Chromium, and check the exact API calls it makes.
 
 | File | What it is |
 |---|---|
-| `claude-chat-tidy.user.js` | The userscript, the only file you install |
+| `claude-chat-tidy.user.js` | The userscript, the only file you install, built from `src/` |
+| `src/` | The source, one file per area; each says at the top what it holds. `state.js` has what's loaded and shown, `api.js` the claude.ai calls, and `main.js` is where it starts |
+| `build.mjs` | Joins `src/` into the userscript |
 | `tests/mock-server.mjs` | The mock claude.ai: fixture data, the endpoints the script calls, failure and delay injection |
 | `tests/organizer.spec.mjs` | Browser tests |

@@ -60,7 +60,7 @@ export const SORTS = {
   title: (a, b) => title(a).localeCompare(title(b)),
 };
 
-export const ui = {};          // element references, filled in on first open
+export const ui = {}; // element references, filled in on first open
 
 function readGroupings() {
   return Object.fromEntries(Object.entries(GROUPINGS).map(([kind, ways]) => {

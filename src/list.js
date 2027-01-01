@@ -290,7 +290,7 @@ export function renderSelection() {
 }
 
 export function setStatus(text) {
-  if (ui) ui.status.textContent = text;
+  ui.status.textContent = text;
 }
 
 export function showBanner(text) {

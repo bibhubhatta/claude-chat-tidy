@@ -52,7 +52,7 @@ export async function guard(fn) {
   } catch (e) {
     // A progress window the failed action left open has no way to close: its
     // Stop button only acts while steps are running.
-    if (ui.app && !ui.modal.hidden) {
+    if (!ui.modal.hidden) {
       S.closeModal = null;
       ui.modal.hidden = true;
       ui.dialog.innerHTML = '';
@@ -61,11 +61,9 @@ export async function guard(fn) {
     showBanner(e.message);
   } finally {
     S.busy = false;
-    if (ui) {
-      renderSelection();
-      // Disabling the clicked control while busy (Reload, the account list) drops focus out of the organizer.
-      if (ui.modal.hidden && !ui.app.getRootNode().activeElement) refocus();
-    }
+    renderSelection();
+    // Disabling the clicked control while busy (Reload, the account list) drops focus out of the organizer.
+    if (ui.modal.hidden && !ui.app.getRootNode().activeElement) refocus();
   }
 }
 

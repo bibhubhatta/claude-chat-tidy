@@ -4,14 +4,13 @@
 //   pnpm dev            serves it on PORT (default 8790)
 //   startMockServer()   starts a fresh one on a free port (used by the tests)
 //
-// The page at / sets the lastActiveOrg cookie and loads the userscript, the
-// way a userscript manager would on claude.ai.
+// The page at / sets the lastActiveOrg cookie and loads the userscript, built
+// from src/ on each load, the way a userscript manager would on claude.ai.
 
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { buildScript } from '../build.mjs';
 
-const SCRIPT_FILE = fileURLToPath(new URL('../claude-chat-tidy.user.js', import.meta.url));
 const ROOT_PARENT = '00000000-0000-4000-8000-000000000000';
 const DAY = 86_400_000;
 const BASE_TIME = Date.UTC(2026, 11, 15, 12, 0, 0);
@@ -153,7 +152,7 @@ export async function startMockServer({ port = 0 } = {}) {
     if (req.method === 'GET' && u.pathname === '/') return sendHtml(res, pageHtml());
     if (req.method === 'GET' && u.pathname === '/claude-chat-tidy.user.js') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
-      return res.end(await readFile(SCRIPT_FILE));
+      return res.end(await buildScript());
     }
     if (req.method === 'GET' && u.pathname.startsWith('/chat/')) return sendHtml(res, '<!doctype html><title>Mock chat</title><h1>Mock chat page</h1>');
     if (req.method === 'GET' && u.pathname.startsWith('/project/')) return sendHtml(res, '<!doctype html><title>Mock project</title><h1>Mock project page</h1>');
