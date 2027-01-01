@@ -5,17 +5,18 @@ import { icon } from './icons.js';
 import { S, SORTS, ui } from './state.js';
 import { assert, esc, fmtDate, fmtDay, plural } from './util.js';
 import {
-  accessText, closed, folderOf, folderView, grouping, groupKey, isPinned, isResolved, isShared, itemPath, listItems,
-  picked, pickedItems, pinLabel, placeText, projectName, projectsOf, resolvable, sectionById, sectionOf,
+  accessText, closed, folderOf, folderView, grouping, groupKey, groupSelector, isPinned, isResolved, isShared, itemPath, listItems,
+  movable, picked, pickedItems, pinLabel, placeText, projectName, projectsOf, resolvable, sectionById, sectionOf,
   selectable, threadStatus, title, typeView, unhidden, unreadChannels, viewChannel, viewFolder, viewKind, viewProject,
   viewsArtifacts,
 } from './lookup.js';
+import { onTheWay } from './line.js';
 
 // The buttons for each kind of item the list shows. What a narrow window leaves out is under More.
 const TOOLBAR = {
   chat: ['move', 'archive', 'delete', 'pin', 'rename', 'export', 'more'],
   thread: ['resolve', 'reopen', 'delete', 'pin', 'rename', 'export', 'more'],
-  artifact: ['folder', 'duplicate', 'delete', 'pin', 'rename', 'more'],
+  artifact: ['move', 'duplicate', 'delete', 'pin', 'rename', 'more'],
 };
 
 // The choices for "not used in", as days and words.
@@ -33,7 +34,13 @@ export function renderSide() {
     ['chats', 'Chats', !arts, S.loading && !S.chats.length ? '' : S.chats.length],
     ['artifacts', 'Artifacts', arts, S.artifactsError || (S.loading && !S.artifacts.length) ? '' : unhidden(S.artifacts).length],
   ].map(([tab, name, on, n]) => `<button type="button" data-tab="${tab}" aria-pressed="${on}">${name} <span class="muted small">${n}</span></button>`).join('');
+  const held = ui.side.contains(focused()) && focused().closest('.navrow')?.querySelector('.nav').dataset.view;
   ui.side.innerHTML = arts ? artifactPlaces() : chatPlaces();
+  if (held) (ui.side.querySelector(`.nav[data-view="${CSS.escape(held)}"]`) || ui.app).focus({ preventScroll: true });
+}
+
+function focused() {
+  return ui.app.getRootNode().activeElement;
 }
 
 function chatPlaces() {
@@ -96,6 +103,7 @@ function navNote(text) {
 }
 
 export function renderList() {
+  const keepFocus = heldFocus();
   const ch = viewChannel();
   const kind = viewKind();
   const here = unhidden(listItems()).filter(inView);
@@ -138,6 +146,23 @@ export function renderList() {
   const draw = plain ? c => rowHtml(c, false) : c => rowHtml(c, true);
   ui.list.innerHTML = rows.length ? (by ? S.groups.map(g => groupHtml(g, draw)) : rows.map(draw)).join('') : `<p class="empty">${esc(empty)}</p>`;
   renderSelection();
+  keepFocus();
+}
+
+// What puts the keyboard back where it is in the list once that's drawn
+// again: on the same row or heading, or on the row that took its place.
+function heldFocus() {
+  const el = ui.list.contains(focused()) && focused();
+  const row = el && el.closest('.row');
+  const group = el && !row && el.closest('.group')?.dataset.group;
+  if (!row && !group) return () => {};
+  const at = row && [...ui.list.querySelectorAll('.row')].indexOf(row);
+  const control = el === row || !row ? '' : el.matches('[data-pick]') ? '[data-pick]' : el.matches('.open') ? '.open' : `[data-act=${el.dataset.act}]`;
+  return () => {
+    const now = group ? ui.list.querySelector(`${groupSelector(group)} .ghead button`)
+      : ui.list.querySelector(`.row[data-id="${CSS.escape(row.dataset.id)}"]`) || ui.list.querySelectorAll('.row')[Math.min(at, S.visible.length - 1)];
+    (control && now?.querySelector(control) || now || ui.app).focus({ preventScroll: true });
+  };
 }
 
 // Whether an item belongs in the open sidebar entry.
@@ -256,17 +281,20 @@ function rowHtml(c, withPlace) {
   const t = title(c);
   const date = S.sort === 'created' ? c.created_at : c.updated_at;
   const section = sectionOf(c) && grouping() !== 'section' ? `<span class="sec" title="Section">${esc(sectionOf(c).name)}</span>` : '';
-  const place = withPlace ? `<span class="cell place cut" title="${esc(placeText(c))}">${esc(placeText(c))}</span>` : '';
+  const where = esc(placeText(c));
+  const mover = (cls, label) => `<button type="button" class="${cls}" data-act="place" aria-haspopup="dialog" title="${where || 'Move to…'}" aria-label="${where ? `${where}. ` : ''}Move ${esc(t)} to…">${label}</button>`;
+  const place = !withPlace ? '' : movable(c) ? mover('cell place', `<span class="pl cut">${where}</span><span class="hint cut">Move to…</span>${icon('down')}`)
+    : `<span class="cell place" title="${where}"><span class="pl cut">${where}</span></span>`;
   const access = c.artifact && accessText(c);
   // Threads and other people's artifacts can't be moved, so they don't drag.
-  return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}${c.unread ? ' unread' : ''}" data-id="${esc(c.uuid)}" draggable="${!c.thread && !c.owner}">`
+  return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}${c.unread ? ' unread' : ''}" data-id="${esc(c.uuid)}" tabindex="-1" draggable="${!c.thread && !c.owner}">`
     + (c.owner ? '<span class="tick" title="Only its owner can change it"></span>' : `<label class="tick"><input type="checkbox" data-pick="row" aria-label="Select ${esc(t)}"></label>`)
     + `<span class="mark">${c.unread ? icon('dot', 'Unread', 'dot') : isPinned(c) ? icon('star', 'Pinned', 'star') : ''}</span>`
     + `<span class="title"><span class="t" title="${esc(t)}">${esc(t)}</span>${section}</span>`
     + (c.artifact ? `<span class="cell cut c-type">${esc(c.typeName)}</span>${place}<span class="cell cut c-proj">${projectsText(c)}</span>`
       + `<span class="cell cut c-open${c.audience === 'public' && !c.owner ? ' open-to-all' : ''}" title="${esc(access)}">${esc(access)}</span>` : place)
     + `<span class="cell cut date" title="${esc(fmtDate(date))}">${esc(fmtDay(date))}</span>`
-    + `<span class="acts"><a class="btn open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">${icon('out')}</a>`
+    + `<span class="acts">${withPlace ? '' : mover('mv', 'Move to…')}<a class="btn open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">${icon('out')}</a>`
     + `<button type="button" data-act="rowmenu" aria-haspopup="menu" title="Actions" aria-label="Actions for ${esc(t)}">${icon('more')}</button></span></div>`;
 }
 
@@ -277,9 +305,13 @@ export function projectsText(a) {
 
 // What depends on the selection: the ticks, and the line above the list.
 export function renderSelection() {
+  const going = onTheWay();
   for (const row of ui.list.querySelectorAll('.row')) {
     const on = picked().has(row.dataset.id);
     row.classList.toggle('sel', on);
+    const to = going.get(row.dataset.id);
+    row.classList.toggle('going', !!to);
+    row.querySelector('.place, .mv')?.setAttribute('data-to', to || '');
     const box = row.querySelector('[data-pick]');
     if (box) box.checked = on;
   }
@@ -310,7 +342,7 @@ export function renderSelection() {
   ui.selbar.classList.toggle('tight', S.filtered || S.groups.length > 0);
 
   const items = pickedItems();
-  const acts = n ? TOOLBAR[kind].filter(act => act !== 'folder' || S.folders) : [];
+  const acts = n ? TOOLBAR[kind].filter(act => act !== 'move' || items.every(movable)) : [];
   const off = {
     resolve: !items.some(resolvable), reopen: !items.some(isResolved), rename: n !== 1,
     pin: kind === 'thread' && !!S.sidebarError,
@@ -320,7 +352,7 @@ export function renderSelection() {
   for (const btn of ui.selbar.querySelectorAll('.verb')) {
     const { act } = btn.dataset;
     btn.hidden = !acts.includes(act);
-    btn.disabled = S.busy || !!off[act];
+    btn.disabled = S.held || !!off[act];
     if (words[act]) btn.textContent = words[act];
   }
   const show = {
@@ -328,9 +360,8 @@ export function renderSelection() {
     foldall: !n && S.groups.length, placeacts: !n && place, cols: !n,
   };
   for (const [el, on] of Object.entries(show)) ui[el].hidden = !on;
-  ui.all.disabled = S.busy || !shown.length;
-  ui.reload.disabled = S.busy;
-  ui.org.disabled = S.busy;
+  ui.all.disabled = S.held || !shown.length;
+  ui.reload.disabled = ui.org.disabled = S.held || S.busy;
 }
 
 // The headings of the list's columns, each with the class that folds it away.

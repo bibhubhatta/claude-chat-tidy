@@ -6,6 +6,7 @@ import { buildApp } from './app.js';
 import css from './styles.css';
 import { start } from './load.js';
 import { closeMenu } from './menu.js';
+import { closePicker } from './picker.js';
 
 function main() {
   const host = document.createElement('div');
@@ -35,8 +36,9 @@ function main() {
     ui.q.focus();
   }
   function close() {
-    if (!ui.app || S.busy) return;
+    if (!ui.app || S.held) return; // changes in the line go on
     closeMenu();
+    closePicker();
     ui.app.hidden = true;
     launch.hidden = false;
   }

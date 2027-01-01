@@ -23,7 +23,7 @@ export async function importChats(chats, channelId) {
   assert(open.length > 0, 'import needs a Cowork project that takes chats');
   const preset = channelId === null ? null : open.find(ch => ch.id === channelId);
   assert(channelId === null || preset, 'import target must be a Cowork project that takes chats');
-  begin();
+  await begin();
   const check = await runSteps({
     title: `Checking ${plural(chats.length, 'chat')} with claude.ai`,
     steps: chats,
@@ -45,7 +45,7 @@ export async function importChats(chats, channelId) {
     [ask, `${plural(ask.length, 'chat')} need claude.ai's own import, which explains what changes and asks first. Import ${it(ask)} from the chat in claude.ai:`, r => r.result.ask],
     [check.failed, `${plural(check.failed.length, 'chat')} couldn't be checked:`, f => f.error.message],
   ].filter(([list]) => list.length)
-    .map(([list, heading, why]) => `<p>${esc(heading)}</p><ul class="titles">${list.map(x => `<li>${esc(title(x.step))} <span class="muted">· ${esc(why(x))}</span></li>`).join('')}</ul>`)
+    .map(([list, heading, why]) => `<p>${esc(heading)}</p><ul class="titles why">${list.map(x => `<li><span>${esc(title(x.step))}</span> <span class="muted small">${esc(why(x))}</span></li>`).join('')}</ul>`)
     .join('');
   if (!ready.length) {
     await check.ui.finish(`<p>Nothing can be imported.</p>${leftHtml}`);
@@ -77,6 +77,7 @@ export async function importChats(chats, channelId) {
     },
   });
   if (!choice) return;
+  await begin('An import can’t be undone.');
   const { target } = choice;
   let todo = ready;
   const notes = [];

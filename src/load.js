@@ -12,15 +12,16 @@ import {
   fetchProjects, fetchSettings, fetchThreads, readSidebar, request,
 } from './api.js';
 import { begin, guard } from './actions.js';
+import { checkChanges } from './line.js';
 import { hideBanner, projectsText, renderAll, renderList, renderSide, setStatus } from './list.js';
-import { closePreview, factsHtml, refocus } from './preview.js';
+import { closePreview, factsHtml } from './preview.js';
 
 export function start() {
   guard(reload);
 }
 
 export async function reload() {
-  begin();
+  await begin();
   if (!S.org) {
     setStatus('Finding your account…');
     await loadOrgs();
@@ -80,12 +81,18 @@ async function loadAll() {
 }
 
 export async function loadChats() {
-  S.chats = await fetchChats(S.org, n => setStatus(`Loading chats… ${n}`));
+  useChats(await fetchChats(S.org, n => setStatus(`Loading chats… ${n}`)));
+}
+
+// Takes on a list of chats as claude.ai has just given it.
+export function useChats(chats) {
+  S.chats = chats;
   const ids = new Set(S.chats.map(c => c.uuid));
   S.selected = new Set([...S.selected].filter(id => ids.has(id)));
   if (S.previewId && !itemById(S.previewId)) closePreview();
   const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   setStatus(`Loaded ${time}`, true);
+  checkChanges();
 }
 
 // Cowork projects come from a separate, beta API. If it fails, the sidebar
@@ -235,7 +242,7 @@ export async function readChannels() {
     ...S.channels.map(({ id }) => ({ id, known: S.fileArtifacts, read: fetchFileArtifacts, show: showFiles })),
   ];
   for (const { id, known, read, show } of reads) {
-    while (S.busy) await sleep(READ_GAP_MS);
+    while (S.busy || S.held) await sleep(READ_GAP_MS);
     if (seq !== S.countSeq) return;
     if (known.has(id)) continue; // opened since
     try {
@@ -248,7 +255,7 @@ export async function readChannels() {
     }
     await sleep(READ_GAP_MS);
   }
-  while (S.busy || S.drag) await sleep(READ_GAP_MS);
+  while (S.busy || S.held || S.drag) await sleep(READ_GAP_MS);
   if (seq !== S.countSeq) return;
   S.channelsRead = true;
   if (unreadChannels().length) renderSide();
@@ -276,7 +283,7 @@ export function noteThreads(channelId, threads) {
 // Shows the projects of these artifacts where the list or preview has them.
 function markArtifacts(ids) {
   const found = S.artifacts.filter(a => ids.has(a.uuid));
-  if (found.length && showsProjectGroups()) relist();
+  if (found.length && showsProjectGroups()) renderList();
   for (const a of found) {
     const cell = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .c-proj`);
     if (cell) cell.innerHTML = projectsText(a);
@@ -284,24 +291,12 @@ function markArtifacts(ids) {
   }
 }
 
-// Renders the list again with keyboard focus on the same row or heading, if one had it.
-function relist() {
-  const held = ui.list.querySelector('.row:focus-within, .ghead:focus-within');
-  const at = held?.matches('.ghead') ? `${groupSelector(held.parentElement.dataset.group)} .ghead button`
-    : held && `.row[data-id="${CSS.escape(held.dataset.id)}"] :is([data-pick], .open)`;
-  renderList();
-  if (!held) return;
-  const el = ui.list.querySelector(at);
-  if (el) el.focus({ preventScroll: true });
-  else refocus();
-}
-
 // Opens or closes a group. One closed from further down would leave its
 // heading out of view, so the list scrolls up to it.
 export function toggleGroup(id) {
   const key = groupKey(id);
   if (!S.collapsed.delete(key)) S.collapsed.add(key);
-  relist();
+  renderList();
   const above = ui.list.querySelector(groupSelector(id)).getBoundingClientRect().top - ui.list.getBoundingClientRect().top;
   if (above < 0) ui.list.scrollTop += above;
 }
@@ -311,7 +306,7 @@ export function toggleAllGroups() {
   const keys = S.groups.map(g => groupKey(g.id));
   const close = keys.some(key => !S.collapsed.has(key));
   for (const key of keys) close ? S.collapsed.add(key) : S.collapsed.delete(key);
-  relist();
+  renderList();
 }
 
 // Reads the names of the people who started the threads showing, when the
@@ -325,7 +320,7 @@ async function loadPeople() {
   try {
     for (const [id, name] of await fetchNames(S.org, ids)) S.people.set(id, name);
   } catch { /* no names */ }
-  if (viewKind() === 'thread' && grouping() === 'person') relist();
+  if (viewKind() === 'thread' && grouping() === 'person') renderList();
 }
 
 export function showThreads(channelId, threads, error = '') {

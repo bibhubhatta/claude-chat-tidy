@@ -7,16 +7,19 @@ import {
   channelPath, convertible, folderPath, folderView, isResolved, itemPath, markLabel, noFolderDelete, noSections, nounFor,
   openChannels, pickedItems, pinLabel, resolvable, sectionOf, title,
 } from './lookup.js';
+import { guard } from './actions.js';
 import { deleteFolder, duplicateArtifacts, renameFolder } from './artifacts.js';
 import { archiveChats, deleteItems, exportChats, markItems, pinItems, renameOne, resolveThreads } from './bulk.js';
 import { archiveChannel, deleteChannel, renameChannel } from './channels.js';
 import { convertProject } from './convert.js';
 import { importChats } from './import.js';
-import { fileArtifacts, fileChats, moveChats, moveToFolder, moveToSection, unprojectChats } from './move.js';
+import { later } from './line.js';
+import { fileJob } from './move.js';
+import { openPicker } from './picker.js';
 import { refocus } from './preview.js';
 import { deleteProject } from './projects.js';
 
-export let menuRuns = []; // what each item of the open context menu does
+let menuRuns = []; // what each item of the open context menu does
 let menuMark = null; // the row or sidebar entry the open context menu is for
 
 // The toolbar's More button: everything the selection's own menu offers.
@@ -59,10 +62,9 @@ function chatMenu(chats) {
   return [
     { head: one ? title(chats[0]) : `${plural(chats.length, 'selected chat')}${hidden ? ` (${hidden} not shown)` : ''}` },
     one && { label: 'Open in new tab ↗', href: `/chat/${chats[0].uuid}` },
-    { label: 'Move to project…', run: () => moveChats(chats) },
-    { label: 'Remove from project', run: () => unprojectChats(inProject), disabled: !inProject.length },
-    { label: 'Move to section…', run: () => moveToSection(chats), disabled: !!noSections(), why: noSections() },
-    inSection.length && { label: 'Remove from section', run: () => fileChats(inSection, null) },
+    { label: 'Move to…', run: (at, row) => openPicker(at, chats, row) },
+    inProject.length && { label: 'Remove from project', run: () => takeOut('project', inProject, chats) },
+    inSection.length && { label: 'Remove from section', run: () => takeOut('sidebar', inSection, chats) },
     openChannels().length && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
     { label: 'Rename…', run: () => renameOne(chats[0]), disabled: !one },
     { label: pinLabel(chats), run: () => pinItems(chats) },
@@ -72,6 +74,10 @@ function chatMenu(chats) {
     { label: one ? 'Archive…' : `Archive ${plural(chats.length, 'chat')}…`, run: () => archiveChats(chats) },
     { label: one ? 'Delete…' : `Delete ${plural(chats.length, 'chat')}…`, run: () => deleteItems(chats), danger: true },
   ];
+}
+
+function takeOut(way, items, asked) {
+  later(fileJob(way, items.map(c => ({ c, to: null }))), asked);
 }
 
 function projectMenu(p) {
@@ -121,8 +127,8 @@ function threadMenu(threads) {
     { label: 'Rename…', run: () => renameOne(threads[0]), disabled: !one },
     { label: pinLabel(threads), run: () => pinItems(threads), disabled: !!S.sidebarError, why: noSections() },
     { label: markLabel(threads), run: () => markItems(threads) },
-    open.length && { label: one ? 'Resolve' : `Resolve ${plural(open.length, 'thread')}`, run: () => resolveThreads(open, true) },
-    resolved.length && { label: one ? 'Reopen' : `Reopen ${plural(resolved.length, 'thread')}`, run: () => resolveThreads(resolved, false) },
+    open.length && { label: one ? 'Resolve' : `Resolve ${plural(open.length, 'thread')}`, run: () => resolveThreads(threads, true) },
+    resolved.length && { label: one ? 'Reopen' : `Reopen ${plural(resolved.length, 'thread')}`, run: () => resolveThreads(threads, false) },
     { label: 'Export…', run: () => exportChats(threads) },
     'sep',
     { label: one ? 'Delete…' : `Delete ${plural(threads.length, 'thread')}…`, run: () => deleteItems(threads), danger: true },
@@ -137,8 +143,8 @@ function artifactMenu(artifacts) {
   return [
     { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
     one && { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) },
-    S.folders && { label: 'Move to folder…', run: () => moveToFolder(artifacts) },
-    inFolder.length && { label: 'Remove from folder', run: () => fileArtifacts(inFolder, null) },
+    S.folders && { label: 'Move to…', run: (at, row) => openPicker(at, artifacts, row) },
+    inFolder.length && { label: 'Remove from folder', run: () => takeOut('folder', inFolder, artifacts) },
     { label: 'Rename…', run: () => renameOne(artifacts[0]), disabled: !one },
     { label: pinLabel(artifacts), run: () => pinItems(artifacts) },
     { label: 'Duplicate', run: () => duplicateArtifacts(artifacts) },
@@ -174,6 +180,16 @@ export function openMenu(left, top, items, mark) {
   m.style.left = `${Math.max(4, x)}px`;
   m.style.top = `${Math.max(4, y)}px`;
   menuItems()[0]?.focus({ preventScroll: true });
+}
+
+// Does what an item of the open menu says. It gets the menu's place, and the id of the row it was for.
+export function runMenuItem(i) {
+  const run = menuRuns[i];
+  assert(run, 'menu item must have an action');
+  const { left, top } = ui.menu.getBoundingClientRect();
+  const row = menuMark?.dataset.id;
+  closeMenu();
+  guard(() => run({ left, top, bottom: top - 4 }, row));
 }
 
 // Hides the menu but keeps its items, so a link that was just clicked

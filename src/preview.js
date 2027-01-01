@@ -5,7 +5,7 @@ import { S, ui } from './state.js';
 import { icon } from './icons.js';
 import { assert, clip, esc, fmtDay, fmtStamp } from './util.js';
 import {
-  channelName, folderOf, itemById, itemPath, openTo, projectName, projectsOf, sectionOf, speaker, threadStatus, title,
+  channelName, folderOf, itemById, itemPath, movable, openTo, projectName, projectsOf, sectionOf, speaker, threadStatus, title,
 } from './lookup.js';
 import { api, fetchThread, threadAsChat } from './api.js';
 import { currentBranch, messageMarkdown } from './export.js';
@@ -41,9 +41,13 @@ function showArtifact(a) {
   ui.preview.querySelector('.picture')?.addEventListener('error', e => e.target.remove()); // its address expires
 }
 
+let messages; // how many the previewed chat has, once read
+
 function show(c, body, count) {
+  messages = count;
   ui.preview.innerHTML = `<div class="phead"><div class="pbtns"><span class="muted small">${esc(c.artifact ? c.typeName : c.thread ? 'Thread' : 'Chat')}</span><span class="grow"></span>`
     + `<a class="btn" href="${esc(itemPath(c))}" target="_blank" rel="noopener">Open ${icon('out')}</a>`
+    + (movable(c) ? '<button type="button" data-act="move-preview" aria-haspopup="dialog">Move to…</button>' : '')
     + (c.owner ? '' : '<button type="button" data-act="rename-preview">Rename</button>')
     + `<button type="button" data-act="close-preview" aria-label="Close preview" title="Close (Esc)">${icon('close')}</button></div>`
     + `<h2>${esc(title(c))}</h2><dl class="facts">${factsHtml(c, count)}</dl></div><div class="pbody">${body}</div>`;
@@ -69,6 +73,15 @@ export function factsHtml(c, count) {
   ].filter(([, value]) => value || value === 0).map(([name, value]) => `<dt>${name}</dt><dd>${esc(value)}</dd>`).join('');
 }
 
+// Shows what has changed about the previewed item, and leaves its messages where they are.
+export function refreshPreview() {
+  const c = S.previewId && itemById(S.previewId);
+  if (!S.previewId) return;
+  if (!c) return closePreview();
+  ui.preview.querySelector('h2').textContent = title(c);
+  ui.preview.querySelector('.facts').innerHTML = factsHtml(c, messages);
+}
+
 export function closePreview() {
   S.previewId = null;
   S.previewSeq++;
@@ -83,4 +96,11 @@ export function closePreview() {
 // organizer's Esc and / keys no longer reach it.
 export function refocus() {
   if (!ui.app.hidden) ui.app.focus({ preventScroll: true });
+}
+
+// Gives the keyboard to a row of the list, or to the organizer when the row isn't there.
+export function focusRow(id) {
+  const row = id && ui.list.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+  if (row) row.focus({ preventScroll: true });
+  else refocus();
 }

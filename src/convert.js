@@ -16,7 +16,7 @@ import { runSteps, summaryHtml } from './run.js';
 // followed until claude.ai says it has finished.
 export async function convertProject(p) {
   assert(p && convertible(p) && p.is_private !== false, 'convert needs an open, private project and the Cowork API');
-  begin();
+  await begin();
   const check = await runSteps({ title: `Checking “${p.name}” with claude.ai`, steps: [p], label: x => x.name, work: checkConvert });
   if (check.cancelled || check.stopReason || check.failed.length) {
     await check.ui.finish(summaryHtml(['Nothing was converted.'], check));
@@ -50,6 +50,7 @@ export async function convertProject(p) {
     confirmLabel: 'Convert project',
   });
   if (!ok) return;
+  await begin('A conversion isn’t undone from here. To undo it, restore the project from its page in claude.ai.');
 
   const prog = progressDialog(`Converting “${p.name}”`, 1);
   prog.set(0, p.name);

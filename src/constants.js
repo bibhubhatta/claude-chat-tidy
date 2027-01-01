@@ -6,6 +6,7 @@ export const FILES_PAGE = 500;         // files per page of a Cowork project, as
 export const MOVE_BATCH = 20;          // chats per move_many call
 export const WRITE_GAP_MS = 400;       // pause between write calls
 export const READ_GAP_MS = 200;        // pause between conversation reads
+export const CHECK_DELAY_MS = 1500;     // how long things stay quiet before the last changes are checked
 export const MAX_RETRIES = 5;          // for 429 / 503 answers
 export const MAX_WAIT_MS = 60000;
 export const PREVIEW_MESSAGES = 30;

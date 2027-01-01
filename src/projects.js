@@ -28,13 +28,19 @@ export async function newProject() {
     },
   });
   if (!choice) return;
-  begin();
-  const created = await api.createProject(S.org, choice.name, choice.isPrivate);
-  if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
-  const made = normalizeProject({ ...created, name: created.name || choice.name, is_private: created.is_private ?? choice.isPrivate });
-  S.projects.push(made);
+  await begin('A new project isn’t undone from here. Delete it instead.');
+  const made = await createProject(choice.name, choice.isPrivate);
   renderSide();
   if (!unhidden([made]).length) setStatus(`Created “${made.name}”. It’s shared, so “Hide shared” leaves it out.`);
+}
+
+// Makes a project, and answers it as the list has it.
+export async function createProject(name, isPrivate) {
+  const created = await api.createProject(S.org, name, isPrivate);
+  if (!created?.uuid) throw new Error('claude.ai did not return the new project.');
+  const made = normalizeProject({ ...created, name: created.name || name, is_private: created.is_private ?? isPrivate });
+  S.projects.push(made);
+  return made;
 }
 
 // claude.ai deletes a project together with every chat in it at that moment.
@@ -74,7 +80,7 @@ export async function deleteProject(p) {
     },
   });
   if (!choice) return;
-  begin();
+  await begin('A deleted project can’t be brought back.');
   const notes = [];
   let saved = null; // uuids in the downloaded backup
 

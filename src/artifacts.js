@@ -5,44 +5,50 @@ import { assert, esc, isGone, plural } from './util.js';
 import { allPinned, audienceName, isPinned, itemById, noFolderDelete, title, typeView } from './lookup.js';
 import { api, ApiError, fetchFolders } from './api.js';
 import { begin } from './actions.js';
-import { changeEach } from './bulk.js';
+import { changeJob } from './bulk.js';
 import { askName, forGood, leavingHtml, showDialog } from './dialogs.js';
+import { later } from './line.js';
 import { renderAll, renderSide } from './list.js';
 import { openView, readArtifacts } from './load.js';
 import { openPreview } from './preview.js';
 
 // Pins artifacts in claude.ai's artifact library, or unpins them when all of
 // them are pinned. Its API calls a pinned artifact a favorite.
-export async function pinArtifacts(artifacts) {
+export function pinArtifacts(artifacts) {
   const pin = !allPinned(artifacts);
-  await changeEach(artifacts.filter(a => isPinned(a) !== pin), {
+  later(pinJob(artifacts.filter(a => isPinned(a) !== pin), pin), artifacts);
+}
+
+function pinJob(artifacts, pin) {
+  return changeJob(artifacts, {
     doing: pin ? 'Pinning' : 'Unpinning',
-    did: pin ? 'pinned' : 'unpinned',
+    did: () => (pin ? 'pinned' : 'unpinned'),
     work: a => api.pinArtifact(S.org, a.uuid, pin),
-    holds: a => !a || isPinned(a) === pin,
+    holds: a => isPinned(a) === pin,
     apply: a => { a.starred = pin; },
+    undo: done => pinJob(done, !pin),
   });
 }
 
 // claude.ai names each copy after the original, and only its owner can open it.
-export async function duplicateArtifacts(artifacts) {
+export function duplicateArtifacts(artifacts) {
   const copies = new Map();
-  await changeEach(artifacts, {
+  later(changeJob(artifacts, {
     doing: 'Duplicating',
-    did: 'duplicated',
+    did: () => 'duplicated',
     work: async a => {
       const copy = await api.duplicateArtifact(S.org, a.uuid);
       if (typeof copy?.slug !== 'string') throw new Error('claude.ai did not return the copy.');
       copies.set(a.uuid, copy.slug);
     },
-    holds: a => !a || S.artifacts.some(x => x.uuid === copies.get(a.uuid)),
-    problem: 'have no copy in claude.ai’s list',
-  });
+    holds: a => S.artifacts.some(x => x.uuid === copies.get(a.uuid)),
+    cant: 'Copies aren’t undone from here. Delete them instead.',
+  }));
 }
 
 // Makes an empty doc, sheet, whiteboard or other artifact, and shows it.
 export async function newArtifact() {
-  begin();
+  await begin();
   const types = await fetchArtifactTypes(S.org);
   if (!types.length) throw new Error('claude.ai offers no kinds of artifact to make in this account.');
   const choice = await showDialog({
@@ -60,6 +66,7 @@ export async function newArtifact() {
     },
   });
   if (!choice) return;
+  await begin('A new artifact isn’t undone from here. Delete it instead.');
   const made = await api.createArtifact(S.org, choice.type, choice.name);
   if (typeof made?.slug !== 'string') throw new Error('claude.ai did not return the new artifact.');
   await readArtifacts();
@@ -70,7 +77,7 @@ export async function newArtifact() {
 export async function newFolder() {
   const name = await askName('New folder', '', 'Create');
   if (!name) return;
-  begin();
+  await begin('A new folder isn’t undone from here. Delete it instead.');
   await createFolder(name);
   renderSide();
 }
@@ -88,7 +95,7 @@ export async function renameFolder(f) {
   assert(f?.can.has('rename'), 'rename needs a folder the person can rename');
   const name = await askName('Rename folder', f.name);
   if (!name || name === f.name) return;
-  begin();
+  await begin('A folder’s new name isn’t undone from here. Rename it again instead.');
   await api.renameFolder(S.org, f, name);
   await readArtifacts(); // the names of the folders inside it change too
   renderAll();
@@ -109,7 +116,7 @@ export async function deleteFolder(f) {
     danger: true,
   });
   if (!ok) return;
-  begin();
+  await begin('A deleted folder can’t be brought back.');
   await api.removeFolder(S.org, f);
   await readArtifacts();
   renderAll();
@@ -130,7 +137,6 @@ async function fetchArtifactTypes(org) {
 // An artifact can't be backed up from here: its content is on a site of its
 // own that this page can't read. So the dialog says to save a copy first.
 export async function deleteArtifacts(artifacts) {
-  begin();
   const trash = await fetchTrash(S.org);
   const n = artifacts.length;
   const it = n === 1 ? 'it' : 'them';
@@ -146,9 +152,9 @@ export async function deleteArtifacts(artifacts) {
     danger: true,
   });
   if (!ok) return;
-  await changeEach(artifacts, {
+  later(changeJob(artifacts, {
     doing: 'Deleting',
-    did: trash.on ? 'moved to claude.ai’s Trash' : 'deleted',
+    did: () => (trash.on ? 'moved to claude.ai’s Trash' : 'deleted'),
     work: async a => {
       try {
         await (trash.on ? api.trashArtifact(S.org, a.uuid) : api.removeArtifact(S.org, a.uuid));
@@ -156,8 +162,9 @@ export async function deleteArtifacts(artifacts) {
         if (!isGone(e)) throw e; // already gone counts as deleted
       }
     },
-    holds: a => !a,
-  });
+    gone: true,
+    cant: trash.on ? 'Moving to Trash isn’t undone from here. Restore it from Trash in claude.ai.' : 'Deleted artifacts can’t be brought back.',
+  }));
 }
 
 // Whether deleted artifacts go to claude.ai's Trash, and for how many days.

@@ -1,32 +1,37 @@
 // What can be done to several chats, threads or artifacts at once.
 
-import { PINS_ENTRY, SIDEBAR_ENTRY, WRITE_GAP_MS } from './constants.js';
+import { PINS_ENTRY, WRITE_GAP_MS } from './constants.js';
 import { S } from './state.js';
 import { assert, fileStamp, isGone, plural } from './util.js';
-import {
-  allPinned, allUnread, isPinned, isResolved, itemById, nounFor, picked, resolvable, sectionOf, threadPin, title,
-} from './lookup.js';
-import { api, changeSettings, fetchThreads, fileInState } from './api.js';
+import { allPinned, allUnread, current, isPinned, isResolved, nounFor, resolvable, threadPin, title } from './lookup.js';
+import { api, changeSettings, fetchThreads } from './api.js';
 import { begin } from './actions.js';
 import { deleteArtifacts, pinArtifacts } from './artifacts.js';
 import { askName, forGood, leavingHtml, onlyShown, onScreen, showDialog } from './dialogs.js';
 import { buildZip, download } from './export.js';
-import { renderAll, renderList, renderSelection } from './list.js';
-import { loadChats, loadSidebar, readArtifacts, showThreads } from './load.js';
-import { openPreview } from './preview.js';
-import { fetchConversations, runSteps, summaryHtml } from './run.js';
+import { addProblem, expect, later, whyHtml } from './line.js';
+import { loadSidebar, readArtifacts, showThreads } from './load.js';
+import { fileJob } from './move.js';
+import { fetchConversations, report, runSteps, summaryHtml } from './run.js';
 
 export async function renameOne(c) {
   assert(c, 'rename needs something to rename');
   const name = await askName(`Rename ${nounFor([c])}`, c.name);
-  if (!name || name === c.name) return;
-  begin();
-  if (c.thread) await api.renameThread(S.org, c, name);
-  else if (c.artifact) await api.renameArtifact(S.org, c.uuid, name);
-  else await api.rename(S.org, c.uuid, name);
-  c.name = name;
-  renderList();
-  if (S.previewId === c.uuid) openPreview(c.uuid);
+  if (name && name !== c.name) later(renameJob(c, name));
+}
+
+function renameJob(c, name) {
+  const old = c.name;
+  return changeJob([c], {
+    doing: 'Renaming',
+    did: () => `renamed to “${name}”`,
+    work: x => (x.thread ? api.renameThread(S.org, x, name) : x.artifact ? api.renameArtifact(S.org, x.uuid, name) : api.rename(S.org, x.uuid, name)),
+    holds: x => x.name === name,
+    apply: x => { x.name = name; },
+    undo: old ? ([x]) => renameJob(x, old) : null,
+    keep: true,
+    cant: 'It had no title before, so there’s nothing to change it back to.',
+  });
 }
 
 export async function exportChats(chats) {
@@ -42,7 +47,7 @@ export async function exportChats(chats) {
     wire: d => () => d.querySelector('input[name=fmt]:checked').value,
   });
   if (!format) return;
-  begin();
+  await begin();
   const run = await fetchConversations(chats, `Exporting ${plural(chats.length, noun)}`);
   if (run.ok.length) download(buildZip(run.ok, format, run.failed), `claude-${noun}s-${fileStamp()}.zip`);
   await run.ui.finish(summaryHtml([
@@ -56,67 +61,73 @@ export function pinItems(items) {
 }
 
 // Pins chats, or unpins them when all of them are pinned, as the button
-// says. claude.ai's API calls a pinned chat starred. Pinning takes a chat out
-// of its section, as in claude.ai.
-async function pinChats(chats) {
+// says. Pinning takes a chat out of its section, as in claude.ai.
+function pinChats(chats) {
   const pin = !allPinned(chats);
-  await changeEach(chats.filter(c => isPinned(c) !== pin), {
-    doing: pin ? 'Pinning' : 'Unpinning',
-    did: pin ? 'pinned' : 'unpinned',
-    work: async c => { if (c.is_starred !== pin) await api.star(S.org, c.uuid, pin); },
-    after: async done => {
-      const filed = done.filter(sectionOf);
-      if (!filed.length) return;
-      await changeSettings(SIDEBAR_ENTRY, state => fileInState(state, filed, null));
-      await loadSidebar();
-    },
-    holds: c => !c || isPinned(c) === pin,
-    apply: c => { c.is_starred = pin; },
-  });
+  const word = pin ? 'pinned' : 'unpinned';
+  later(fileJob('sidebar', chats.filter(c => isPinned(c) !== pin).map(c => ({ c, to: pin ? 'pinned' : null })), { doing: pin ? 'Pinning' : 'Unpinning', did: () => word }), chats);
 }
 
 // Pins threads at the top of their Cowork project in claude.ai, or unpins
-// them when all of them are pinned. One change to the settings covers them all.
-async function pinThreads(threads) {
+// them when all of them are pinned.
+function pinThreads(threads) {
   const pin = !allPinned(threads);
-  begin();
-  await changeSettings(PINS_ENTRY, state => {
-    const ids = new Set(state.starredIds);
-    for (const t of threads) pin ? ids.add(threadPin(t)) : ids.delete(threadPin(t));
-    return { ...state, starredIds: [...ids] };
-  }, { state: { starredIds: [] }, version: 0 });
-  await loadSidebar();
-  for (const t of threads) if (isPinned(t) === pin) picked().delete(t.uuid);
-  renderAll();
-  if (S.sidebarError || threads.some(t => isPinned(t) !== pin)) throw new Error("claude.ai's sidebar doesn't show the change. Reload the organizer to see where things stand.");
+  later(pinThreadsJob(threads.filter(t => isPinned(t) !== pin), pin), threads);
+}
+
+// One change to the settings covers them all.
+function pinThreadsJob(threads, pin) {
+  return {
+    doing: `${pin ? 'Pinning' : 'Unpinning'} ${plural(threads.length, 'thread')}`,
+    items: threads,
+    to: pin ? 'Pinning…' : 'Unpinning…',
+    run: async () => {
+      await changeSettings(PINS_ENTRY, state => {
+        const ids = new Set(state.starredIds);
+        for (const t of threads) pin ? ids.add(threadPin(t)) : ids.delete(threadPin(t));
+        return { ...state, starredIds: [...ids] };
+      }, { state: { starredIds: [] }, version: 0 });
+      await loadSidebar();
+      if (S.sidebarError || threads.some(t => isPinned(t) !== pin)) throw new Error("claude.ai's sidebar doesn't show the change. Reload the organizer to see where things stand.");
+      return { text: `${plural(threads.length, 'thread')} ${pin ? 'pinned' : 'unpinned'}.`, undo: { job: () => pinThreadsJob(threads, !pin) } };
+    },
+  };
 }
 
 // Marks chats or threads unread, or read when all of them are unread
 // already, as the menu says.
-export async function markItems(items) {
+export function markItems(items) {
   const unread = !allUnread(items);
-  await changeEach(items.filter(c => c.markable && c.unread !== unread), {
+  later(markJob(items.filter(c => c.markable && c.unread !== unread), unread), items);
+}
+
+function markJob(items, unread) {
+  return changeJob(items, {
     doing: 'Marking',
-    did: `marked as ${unread ? 'unread' : 'read'}`,
+    did: () => `marked as ${unread ? 'unread' : 'read'}`,
     work: async c => {
       const res = await (c.thread ? api.markThread(S.org, c, unread) : api.markChat(S.org, c.uuid, unread));
       const refused = c.thread ? res?.thread_has_unread === !unread : res?.written === false;
       if (refused) throw new Error(`claude.ai didn't mark this ${nounFor([c])}. It may have no replies.`);
     },
-    holds: c => !c || c.unread === unread,
+    holds: c => c.unread === unread,
     apply: c => { c.unread = unread; },
+    undo: done => markJob(done, !unread),
   });
 }
 
-// Marks threads resolved, or reopens them. Either can be undone with the
-// other, and Claude finishes work it has under way, so nothing asks first.
-export async function resolveThreads(threads, resolved) {
-  assert(threads.every(resolved ? resolvable : isResolved), 'only threads this would change');
-  await changeEach(threads, {
+// Marks the threads that aren't yet resolved, or reopens the ones that are. Claude finishes work it has under way.
+export function resolveThreads(threads, resolved) {
+  later(resolveJob(threads.filter(resolved ? resolvable : isResolved), resolved), threads);
+}
+
+function resolveJob(threads, resolved) {
+  return changeJob(threads, {
     doing: resolved ? 'Resolving' : 'Reopening',
-    did: resolved ? 'resolved' : 'reopened',
+    did: () => (resolved ? 'resolved' : 'reopened'),
     work: t => api.resolveThread(S.org, t, resolved),
-    holds: t => !t || isResolved(t) === resolved,
+    holds: t => isResolved(t) === resolved,
+    undo: done => resolveJob(done, !resolved),
   });
 }
 
@@ -132,59 +143,65 @@ export async function archiveChats(chats) {
     wire: () => byAlt => (byAlt ? onScreen(chats) : chats),
   });
   if (!chosen) return;
-  await changeEach(chosen, {
+  later(changeJob(chosen, {
     doing: 'Archiving',
-    did: 'archived',
+    did: () => 'archived',
     work: c => api.archive(S.org, c.uuid),
-    holds: c => !c,
-  });
+    gone: true,
+    apply: dropChat,
+    cant: 'Archiving isn’t undone from here. In claude.ai, open Your library and change Active to Archived.',
+  }));
 }
 
-// Makes one call per chat or thread, then reads the list again and reports
-// any that claude.ai still lists as before. `holds` tells whether an item as
-// listed (undefined once it's gone) has the change. With `apply`, which makes
-// the change to the loaded item, a single one is changed without a dialog.
-// `after` finishes the change for the items whose call worked. `problem`
-// words what's wrong with the items that don't have it.
-export async function changeEach(items, { doing, did, work, after, holds, apply, problem }) {
+// A chat that's gone from claude.ai's list leaves the organizer's too.
+function dropChat(c) {
+  S.chats = S.chats.filter(x => x !== c);
+  S.selected.delete(c.uuid);
+}
+
+// The job that makes one call per item. `holds` tells whether an item has the
+// change, or `gone` says that items with it leave the list. `apply` makes the
+// change to a loaded item. That's how chats change here, and claude.ai's next
+// list of them has to agree. Threads and artifacts are read again at once,
+// unless it's a single one that `apply` can change. `undo` makes the job that
+// puts back the items it gets, and `cant` says why there's none. With `keep`
+// the items stay selected.
+export function changeJob(items, { doing, did, work, gone = false, holds = () => !gone, apply, undo = null, cant = '', note = '', keep = false }) {
   assert(items.length > 0, 'a change needs something to change');
   const noun = nounFor(items);
-  begin();
-  if (apply && items.length === 1) {
-    await work(items[0]);
-    await after?.(items);
-    apply(items[0]);
-    picked().delete(items[0].uuid);
-    renderAll();
-    if (noun === 'artifact' && S.previewId === items[0].uuid) openPreview(S.previewId);
-    return;
-  }
-  const run = await runSteps({
-    title: `${doing} ${plural(items.length, noun)}`,
-    steps: items,
-    label: c => title(c),
-    gap: WRITE_GAP_MS,
-    work,
-  });
-  run.ui.note('Checking the result with claude.ai…');
-  const sent = run.ok.map(r => r.step);
-  await after?.(sent);
-  await rereadItems(items);
-  const still = sent.filter(c => !holds(itemById(c.uuid)));
-  for (const c of sent) picked().delete(c.uuid);
-  renderAll();
-  if (noun !== 'chat' && sent.some(c => c.uuid === S.previewId)) openPreview(S.previewId);
-  await run.ui.finish(summaryHtml([
-    `${plural(sent.length - still.length, noun)} ${did}.`,
-  ], run, still.length ? `${plural(still.length, noun)} ${problem || `still ${still.length === 1 ? 'shows' : 'show'} as before in claude.ai's list`}:` : '', still));
+  return {
+    doing: `${doing} ${plural(items.length, noun)}`,
+    items,
+    to: `${doing}…`,
+    keep,
+    run: async progress => {
+      const todo = items.map(current).filter(c => c && !holds(c));
+      if (!todo.length) return { text: `There was nothing left to change. ${note}`.trim(), quiet: true };
+      const run = await runSteps({ ui: progress, steps: todo, label: title, gap: WRITE_GAP_MS, work });
+      const sent = run.ok.map(r => r.step);
+      if (noun !== 'chat' && !(apply && items.length === 1)) await rereadItems(todo);
+      else for (const c of sent) apply(c);
+      // What one chat's title or mark says isn't worth reading the whole list for.
+      if (noun === 'chat' && (gone || items.length > 1)) expect(doing, sent, c => !c || holds(c), gone ? 'still show in claude.ai’s list' : 'still show as before in claude.ai’s list');
+      const done = sent.filter(c => !current(c) || holds(current(c)));
+      return report({
+        items: todo, done, run, did, note,
+        failures: [
+          ...run.failed.map(f => ({ item: f.step, error: f.error })),
+          ...sent.filter(c => !done.includes(c)).map(item => ({ item, error: new Error(`It still shows ${gone ? '' : 'as before '}in claude.ai’s list.`) })),
+        ],
+        again: left => changeJob(left, { doing, did, work, gone, holds, apply, undo, cant, keep }),
+        undo: undo ? { job: () => undo(done) } : cant ? { cant } : null,
+      });
+    },
+  };
 }
 
 // Reads the list these items are in again.
 async function rereadItems(items) {
   const noun = nounFor(items);
   if (noun === 'thread') showThreads(items[0].channel, await fetchThreads(S.org, items[0].channel));
-  else if (noun === 'artifact') await readArtifacts();
-  else await loadChats();
+  else await readArtifacts();
 }
 
 export function deleteItems(items) {
@@ -210,26 +227,31 @@ async function deleteChats(chats) {
   });
   if (!choice) return;
   chats = choice.only;
-  begin();
   let toDelete = chats;
-  const notes = [];
+  let note = '';
   if (choice.backup) {
+    await begin();
     const backup = await fetchConversations(chats, `Backing up ${plural(chats.length, noun)}`);
-    if (backup.cancelled || backup.stopReason) {
+    const saved = new Set(backup.ok.map(r => r.step.uuid));
+    toDelete = chats.filter(c => saved.has(c.uuid));
+    const { failed } = backup;
+    if (backup.cancelled || backup.stopReason || !toDelete.length) {
       await backup.ui.finish(summaryHtml(['Nothing was deleted.'], backup));
       return;
     }
-    if (backup.ok.length) download(buildZip(backup.ok, 'both', backup.failed), `claude-${noun}s-backup-${fileStamp()}.zip`);
-    const saved = new Set(backup.ok.map(r => r.step.uuid));
-    toDelete = chats.filter(c => saved.has(c.uuid));
-    notes.push(`Backup of ${plural(toDelete.length, noun)} downloaded.`);
-    if (backup.failed.length) notes.push(`${plural(backup.failed.length, noun)} couldn't be backed up, so ${backup.failed.length === 1 ? 'it was' : 'they were'} left alone.`);
+    download(buildZip(backup.ok, 'both', failed), `claude-${noun}s-backup-${fileStamp()}.zip`);
+    backup.ui.close();
+    note = 'The backup is in your downloads.';
+    if (failed.length) {
+      addProblem({
+        text: `${plural(failed.length, noun)} couldn’t be backed up, so ${failed.length === 1 ? 'it was' : 'they were'} left alone.`,
+        html: whyHtml(failed.map(f => ({ item: f.step, error: f.error }))),
+      });
+    }
   }
-  const run = await runSteps({
-    title: `Deleting ${plural(toDelete.length, noun)}`,
-    steps: toDelete,
-    label: c => title(c),
-    gap: WRITE_GAP_MS,
+  later(changeJob(toDelete, {
+    doing: 'Deleting',
+    did: () => 'deleted',
     work: async c => {
       try {
         await (c.thread ? api.removeThread(S.org, c) : api.remove(S.org, c.uuid));
@@ -237,16 +259,9 @@ async function deleteChats(chats) {
         if (!isGone(e)) throw e; // already gone counts as deleted
       }
     },
-  });
-  run.ui.note('Checking the result with claude.ai…');
-  await rereadItems(chats);
-  renderAll();
-  const attempted = run.ok.map(r => r.step);
-  const still = attempted.filter(c => itemById(c.uuid));
-  for (const c of attempted) picked().delete(c.uuid);
-  renderSelection();
-  await run.ui.finish(summaryHtml([
-    `${plural(attempted.length - still.length, noun)} deleted.`,
-    ...notes,
-  ], run, still.length ? `${plural(still.length, noun)} still ${still.length === 1 ? 'shows' : 'show'} in claude.ai's list:` : '', still));
+    gone: true,
+    apply: noun === 'chat' ? dropChat : null, // threads are read again, which counts them too
+    note,
+    cant: `Deleted ${noun}s can’t be brought back.`,
+  }));
 }

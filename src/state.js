@@ -32,7 +32,9 @@ export const S = {
   pickedArtifacts: new Set(),
   folders: null,        // the folders of claude.ai's artifact library, or null where it has none
   loading: false,
-  busy: false,
+  held: false,          // whether an action is asking something or running in a window of its own, so no other can start
+  busy: false,          // whether changes are running in the line under the list
+  changes: 0,           // goes up with every change, to tell what was read before it
   // 'all' | 'none' | 'pinned' | a project uuid | a section id | a Cowork project id |
   // 'artifacts' | 'artifacts:none' | 'artifacts:pinned' | 'artifacts:shared' | 'artifacts:type:<type>' | 'artifacts:folder:<id>'
   view: 'all',
@@ -49,6 +51,9 @@ export const S = {
   before: null,         // the selection as it was before a whole list or group was ticked, or null
   visible: [],          // uuids in display order; one listed under several projects repeats
   groups: [],           // the groups of the list, or [] when it isn't grouped
+  undo: [],             // how to undo each change, the last one last, as line.js describes them
+  result: null,         // what the line says of the last change: { text, quiet, undo }, with the words on its Undo button
+  problems: [],         // what the line says went wrong, until it's dismissed
   total: 0,             // how many items the open sidebar entry has
   filtered: false,      // whether the search or the filter leaves some of them out
   previewId: null,

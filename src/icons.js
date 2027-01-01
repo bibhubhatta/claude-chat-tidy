@@ -11,6 +11,7 @@ const PATHS = {
   plus: '<path d="M8 3.5v9M3.5 8h9"/>',
   more: '<path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.2"/>',
   down: '<path d="M4.5 6.5L8 10l3.5-3.5"/>',
+  check: '<path d="M3.5 8.5l3 3 6-7"/>',
   alert: '<path d="M8 2.2l6.2 11.2H1.8zM8 6.5v3.2M8 11.6h.01"/>',
 };
 

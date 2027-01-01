@@ -90,28 +90,38 @@ export function progressDialog(heading, total) {
       li.textContent = t;
       log.appendChild(li);
     },
-    finish(html) {
-      return new Promise(resolve => {
-        d.innerHTML = `<h2>${esc(heading)}</h2><div class="dbody">${html}</div><div class="dfoot"><button type="button" class="primary" data-p="done">Done</button></div>`;
-        const done = () => {
-          S.closeModal = null;
-          ui.modal.hidden = true;
-          d.innerHTML = '';
-          refocus();
-          resolve();
-        };
-        S.closeModal = done;
-        const btn = d.querySelector('[data-p=done]');
-        btn.addEventListener('click', done);
-        btn.focus();
-      });
+    finish: html => tell(heading, html),
+    close() {
+      ui.modal.hidden = true;
+      d.innerHTML = '';
+      refocus();
     },
   };
 }
 
+// Shows something to read, until it's closed.
+export function tell(heading, html, button = 'Done') {
+  return new Promise(resolve => {
+    const d = ui.dialog;
+    d.innerHTML = `<h2>${esc(heading)}</h2><div class="dbody">${html}</div><div class="dfoot"><button type="button" class="primary" data-p="done">${button}</button></div>`;
+    ui.modal.hidden = false;
+    const done = () => {
+      S.closeModal = null;
+      ui.modal.hidden = true;
+      d.innerHTML = '';
+      refocus();
+      resolve();
+    };
+    S.closeModal = done;
+    const btn = d.querySelector('[data-p=done]');
+    btn.addEventListener('click', done);
+    btn.focus();
+  });
+}
+
 // The titles of these items, most recently used first, each with where it is and its date.
 export function titleList(items, showPlace = true) {
-  return `<ul class="titles">${[...items].sort(SORTS.updated).map(c => `<li><span class="cut" title="${esc(title(c))}">${esc(title(c))}</span>`
+  return `<ul class="titles">${[...items].sort(SORTS.updated).map(c => `<li><span class="cut" title="${esc(title(c))}">${esc(title(c))}</span> `
     + `<span class="muted small">${esc([c.artifact && c.typeName, showPlace && placeText(c), fmtDay(c.updated_at)].filter(Boolean).join(', '))}</span></li>`).join('')}</ul>`;
 }
 

@@ -24,7 +24,7 @@ export async function newChannel() {
     },
   });
   if (!name) return;
-  begin();
+  await begin('A new Cowork project isn’t undone from here. Delete it instead.');
   const res = await api.createChannel(S.org, name);
   if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
   S.channels.push(normalizeChannel(res.channel));
@@ -37,7 +37,7 @@ export async function renameChannel(ch) {
   assert(ch?.owned, 'rename needs a Cowork project the person owns');
   const name = await askName('Rename Cowork project', ch.name);
   if (!name || name === ch.name) return;
-  begin();
+  await begin('A Cowork project’s new name isn’t undone from here. Rename it again instead.');
   await api.renameChannel(S.org, ch.id, name);
   ch.name = name;
   renderAll();
@@ -54,7 +54,7 @@ export async function archiveChannel(ch) {
     });
     if (!ok) return;
   }
-  begin();
+  await begin(`${ch.archived ? 'Restoring' : 'Archiving'} a Cowork project isn’t undone from here. Use its menu instead.`);
   await (ch.archived ? api.restoreChannel(S.org, ch.id) : api.archiveChannel(S.org, ch.id));
   ch.archived = !ch.archived;
   renderAll();
@@ -66,7 +66,7 @@ export async function archiveChannel(ch) {
 // backup on, one that is in the backup).
 export async function deleteChannel(ch) {
   assert(ch?.owned, 'delete needs a Cowork project the person owns');
-  begin();
+  await begin();
   const threads = await fetchThreads(S.org, ch.id);
   const n = threads.length;
   const choice = await showDialog({
@@ -81,6 +81,7 @@ export async function deleteChannel(ch) {
     wire: d => () => ({ backup: !!d.querySelector('[data-f=backup]')?.checked }),
   });
   if (!choice) return;
+  await begin('A deleted Cowork project can’t be brought back.');
   const notes = [];
   if (choice.backup) {
     const backup = await fetchConversations(threads, `Backing up ${plural(n, 'thread')}`);

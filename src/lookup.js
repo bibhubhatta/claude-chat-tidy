@@ -8,7 +8,7 @@ export function chatById(id) {
 }
 
 // The list shows chats, the open Cowork project's threads, or artifacts, each
-// with a selection of its own. These five answer for whichever is showing.
+// with a selection of its own. These answer for whichever is showing.
 export function viewKind() {
   return viewChannel() ? 'thread' : viewsArtifacts() ? 'artifact' : 'chat';
 }
@@ -19,6 +19,18 @@ export function listItems() {
 
 export function picked() {
   return { chat: S.selected, thread: S.pickedThreads, artifact: S.pickedArtifacts }[viewKind()];
+}
+
+// The selection these items belong to, whatever the list shows.
+export function picksOf(items) {
+  return { chat: S.selected, thread: S.pickedThreads, artifact: S.pickedArtifacts }[nounFor(items)];
+}
+
+// An item as it's loaded now, if it still is: reading a list again makes new
+// ones. Of the threads, only one Cowork project's are kept.
+export function current(c) {
+  if (c.thread) return S.threadsOf === c.channel ? S.threads.find(t => t.uuid === c.uuid) : c;
+  return c.artifact ? S.artifacts.find(a => a.uuid === c.uuid) : chatById(c.uuid);
 }
 
 export function pickedItems() {
@@ -154,6 +166,11 @@ export function sectionById(id) {
 // The section of claude.ai's sidebar a chat is in, if it's in one.
 export function sectionOf(c) {
   return sectionById(S.sidebar.sectionOf.get(c.uuid));
+}
+
+// Whether the picker has places for an item: chats, and one's own artifacts where there are folders.
+export function movable(c) {
+  return c.artifact ? !c.owner && !!S.folders : !c.thread;
 }
 
 // Why chats can't go into sections, or '' when they can.

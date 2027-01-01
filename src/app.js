@@ -3,17 +3,18 @@
 import { icon } from './icons.js';
 import { S, ui } from './state.js';
 import { assert } from './util.js';
-import { itemById, picked, pickedItems, selectable } from './lookup.js';
+import { itemById, movable, picked, pickedItems, selectable } from './lookup.js';
 import { action, guard } from './actions.js';
 import { renameOne } from './bulk.js';
-import { dropMove, dropTarget, endDrag, markDrop, onDragStart } from './drag.js';
+import { drop, dropTarget, endDrag, markDrop, onDragStart } from './drag.js';
 import { importChats } from './import.js';
+import { onLineClick, resetLine, undoLast } from './line.js';
 import { renderList, renderSelection } from './list.js';
 import { openTab, openView, reload, setGrouping, setHideShared, toggleAllGroups, toggleGroup } from './load.js';
 import {
-  closeMenu, itemMenu, menuRuns, onMenuKey, openMenu, openMenuAt, openPlaceMenu, openSelectionMenu, placeMenu,
+  closeMenu, itemMenu, onMenuKey, openMenu, openMenuAt, openPlaceMenu, openSelectionMenu, placeMenu, runMenuItem,
 } from './menu.js';
-import { fileArtifacts, fileChats } from './move.js';
+import { closePicker, onPickerClick, onPickerInput, onPickerKey, openPicker } from './picker.js';
 import { closePreview, openPreview, refocus } from './preview.js';
 
 export function buildApp(root) {
@@ -57,8 +58,7 @@ export function buildApp(root) {
           <button type="button" class="link" id="back"></button>
           <button type="button" class="link" id="foldall"></button>
           <button type="button" class="link" id="placeacts" aria-haspopup="menu"></button>
-          <button type="button" class="verb primary" data-act="move">Move to project…</button>
-          <button type="button" class="verb primary" data-act="folder">Move to folder…</button>
+          <button type="button" class="verb primary" data-act="move" aria-haspopup="dialog">Move to… <kbd>M</kbd></button>
           <button type="button" class="verb" data-act="resolve">Resolve</button>
           <button type="button" class="verb" data-act="reopen">Reopen</button>
           <button type="button" class="verb" data-act="archive"></button>
@@ -71,11 +71,13 @@ export function buildApp(root) {
           <span class="cols" id="cols"></span>
         </div>
         <div id="list"></div>
+        <div id="line" role="status"></div>
       </section>
       <aside id="preview" aria-label="Preview" hidden></aside>
     </div>
     <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>
     <div id="menu" class="menu" role="menu" hidden></div>
+    <div id="picker" class="picker" role="dialog" aria-label="Move to" hidden></div>
     <div id="ghost" class="ghost" aria-hidden="true"></div>`;
   root.appendChild(app);
   const refs = { app, dialog: app.querySelector('.dialog') };
@@ -95,6 +97,7 @@ export function buildApp(root) {
     S.before = null;
     S.tabs = {};
     S.view = 'all';
+    resetLine();
     closePreview();
     guard(reload);
   });
@@ -113,19 +116,14 @@ export function buildApp(root) {
 
   refs.all.addEventListener('change', () => pickAll(S.visible, refs.all.checked));
   refs.clear.addEventListener('click', () => pickAll([...picked()], false));
-  refs.back.addEventListener('click', () => {
-    picked().clear();
-    for (const id of S.before) picked().add(id);
-    S.before = null;
-    renderSelection();
-    refocus();
-  });
+  refs.back.addEventListener('click', backToBefore);
   refs.foldall.addEventListener('click', toggleAllGroups);
   refs.placeacts.addEventListener('click', () => openPlaceMenu(S.view, refs.placeacts));
   refs.selbar.addEventListener('click', e => {
     const btn = e.target.closest('.verb');
     if (!btn) return;
     if (btn.dataset.act === 'more') openSelectionMenu(btn);
+    else if (btn.dataset.act === 'move') openPicker(btn.getBoundingClientRect(), pickedItems());
     else action(btn.dataset.act);
   });
 
@@ -150,24 +148,21 @@ export function buildApp(root) {
     if (!refs.side.contains(e.relatedTarget)) markDrop(null);
   });
   refs.side.addEventListener('drop', e => {
-    const drop = dropTarget(e);
+    const target = dropTarget(e);
     endDrag();
-    if (!drop) return;
+    if (!target) return;
     e.preventDefault();
-    guard(() => (drop.artifacts ? fileArtifacts(drop.artifacts, drop.folder)
-      : drop.channelId ? importChats(drop.chats, drop.channelId)
-      : drop.section ? fileChats(drop.chats, drop.section)
-      : dropMove(drop.chats, drop.targetId)));
+    guard(() => (target.channelId ? importChats(target.chats, target.channelId) : drop(target)));
   });
   refs.list.addEventListener('contextmenu', e => {
     const row = e.target.closest('.row');
-    if (!row || e.target.closest('a') || S.busy) return; // the ↗ link keeps the browser's own menu
+    if (!row || e.target.closest('a') || S.held) return; // the ↗ link keeps the browser's own menu
     e.preventDefault();
     openMenu(e.clientX, e.clientY, itemMenu(gestureChats(row.dataset.id)), row);
   });
   refs.side.addEventListener('contextmenu', e => {
     const nav = e.target.closest('.nav[data-view]');
-    const items = nav && !S.busy && placeMenu(nav.dataset.view);
+    const items = nav && !S.held && placeMenu(nav.dataset.view);
     if (!items) return;
     e.preventDefault();
     openMenu(e.clientX, e.clientY, items, nav);
@@ -175,36 +170,88 @@ export function buildApp(root) {
   refs.menu.addEventListener('click', e => {
     if (e.target.closest('a')) return void closeMenu(); // the browser opens the link
     const btn = e.target.closest('button[data-i]');
-    if (!btn || btn.disabled) return;
-    const run = menuRuns[Number(btn.dataset.i)];
-    assert(run, 'menu item must have an action');
-    closeMenu();
-    guard(run);
+    if (btn && !btn.disabled) runMenuItem(Number(btn.dataset.i));
   });
   refs.menu.addEventListener('keydown', onMenuKey);
-  app.addEventListener('pointerdown', e => { if (!refs.menu.contains(e.target)) closeMenu(); }, true);
+  refs.picker.addEventListener('mousedown', e => { if (!e.target.matches('input')) e.preventDefault(); }); // the field keeps the keyboard
+  refs.picker.addEventListener('input', onPickerInput);
+  refs.picker.addEventListener('click', onPickerClick);
+  refs.picker.addEventListener('keydown', onPickerKey);
+  refs.line.addEventListener('click', onLineClick);
+  app.addEventListener('pointerdown', e => {
+    if (!refs.menu.contains(e.target)) closeMenu();
+    if (!refs.picker.contains(e.target)) closePicker();
+  }, true);
+  app.addEventListener('wheel', e => { if (!refs.picker.contains(e.target)) closePicker(); }, { passive: true });
   app.addEventListener('scroll', e => { if (!refs.menu.contains(e.target)) closeMenu(); }, true);
   for (const type of ['blur', 'resize']) window.addEventListener(type, closeMenu);
+  window.addEventListener('resize', closePicker);
   refs.preview.addEventListener('click', e => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     if (btn.dataset.act === 'close-preview') closePreview();
+    else if (S.held) return;
+    else if (btn.dataset.act === 'move-preview') openPicker(btn.getBoundingClientRect(), [itemById(S.previewId)], S.previewId);
     else if (btn.dataset.act === 'rename-preview') guard(() => renameOne(itemById(S.previewId)));
   });
-  app.addEventListener('keydown', e => {
-    e.stopPropagation(); // keep claude.ai's own shortcuts from reacting while the organizer is open
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      if (!refs.menu.hidden) { closeMenu(); refocus(); }
-      else if (!refs.modal.hidden) S.closeModal?.();
-      else if (!refs.preview.hidden) closePreview();
-      else S.close();
-    } else if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
-      e.preventDefault();
-      refs.q.focus();
-    }
-  });
+  app.addEventListener('keydown', onKey);
   return refs;
+}
+
+function onKey(e) {
+  e.stopPropagation(); // keep claude.ai's own shortcuts from reacting while the organizer is open
+  const row = e.target.closest('.row');
+  const typing = e.target.matches('input:not([type=checkbox], [type=radio]), select, textarea');
+  const go = run => { e.preventDefault(); run(); };
+  if (e.key === 'Escape') {
+    return go(() => {
+      if (!ui.menu.hidden) { closeMenu(); refocus(); }
+      else if (!ui.modal.hidden) S.closeModal?.();
+      else if (!ui.picker.hidden) closePicker();
+      else if (!ui.preview.hidden) closePreview();
+      else S.close();
+    });
+  }
+  if (!ui.modal.hidden || !ui.menu.hidden || S.held || e.altKey) return;
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && !e.shiftKey && e.key.toLowerCase() === 'z' && !typing) return go(() => (S.before ? backToBefore() : undoLast()));
+  if (ctrl) return;
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && (e.target === ui.app || e.target === ui.q || ui.list.contains(e.target))) return go(() => step(row, e.key === 'ArrowDown' ? 1 : -1));
+  if (typing) return;
+  if (e.key === '/') return go(() => ui.q.focus());
+  if (e.key.toLowerCase() === 'm') return go(() => openFromKeys(row));
+  if (e.target !== row) return; // a button or a box in the row has keys of its own
+  if (e.key === 'Enter') go(() => openPreview(row.dataset.id));
+  else if (e.key === ' ') go(() => toggle(row, !picked().has(row.dataset.id), e.shiftKey));
+}
+
+// Moves the keyboard to the row above or below. An open preview follows once it rests.
+function step(row, by) {
+  const rows = [...ui.list.querySelectorAll('.row')];
+  const from = rows.indexOf(row || rows.find(r => r.dataset.id === S.previewId));
+  const next = rows[Math.max(0, Math.min(rows.length - 1, from + by))];
+  if (!next) return;
+  next.focus();
+  if (!S.previewId) return;
+  clearTimeout(followTimer);
+  followTimer = setTimeout(() => { if (S.previewId && next.matches(':focus-within')) openPreview(next.dataset.id); }, 150);
+}
+let followTimer = 0;
+
+// M moves the selection, or else the row that has the keyboard.
+function openFromKeys(row) {
+  const items = picked().size ? pickedItems() : row ? [itemById(row.dataset.id)] : [];
+  if (!items.length || !items.every(movable)) return;
+  const at = picked().size ? ui.selbar.querySelector('[data-act=move]') : row.querySelector('[data-act=place]');
+  openPicker(at.getBoundingClientRect(), items, row?.dataset.id);
+}
+
+function backToBefore() {
+  picked().clear();
+  for (const id of S.before) picked().add(id);
+  S.before = null;
+  renderSelection();
+  refocus();
 }
 
 function onListClick(e) {
@@ -217,8 +264,10 @@ function onListClick(e) {
   const id = row.dataset.id;
   if (e.target.matches('[data-pick]')) return toggle(row, e.target.checked, e.shiftKey);
   if (e.target.closest('a, .tick')) return; // the open-in-new-tab link, or the label whose box gets a click of its own
-  const more = e.target.closest('[data-act=rowmenu]');
-  if (more) return openMenuAt(more, itemMenu(gestureChats(id)), row);
+  const btn = e.target.closest('[data-act]');
+  if (btn && S.held) return;
+  if (btn?.dataset.act === 'rowmenu') return openMenuAt(btn, itemMenu(gestureChats(id)), row);
+  if (btn) return openPicker(btn.getBoundingClientRect(), gestureChats(id), id);
   if (itemById(id).owner) return openPreview(id);
   if (e.ctrlKey || e.metaKey) return toggle(row, !picked().has(id), false);
   if (e.shiftKey) return toggle(row, true, true);

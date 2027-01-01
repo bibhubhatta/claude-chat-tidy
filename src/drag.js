@@ -7,15 +7,15 @@ import {
   chatById, closed, folderView, itemById, itemPath, nounFor, openFolders, sectionById, sectionOf, title,
   viewsArtifacts,
 } from './lookup.js';
-import { begin } from './actions.js';
 import { gestureChats } from './app.js';
 import { showDialog, titleList } from './dialogs.js';
+import { later } from './line.js';
 import { renderSide } from './list.js';
-import { runMove } from './move.js';
+import { fileJob } from './move.js';
 
 export function onDragStart(e) {
   const row = e.target.closest('.row');
-  if (!row || S.busy) return void e.preventDefault();
+  if (!row || S.held) return void e.preventDefault();
   const chats = gestureChats(row.dataset.id);
   S.drag = chats.map(c => c.uuid);
   e.dataTransfer.effectAllowed = 'copyMove';
@@ -45,7 +45,7 @@ export function endDrag() {
 // Cowork project that isn't archived, which starts an import. For artifacts,
 // No folder, or a folder they can go to and aren't all in.
 export function dropTarget(e) {
-  if (!S.drag || S.busy) return null;
+  if (!S.drag || S.held) return null;
   const nav = e.target.closest('.nav[data-view]');
   const drop = nav && dropOn(nav.dataset.view);
   return drop ? { nav, ...drop } : null;
@@ -83,14 +83,15 @@ export function markDrop(nav) {
   count.textContent = S.channels.some(ch => ch.id === nav.dataset.view) ? `Import ${S.drag.length}…` : `Move ${S.drag.length} here`;
 }
 
-// A drop is the confirmation, except into a shared project, where people
-// may be able to see the chats.
-export async function dropMove(chats, targetId) {
+// Files what was dropped on a sidebar entry. A drop is the confirmation,
+// except into a shared project, where people may be able to see the chats.
+export async function drop({ artifacts, folder, chats, section, targetId }) {
+  if (artifacts) return later(fileJob('folder', artifacts.map(c => ({ c, to: folder?.id ?? null })), { name: folder?.path }));
+  if (section) return later(fileJob('sidebar', chats.map(c => ({ c, to: section.id })), { name: section.name }));
   const target = targetId === null ? null : S.projects.find(p => p.uuid === targetId);
   assert(targetId === null || target, 'drop target must be a loaded project');
-  const todo = chats.filter(c => (c.project_uuid || null) !== targetId);
-  assert(todo.length > 0, 'a drop target must move something');
   if (target?.is_private === false) {
+    const todo = chats.filter(c => c.project_uuid !== targetId);
     const ok = await showDialog({
       title: `Move ${plural(todo.length, 'chat')} to “${target.name}”?`,
       html: '<p class="warn" data-f="sharedwarn">This project is shared with others in your organization. They may be able to see chats you move into it.</p>'
@@ -99,6 +100,5 @@ export async function dropMove(chats, targetId) {
     });
     if (!ok) return;
   }
-  begin();
-  await runMove(todo, target, chats.length - todo.length);
+  later(fileJob('project', chats.map(c => ({ c, to: targetId })), { name: target?.name }));
 }
