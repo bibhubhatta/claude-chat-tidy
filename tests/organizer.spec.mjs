@@ -4645,3 +4645,33 @@ test('198. an artifact moves between groups as its projects change', async ({ pa
   await undoButton(page).click();
   await expect(group(page, 'No project found').locator(`.row[data-id="${ARTIFACT.visit}"]`)).toBeVisible();
 });
+
+test('199. dates fit their column, year included, in every list and width', async ({ page }) => {
+  // By how much the widest date there is overflows, whatever dates the list has.
+  const overflow = () => page.locator('.row .date').first().evaluate(cell => {
+    const was = cell.textContent;
+    const over = Array.from({ length: 365 }, (_, i) => {
+      cell.textContent = new Date(2026, 0, i + 1).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+      return cell.scrollWidth - cell.clientWidth;
+    });
+    cell.textContent = was;
+    return Math.max(...over);
+  });
+  const lists = {
+    chats: () => openAllChats(page),
+    project: () => nav(page, PROJECT.private).click(),
+    threads: () => openChannel(page, CHANNEL.research),
+    artifacts: () => openArtifacts(page),
+  };
+  const cut = [];
+  for (const [name, open] of Object.entries(lists)) {
+    await page.setViewportSize({ width: 1440, height: 720 });
+    await open();
+    for (const width of [1440, 1280, 1000, 860, 720, 560, 400]) {
+      await page.setViewportSize({ width, height: 720 });
+      const over = await overflow();
+      if (over > 0) cut.push(`${name} at ${width}: ${over}px`);
+    }
+  }
+  expect(cut).toEqual([]);
+});

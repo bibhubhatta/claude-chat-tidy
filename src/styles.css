@@ -314,28 +314,28 @@ aside:has(> #preview[hidden]) { display: none; }
   .c-open { display: none; }
 }
 @container (max-width: 900px) {
-  :is(.selbar, #list) { --cols: 190px 84px 76px; }
-  [data-list=plain] > :is(.selbar, #list) { --cols: 84px 150px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 120px 126px 94px 76px; }
+  :is(.selbar, #list) { --cols: 182px 92px 76px; }
+  [data-list=plain] > :is(.selbar, #list) { --cols: 92px 150px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 122px 126px 92px 76px; }
   .fold1 { display: none; }
 }
 @container (max-width: 700px) {
-  :is(.selbar, #list) { --cols: 150px 76px 44px; }
-  [data-list=plain] > :is(.selbar, #list) { --cols: 76px 120px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 76px 44px; }
+  :is(.selbar, #list) { --cols: 136px 92px 44px; }
+  [data-list=plain] > :is(.selbar, #list) { --cols: 92px 120px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 118px 92px 44px; }
   .sec, :is(.row, .cols) .c-proj, .fold2, .acts a { display: none; }
 }
 @container (max-width: 560px) {
   .tools { flex-wrap: wrap; gap: 4px 2px; padding: 8px 8px 4px; }
   .find { flex: 1 0 100%; }
-  :is(.selbar, #list) { --cols: 120px 72px 36px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 110px 72px 36px; }
+  :is(.selbar, #list) { --cols: 106px 92px 36px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 100px 92px 36px; }
   .cols, .fold3, .selbar kbd, .lnum, .lrow kbd { display: none; }
 }
 @container (max-width: 700px) { [data-list=pass] > #list { --cols: 160px; } }
 /* No room for where things are: the title matters more, and a row's menu still moves it. */
 @container (max-width: 430px) {
-  :is([data-list=chat], [data-list=thread], [data-list=artifact]) > :is(.selbar, #list) { --cols: 72px 36px; }
+  :is([data-list=chat], [data-list=thread], [data-list=artifact]) > :is(.selbar, #list) { --cols: 92px 36px; }
   .row .place, .all, .selbar [data-act=archive] { display: none; }
   .selbar button { padding: 0 6px; }
 }
