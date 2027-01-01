@@ -930,7 +930,7 @@ test('41. accounts without Cowork projects show no Cowork section', async ({ pag
 
 test('42. a Cowork project list failure leaves a note and the rest working', async ({ page }) => {
   await nav(page, CHANNEL.research).click();
-  mock.fail({ method: 'GET', path: '/v1/code/channels', status: 500 });
+  mock.fail({ method: 'GET', path: /^\/v1\/code\/channels$/, status: 500 }); // not one of the reads of their threads
   await page.locator('#reload').click();
   await loaded(page);
   await expect(projectEntries(page)).toHaveCount(3);
