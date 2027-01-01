@@ -27,10 +27,15 @@ export function picksOf(items) {
 }
 
 // An item as it's loaded now, if it still is: reading a list again makes new
-// ones. Of the threads, only one Cowork project's are kept.
+// ones. Of the threads, only the open Cowork project's are kept. Any other is
+// as the one who asks has it.
 export function current(c) {
-  if (c.thread) return S.threadsOf === c.channel ? S.threads.find(t => t.uuid === c.uuid) : c;
+  if (c.thread) return (S.threadsOf === c.channel && S.threads.find(t => t.uuid === c.uuid)) || (threadsLoaded(c.channel) ? undefined : c);
   return c.artifact ? S.artifacts.find(a => a.uuid === c.uuid) : chatById(c.uuid);
+}
+
+function threadsLoaded(channelId) {
+  return S.threadsOf === channelId && !S.threadsLoading && !S.threadsError;
 }
 
 export function pickedItems() {

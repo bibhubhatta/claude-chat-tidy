@@ -6,6 +6,7 @@ import { api, fetchChannels, fetchThreads, normalizeChannel } from './api.js';
 import { begin } from './actions.js';
 import { askName, showDialog, titleList } from './dialogs.js';
 import { buildZip, download } from './export.js';
+import { noUndo } from './line.js';
 import { renderAll, renderSide } from './list.js';
 import { noteThreads, openView } from './load.js';
 import { fetchConversations, runSteps, summaryHtml } from './run.js';
@@ -24,8 +25,9 @@ export async function newChannel() {
     },
   });
   if (!name) return;
-  await begin('A new Cowork project isn’t undone from here. Delete it instead.');
+  await begin();
   const res = await api.createChannel(S.org, name);
+  noUndo('A new Cowork project isn’t undone from here. Delete it instead.');
   if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
   S.channels.push(normalizeChannel(res.channel));
   noteThreads(res.channel.id, []);
@@ -37,8 +39,9 @@ export async function renameChannel(ch) {
   assert(ch?.owned, 'rename needs a Cowork project the person owns');
   const name = await askName('Rename Cowork project', ch.name);
   if (!name || name === ch.name) return;
-  await begin('A Cowork project’s new name isn’t undone from here. Rename it again instead.');
+  await begin();
   await api.renameChannel(S.org, ch.id, name);
+  noUndo('A Cowork project’s new name isn’t undone from here. Rename it again instead.');
   ch.name = name;
   renderAll();
 }
@@ -54,8 +57,9 @@ export async function archiveChannel(ch) {
     });
     if (!ok) return;
   }
-  await begin(`${ch.archived ? 'Restoring' : 'Archiving'} a Cowork project isn’t undone from here. Use its menu instead.`);
+  await begin();
   await (ch.archived ? api.restoreChannel(S.org, ch.id) : api.archiveChannel(S.org, ch.id));
+  noUndo(`${ch.archived ? 'Restoring' : 'Archiving'} a Cowork project isn’t undone from here. Use its menu instead.`);
   ch.archived = !ch.archived;
   renderAll();
 }
@@ -81,7 +85,7 @@ export async function deleteChannel(ch) {
     wire: d => () => ({ backup: !!d.querySelector('[data-f=backup]')?.checked }),
   });
   if (!choice) return;
-  await begin('A deleted Cowork project can’t be brought back.');
+  await begin();
   const notes = [];
   if (choice.backup) {
     const backup = await fetchConversations(threads, `Backing up ${plural(n, 'thread')}`);
@@ -108,6 +112,7 @@ export async function deleteChannel(ch) {
       } catch (e) {
         if (!isGone(e)) throw e; // already gone counts as deleted
       }
+      noUndo('A deleted Cowork project can’t be brought back.');
     },
   });
   run.ui.note('Checking the result with claude.ai…');

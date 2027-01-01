@@ -3142,7 +3142,7 @@ test('136. undo goes back one change at a time, and leaves alone what moved sinc
   await expect(row(page, b).locator('.pl')).toHaveText('');
   mock.log.length = 0;
   await undoButton(page).click();
-  await expect(line(page)).toContainText('1 chat moved back. 1 chat moved since, or its old place is gone, so it was left alone.');
+  await expect(line(page)).toContainText('1 chat moved back. 1 chat was left alone, because it has moved since.');
   expect(moveCalls()).toEqual([[null, [a]]]);
 });
 
@@ -3846,4 +3846,453 @@ test('165. a preview over the list leaves the line under it free', async ({ page
   await option(page, 'Field Management app').click();
   await undoButton(page).click(); // a click on what's covered would fail
   await expect(line(page)).toContainText('1 chat moved back.');
+});
+
+// A project made in another tab, which the organizer has once it's read everything again.
+async function addProject(page, name) {
+  const res = await fetch(`${mock.url}/api/organizations/${TEAM_ORG}/projects`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, is_private: true }),
+  });
+  await readAll(page);
+  return (await res.json()).uuid;
+}
+
+async function readAll(page) {
+  await page.locator('#reload').click();
+  await expect(page.locator('#reload')).toBeEnabled();
+  await expect(page.locator('#status')).toContainText('Loaded');
+}
+
+// Once the organizer has compared its changes with claude.ai's list.
+async function listChecked(page) {
+  const before = listGets().length;
+  await expect.poll(() => listGets().length - before, { timeout: 10_000 }).toBe(3); // three pages
+  await page.waitForTimeout(200);
+}
+
+test('166. undoing a change that fails leaves the one before it alone', async ({ page }) => {
+  const [a, b] = projectless().slice(0, 2).map(c => c.uuid);
+  await check(page, a);
+  await pickPlace(page, 'Field Management app');
+  await expect(undoButton(page)).toBeVisible();
+  mock.delay({ method: 'POST', path: 'move_many', ms: 400 });
+  await check(page, b);
+  mock.org(TEAM_ORG).chats.delete(b); // claude.ai refuses to move it
+  await pickPlace(page, 'Field Management app');
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(line(page)).toContainText('Nothing was changed, so there’s nothing to undo.');
+  await expect(problem(page)).toHaveCount(0);
+  expect(placed(a)).toBe(PROJECT.private);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('1 chat moved back.');
+  expect(placed(a)).toBe(null);
+});
+
+test('167. an undo that fails is tried again, before any other', async ({ page }) => {
+  const ids = projectless().slice(0, 3).map(c => c.uuid);
+  for (const id of ids) {
+    await check(page, id);
+    await pickPlace(page, 'Field Management app');
+    await expect(row(page, id).locator('.pl')).toHaveText('Field Management app');
+  }
+  const failUndo = async () => {
+    mock.fail({ method: 'POST', path: 'move_many', status: 500 });
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(problem(page)).toContainText('1 chat wasn’t moved back.');
+  };
+  await failUndo();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(line(page)).toContainText('1 chat moved back.');
+  await expect(problem(page)).toHaveCount(0);
+  expect(ids.map(placed)).toEqual([PROJECT.private, PROJECT.private, null]);
+
+  await failUndo();
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(line(page)).toContainText('1 chat moved back.');
+  await expect(problem(page)).toHaveCount(0);
+  expect(ids.map(placed)).toEqual([PROJECT.private, null, null]);
+
+  // With the problem dismissed, that change stays as it is.
+  await failUndo();
+  await problem(page).getByRole('button', { name: 'Dismiss' }).click();
+  const calls = moveCalls().length;
+  await page.keyboard.press('ControlOrMeta+z');
+  await page.waitForTimeout(200);
+  expect(moveCalls()).toHaveLength(calls);
+  expect(placed(ids[0])).toBe(PROJECT.private);
+});
+
+test('168. an undo stopped halfway goes on from there', async ({ page }) => {
+  const ids = projectless().slice(0, 25).map(c => c.uuid);
+  await nav(page, 'none').click();
+  await check(page, ids[0]);
+  await row(page, ids[24]).locator('input').click({ modifiers: ['Shift'] });
+  await pickPlace(page, 'Field Management app');
+  await expect(line(page)).toContainText('25 chats moved to “Field Management app”.');
+  mock.delay({ method: 'POST', path: 'move_many', ms: 600 });
+  await undoButton(page).click();
+  await line(page).getByRole('button', { name: 'Stop' }).click();
+  await expect(line(page)).toContainText('20 chats moved back. Stopped: the other 5 are unchanged.');
+  await line(page).getByRole('button', { name: 'Undo the rest' }).click();
+  await expect(line(page)).toContainText('5 chats moved back.');
+  expect(ids.map(placed)).toEqual(ids.map(() => null));
+  await expect(undoButton(page)).toHaveCount(0);
+});
+
+test('169. undoing a section whose save is refused can be tried again', async ({ page }) => {
+  const [a, b] = [12, 13].map(n => chatId(n));
+  await intoSection(page, [a], 'Taxes');
+  await expect(line(page)).toContainText('1 chat moved to “Taxes”.');
+  await check(page, b);
+  await pickPlace(page, 'Taxes');
+  await expect(row(page, b).locator('.sec')).toHaveText('Taxes');
+  mock.fail({ method: 'PUT', path: '/user_settings', status: 500 });
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(problem(page)).toContainText('Undoing the last change didn’t work. claude.ai answered 500');
+  await expect(row(page, b).locator('.sec')).toHaveText('Taxes');
+  expect(starredNow(b)).toBe(true);
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(line(page)).toContainText('1 chat moved back.');
+  expect(Object.keys(sidebar().customGroupAssignments)).toContain(`chat:${a}`);
+  expect(Object.keys(sidebar().customGroupAssignments)).not.toContain(`chat:${b}`);
+  expect(starredNow(b)).toBe(false);
+});
+
+test('170. a chat on its way out of a project stays out of the project’s delete', async ({ page }) => {
+  const quarry = await addProject(page, 'Quarry');
+  const [a, ...others] = projectChats().map(c => c.uuid);
+  await nav(page, PROJECT.private).click();
+  mock.delay({ method: 'POST', path: 'move_many', ms: 1500 });
+  await check(page, a);
+  await pickPlace(page, 'Quarry');
+  await fromPlace(page, 'Delete project…');
+  await confirm(page).click();
+  await expect(page.locator('#modal [data-p=done]')).toHaveText('Done', { timeout: 20_000 });
+  await expect(body(page)).toContainText('Project “Field Management app” deleted.');
+  await expect(body(page)).toContainText(`${others.length} chats moved to “No project”.`);
+  expect(placed(a)).toBe(quarry);
+  expect(others.map(placed)).toEqual(others.map(() => null));
+  await finishDialog(page);
+  await expect(problem(page)).toHaveCount(0);
+});
+
+test('171. changing threads leaves the Cowork project opened since as it is', async ({ page }) => {
+  await counted(page);
+  await openChannel(page, CHANNEL.research);
+  const n = await page.locator('.row').count();
+  mock.delay({ method: 'POST', path: '/mark_read', ms: 400 });
+  await page.locator('#all').check();
+  await more(page, 'Mark as unread');
+  await nav(page, CHANNEL.team).click();
+  await expect(page.locator('.row')).toHaveCount(1);
+  const shown = await threadRows(page);
+  await expect(line(page)).toContainText('marked as unread', { timeout: 15_000 });
+  await page.waitForTimeout(200);
+  expect(await threadRows(page)).toEqual(shown);
+  await expect(count(page, CHANNEL.research)).toHaveText(String(n));
+
+  // And they can be changed back from there.
+  const unread = () => channel(CHANNEL.research).threads.filter(t => t.unread).length;
+  const marked = unread();
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('marked as read', { timeout: 15_000 });
+  expect(unread()).toBeLessThan(marked);
+  expect(await threadRows(page)).toEqual(shown);
+});
+
+test('172. undo reopens a thread of a Cowork project that isn’t open any more', async ({ page }) => {
+  await counted(page);
+  await openChannel(page, CHANNEL.research);
+  const thread = threadNamed(CHANNEL.research, 'Compare');
+  await page.locator('.row', { hasText: 'Compare floor plans' }).locator('input').click();
+  await action(page, 'resolve').click();
+  await expect(line(page)).toContainText('1 thread resolved.');
+  expect(thread.status).toBe('resolved');
+  await nav(page, CHANNEL.team).click();
+  await expect(page.locator('.row')).toHaveCount(1);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('1 thread reopened.');
+  expect(thread.status).not.toBe('resolved');
+});
+
+test('173. “the 1 shown” stays the one it was when the question came', async ({ page }) => {
+  const [a, b] = projectless().slice(0, 2).map(c => c.uuid);
+  await nav(page, 'none').click();
+  await check(page, b);
+  await pickPlace(page, 'Field Management app');
+  await expect(row(page, b)).toHaveCount(0);
+  await nav(page, 'all').click();
+  await selectChats(page, [a, b]);
+  await nav(page, 'none').click();
+  for (const verb of ['archive', 'delete']) {
+    mock.delay({ method: 'POST', path: 'move_many', ms: 800 });
+    await page.keyboard.press('ControlOrMeta+z'); // brings b back into the list
+    await action(page, verb).click();
+    await expect(page.locator('#modal [data-d=alt]')).toContainText('the 1 shown');
+    await expect(line(page)).toContainText('moved back');
+    if (verb === 'archive') {
+      await page.keyboard.press('Escape');
+      await nav(page, 'all').click();
+      await expect(page.locator('#count')).toHaveText('2 selected');
+      await clearSelection(page);
+      await check(page, b);
+      await pickPlace(page, 'Field Management app');
+      await expect(row(page, b).locator('.pl')).toHaveText('Field Management app');
+      await selectChats(page, [a, b]);
+      await nav(page, 'none').click();
+    }
+  }
+  await page.locator('[data-f=backup]').uncheck();
+  await page.locator('#modal [data-d=alt]').click();
+  await expect(line(page)).toContainText('1 chat deleted.');
+  expect(deletes()).toHaveLength(1);
+  expect(mock.org(TEAM_ORG).chats.has(b)).toBe(true);
+});
+
+test('174. a change that can’t be checked still counts as made', async ({ page }) => {
+  const cantRead = () => mock.fail({ method: 'GET', path: '/api/frame/artifacts', status: 500 });
+  const unread = problem(page).filter({ hasText: 'The change is made, but the artifacts couldn’t be read again to check it.' });
+  const where = () => [ARTIFACT.visit, ARTIFACT.budget, ARTIFACT.ideas].map(id => folders().get(artifacts().get(id).folder)?.name);
+  await openArtifacts(page);
+  await check(page, ARTIFACT.visit);
+  await pickPlace(page, 'House');
+  await expect(line(page)).toContainText('1 artifact moved to “House”.');
+  const before = where();
+  await selectChats(page, [ARTIFACT.budget, ARTIFACT.ideas]);
+  cantRead();
+  await pickPlace(page, 'Kitchen');
+  await expect(line(page)).toContainText('2 artifacts moved to “House / Kitchen”.');
+  await expect(unread).toBeVisible();
+  await expect(row(page, ARTIFACT.budget).locator('.pl')).toHaveText('House / Kitchen');
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('2 artifacts moved back.');
+  expect(where()).toEqual(before);
+  await expect(unread).toHaveCount(0); // it has been read since
+
+  await clearSelection(page);
+  const n = artifacts().size;
+  await selectChats(page, [ARTIFACT.budget, ARTIFACT.ideas]);
+  cantRead();
+  await action(page, 'duplicate').click();
+  await expect(line(page)).toContainText('2 artifacts duplicated.');
+  await expect(problem(page)).toHaveCount(1);
+  expect(artifacts().size).toBe(n + 2);
+  const rows = await page.locator('.row').count();
+  await unread.getByRole('button', { name: 'Try again' }).click();
+  await expect(unread).toHaveCount(0);
+  await expect(page.locator('.row')).toHaveCount(rows + 2);
+
+  cantRead();
+  await selectChats(page, [ARTIFACT.budget, ARTIFACT.ideas]);
+  await action(page, 'delete').click();
+  await confirm(page).click();
+  await expect(line(page)).toContainText('2 artifacts deleted.');
+  await expect(unread).toBeVisible();
+  await expect(page.locator('.row')).toHaveCount(rows);
+});
+
+test('175. a section that can’t be read after the save keeps what was saved', async ({ page }) => {
+  const [a, b, c] = [12, 13, 14].map(n => chatId(n));
+  await intoSection(page, [a], 'Taxes');
+  await expect(line(page)).toContainText('1 chat moved to “Taxes”.');
+  await selectChats(page, [b, c]);
+  let saved = false;
+  await page.route('**/user_settings', route => {
+    if (route.request().method() === 'PUT') saved = true;
+    else if (saved) return route.fulfill({ status: 500, body: '{}' });
+    return route.continue();
+  });
+  await pickPlace(page, 'Taxes');
+  await expect(line(page)).toContainText('2 chats moved to “Taxes”.');
+  await expect(problem(page)).toHaveCount(0);
+  await expect(sectionNav(page, 'Taxes').locator('.nc')).toHaveText('3');
+});
+
+test('176. a star that can’t be put back is told about', async ({ page }) => {
+  const b = chatId(13);
+  await intoSection(page, [chatId(12)], 'Taxes');
+  await expect(line(page)).toContainText('1 chat moved to “Taxes”.');
+  await check(page, b);
+  let stars = 0;
+  await page.route('**/user_settings', route => (route.request().method() === 'PUT' ? route.fulfill({ status: 500, body: '{}' }) : route.continue()));
+  await page.route(`**/chat_conversations/${b}`, route => (route.request().method() === 'PUT' && ++stars === 2 ? route.fulfill({ status: 500, body: '{}' }) : route.continue()));
+  await pickPlace(page, 'Taxes');
+  await expect(problem(page)).toContainText('1 chat ended up pinned, and that couldn’t be put back.');
+  expect(starredNow(b)).toBe(true);
+  await expect(row(page, b).locator('.star')).toHaveCount(1);
+});
+
+test('177. changing one chat back is no reason for an alarm', async ({ page }) => {
+  const [a, b] = [12, 13].map(n => chatId(n));
+  const change = async (id, name, done) => {
+    await row(page, id).locator('[data-act=rowmenu]').click();
+    await menuItem(page, name).click();
+    await expect(line(page)).toContainText(done);
+  };
+  await selectChats(page, [a, b]);
+  await action(page, 'pin').click();
+  await expect(line(page)).toContainText('2 chats pinned.');
+  await change(a, 'Unpin', '1 chat unpinned.');
+  await listChecked(page);
+  await expect(problem(page)).toHaveCount(0);
+
+  await selectChats(page, [a, b]);
+  await more(page, 'Mark as unread');
+  await expect(line(page)).toContainText('2 chats marked as unread.');
+  await change(a, 'Mark as read', '1 chat marked as read.');
+  await listChecked(page);
+  await expect(problem(page)).toHaveCount(0);
+});
+
+test('178. nothing in the line starts while everything is read again', async ({ page }) => {
+  const [a] = projectless().map(c => c.uuid);
+  await check(page, a);
+  await pickPlace(page, 'Field Management app');
+  await expect(undoButton(page)).toBeEnabled();
+  mock.delay({ method: 'GET', path: '/chat_conversations_v2', ms: 400 });
+  await page.locator('#reload').click();
+  await expect(undoButton(page)).toBeDisabled();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(page.locator('#reload')).toBeEnabled();
+  await expect(undoButton(page)).toBeEnabled();
+  expect(moveCalls()).toHaveLength(1);
+});
+
+test('179. undo leaves a title alone that was changed since', async ({ page }) => {
+  const id = chatId(12);
+  await check(page, id);
+  await action(page, 'rename').click();
+  await page.locator('[data-f=name]').fill('Taxes 2026');
+  await confirm(page).click();
+  await expect(line(page)).toContainText('1 chat renamed to “Taxes 2026”.');
+  mock.org(TEAM_ORG).chats.get(id).name = 'Taxes 2026, final'; // in another tab
+  await readAll(page);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('It has another title by now, so it was left alone.');
+  expect(mock.org(TEAM_ORG).chats.get(id).name).toBe('Taxes 2026, final');
+});
+
+test('180. undo is offered only where there’s a way back', async ({ page }) => {
+  await nav(page, PROJECT.archived).click();
+  const old = await page.locator('.row').first().getAttribute('data-id');
+  await check(page, old);
+  await more(page, 'Remove from project');
+  await expect(line(page)).toContainText('1 chat taken out of its project.');
+  await expect(undoButton(page)).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(line(page)).toContainText('There’s no way back from here: its old project is archived or gone.');
+
+  // One of two comes from a project that can’t take it back.
+  await nav(page, 'all').click();
+  const shut = ordered(c => c.project_uuid === PROJECT.archived)[0].uuid;
+  const loose = projectless()[0].uuid;
+  await selectChats(page, [shut, loose]);
+  await pickPlace(page, 'Field Management app');
+  await expect(line(page)).toContainText('2 chats moved to “Field Management app”.');
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('1 chat moved back. 1 chat was left alone, because its old project is archived or gone.');
+  expect([shut, loose].map(placed)).toEqual([PROJECT.private, null]);
+});
+
+test('181. an action that failed isn’t one to undo', async ({ page }) => {
+  const [a] = projectless().map(c => c.uuid);
+  await check(page, a);
+  await pickPlace(page, 'Field Management app');
+  await expect(undoButton(page)).toBeVisible();
+  const make = async name => {
+    await page.locator('#side [data-act=newproject]').click();
+    await page.locator('[data-f=name]').fill(name);
+    await confirm(page).click();
+  };
+  await make('Garden');
+  await expect(nav(page, PROJECT.private).locator('.nl')).toBeVisible();
+  await expect(undoButton(page)).toHaveCount(0); // it would be the new project's
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(line(page)).toContainText('A new project isn’t undone from here.');
+  mock.fail({ method: 'POST', path: /\/projects$/, status: 500 });
+  await make('Quarry');
+  await expect(page.locator('#banner')).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(line(page)).toContainText('1 chat moved back.');
+  expect(placed(a)).toBe(null);
+});
+
+test('182. the keyboard stays on the row it was on, of the several an artifact has', async ({ page }) => {
+  for (const id of [CHANNEL.research, CHANNEL.team]) linkFile(id, ARTIFACT.visit);
+  await readAll(page);
+  await openArtifacts(page);
+  await expect(projectTags(page, ARTIFACT.visit)).toHaveText(['Research notes', 'Team launch']);
+  await groupMenu(page).selectOption('project');
+  const second = group(page, 'Team launch').locator(`.row[data-id="${ARTIFACT.visit}"]`);
+  await second.focus();
+  await page.keyboard.press('m');
+  await page.keyboard.press('Escape');
+  await expect(second).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#preview')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(second).toBeFocused();
+  await page.keyboard.press('m');
+  await page.keyboard.type('hou');
+  await page.keyboard.press('Enter');
+  await expect(line(page)).toContainText('1 artifact moved to “House”.');
+  await expect(second).toBeFocused();
+});
+
+test('183. a pass can send a chat back while it’s on its way', async ({ page }) => {
+  await addProject(page, 'Quarry');
+  await nav(page, PROJECT.private).click();
+  await passLink(page).click();
+  const id = await showing(page);
+  const [quarry, home] = [await keyOf(page, 'Quarry'), await keyOf(page, 'Field Management app')];
+  mock.delay({ method: 'POST', path: 'move_many', ms: 1000 });
+  await press(page, quarry);
+  await press(page, 'ArrowLeft');
+  await press(page, home);
+  await expect.poll(() => moveCalls().length, { timeout: 10_000 }).toBe(2);
+  await expect(outcome(page, id)).toHaveText('Field Management app');
+  expect(placed(id)).toBe(PROJECT.private);
+});
+
+test('184. leaving the page with changes on their way asks first', async ({ page }) => {
+  const ids = projectless().slice(0, 3).map(c => c.uuid);
+  const launch = page.getByRole('button', { name: 'Organize chats' });
+  const asked = [];
+  page.on('dialog', d => { asked.push(d.type()); return d.dismiss(); });
+  mock.delay({ method: 'POST', path: 'move_many', ms: 700 });
+  mock.fail({ method: 'POST', path: 'move_many', status: 500 });
+  for (const id of ids) {
+    await check(page, id);
+    await pickPlace(page, 'Field Management app');
+  }
+  await page.locator('#close').click();
+  await expect(launch).toHaveText(/3 changes to go|2 changes to go/);
+  await page.evaluate(() => location.reload());
+  await expect.poll(() => asked).toEqual(['beforeunload']);
+  await expect(launch).toHaveText('Organize chats1 problem');
+  expect(ids.map(placed)).toEqual([null, PROJECT.private, PROJECT.private]);
+  await page.reload(); // nothing is lost now
+  await expect(launch).toHaveText('Organize chats');
+  expect(asked).toHaveLength(1);
+});
+
+test('185. giving up on the rest of an undo leaves the change before it alone', async ({ page }) => {
+  const ids = projectless().slice(0, 26).map(c => c.uuid);
+  await nav(page, 'none').click();
+  await check(page, ids[25]);
+  await pickPlace(page, 'Field Management app');
+  await expect(row(page, ids[25])).toHaveCount(0);
+  await check(page, ids[0]);
+  await row(page, ids[24]).locator('input').click({ modifiers: ['Shift'] });
+  await pickPlace(page, 'Field Management app');
+  await expect(line(page)).toContainText('25 chats moved to “Field Management app”.');
+  mock.fail({ method: 'POST', path: 'move_many', status: 500 });
+  await undoButton(page).click();
+  await expect(problem(page)).toContainText('20 chats weren’t moved back.');
+  await expect(line(page)).toContainText('5 chats moved back.');
+  await expect(undoButton(page)).toContainText('Undo the rest');
+  await problem(page).getByRole('button', { name: 'Dismiss' }).click();
+  await expect(line(page)).toContainText('5 chats moved back.');
+  await expect(undoButton(page)).toHaveCount(0); // it would be of the change before
+  expect(placed(ids[25])).toBe(PROJECT.private);
 });

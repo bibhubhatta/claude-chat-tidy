@@ -3,11 +3,12 @@
 import { MOVE_BATCH, WRITE_GAP_MS } from './constants.js';
 import { S } from './state.js';
 import { assert, chunk, esc, fileStamp, plural } from './util.js';
-import { chatById, unhidden } from './lookup.js';
+import { chatById, current, unhidden } from './lookup.js';
 import { api, fetchProjects, normalizeProject } from './api.js';
 import { begin } from './actions.js';
 import { showDialog, titleList } from './dialogs.js';
 import { buildZip, download } from './export.js';
+import { expect, noUndo } from './line.js';
 import { renderAll, renderSide, setStatus } from './list.js';
 import { loadChats } from './load.js';
 import { moveBatch } from './move.js';
@@ -28,8 +29,9 @@ export async function newProject() {
     },
   });
   if (!choice) return;
-  await begin('A new project isn’t undone from here. Delete it instead.');
+  await begin();
   const made = await createProject(choice.name, choice.isPrivate);
+  noUndo('A new project isn’t undone from here. Delete it instead.');
   renderSide();
   if (!unhidden([made]).length) setStatus(`Created “${made.name}”. It’s shared, so “Hide shared” leaves it out.`);
 }
@@ -50,8 +52,8 @@ export async function createProject(name, isPrivate) {
 // out first.
 export async function deleteProject(p) {
   assert(p, 'delete-project needs an open project');
-  const chats = S.chats.filter(c => c.project_uuid === p.uuid);
-  const n = chats.length;
+  let chats = S.chats.filter(c => c.project_uuid === p.uuid);
+  let n = chats.length;
   const knowledge = p.knowledge === null ? 'Its instructions and knowledge files are deleted with it.'
     : p.knowledge ? `Its instructions and its ${plural(p.knowledge, 'knowledge file')} are deleted with it. Download any you need from the project page in claude.ai first.`
     : 'Its instructions, if it has any, are deleted with it.';
@@ -80,7 +82,10 @@ export async function deleteProject(p) {
     },
   });
   if (!choice) return;
-  await begin('A deleted project can’t be brought back.');
+  await begin();
+  // The ones that went elsewhere meanwhile stay there.
+  chats = chats.filter(c => current(c)?.project_uuid === p.uuid);
+  n = chats.length;
   const notes = [];
   let saved = null; // uuids in the downloaded backup
 
@@ -93,6 +98,10 @@ export async function deleteProject(p) {
       gap: WRITE_GAP_MS,
       work: batch => moveBatch(batch, null),
     });
+    if (move.ok.length) {
+      noUndo('Moving chats out of a project to delete it isn’t undone from here. Move them back instead.');
+      expect('project', move.ok.flatMap(r => r.step), now => !now?.project_uuid, 'didn’t move, according to claude.ai’s list', false);
+    }
     if (move.cancelled || move.stopReason || move.failed.length) {
       await loadChats();
       renderAll();
@@ -132,6 +141,7 @@ export async function deleteProject(p) {
       } catch (e) {
         if (e.status !== 404) throw e; // already gone counts as deleted
       }
+      noUndo('A deleted project can’t be brought back.');
     },
   });
 

@@ -7,7 +7,7 @@ import { api, ApiError, fetchFolders } from './api.js';
 import { begin } from './actions.js';
 import { changeJob } from './bulk.js';
 import { askName, forGood, leavingHtml, showDialog } from './dialogs.js';
-import { later } from './line.js';
+import { later, noUndo } from './line.js';
 import { renderAll, renderSide } from './list.js';
 import { openView, readArtifacts } from './load.js';
 import { openPreview } from './preview.js';
@@ -42,6 +42,7 @@ export function duplicateArtifacts(artifacts) {
       copies.set(a.uuid, copy.slug);
     },
     holds: a => S.artifacts.some(x => x.uuid === copies.get(a.uuid)),
+    check: true, // the copies have to be listed
     cant: 'Copies aren’t undone from here. Delete them instead.',
   }));
 }
@@ -66,8 +67,9 @@ export async function newArtifact() {
     },
   });
   if (!choice) return;
-  await begin('A new artifact isn’t undone from here. Delete it instead.');
+  await begin();
   const made = await api.createArtifact(S.org, choice.type, choice.name);
+  noUndo('A new artifact isn’t undone from here. Delete it instead.');
   if (typeof made?.slug !== 'string') throw new Error('claude.ai did not return the new artifact.');
   await readArtifacts();
   openView('artifacts');
@@ -77,8 +79,9 @@ export async function newArtifact() {
 export async function newFolder() {
   const name = await askName('New folder', '', 'Create');
   if (!name) return;
-  await begin('A new folder isn’t undone from here. Delete it instead.');
+  await begin();
   await createFolder(name);
+  noUndo('A new folder isn’t undone from here. Delete it instead.');
   renderSide();
 }
 
@@ -95,8 +98,9 @@ export async function renameFolder(f) {
   assert(f?.can.has('rename'), 'rename needs a folder the person can rename');
   const name = await askName('Rename folder', f.name);
   if (!name || name === f.name) return;
-  await begin('A folder’s new name isn’t undone from here. Rename it again instead.');
+  await begin();
   await api.renameFolder(S.org, f, name);
+  noUndo('A folder’s new name isn’t undone from here. Rename it again instead.');
   await readArtifacts(); // the names of the folders inside it change too
   renderAll();
 }
@@ -116,8 +120,9 @@ export async function deleteFolder(f) {
     danger: true,
   });
   if (!ok) return;
-  await begin('A deleted folder can’t be brought back.');
+  await begin();
   await api.removeFolder(S.org, f);
+  noUndo('A deleted folder can’t be brought back.');
   await readArtifacts();
   renderAll();
   if (S.folders?.some(x => x.id === f.id)) throw new Error(`“${f.path}” still shows in claude.ai's list of folders.`);

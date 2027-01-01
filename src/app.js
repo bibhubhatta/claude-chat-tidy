@@ -16,7 +16,7 @@ import {
 } from './menu.js';
 import { finishPass, onPassClick, onPassInput, onPassKey, onPassRow, passable, startPass } from './pass.js';
 import { closePicker, onPickerClick, onPickerInput, onPickerKey, openPicker } from './picker.js';
-import { closePreview, openPreview, refocus } from './preview.js';
+import { closePreview, onListFocus, openPreview, refocus, rowOf } from './preview.js';
 
 export function buildApp(root) {
   const app = document.createElement('div');
@@ -148,6 +148,7 @@ export function buildApp(root) {
     openView(nav.dataset.view);
   });
   refs.list.addEventListener('click', onListClick);
+  refs.list.addEventListener('focusin', onListFocus);
   for (const type of ['pointermove', 'pointerdown', 'wheel']) refs.list.addEventListener(type, touchList, { passive: true });
   refs.list.addEventListener('dragstart', onDragStart);
   refs.list.addEventListener('dragend', endDrag);
@@ -247,7 +248,7 @@ function onKey(e) {
 // Moves the keyboard to the row above or below. An open preview follows once it rests.
 function step(row, by) {
   const rows = [...ui.list.querySelectorAll('.row')];
-  const from = rows.indexOf(row || rows.find(r => r.dataset.id === S.previewId));
+  const from = rows.indexOf(row || rowOf(S.previewId));
   const next = rows[Math.max(0, Math.min(rows.length - 1, from + by))];
   if (!next) return;
   next.focus();

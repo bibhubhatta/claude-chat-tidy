@@ -117,7 +117,23 @@ export function refocus() {
 
 // Gives the keyboard to a row of the list, or to the organizer when the row isn't there.
 export function focusRow(id) {
-  const row = id && ui.list.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+  const row = rowOf(id);
   if (row) row.focus({ preventScroll: true });
   else refocus();
+}
+
+// The row of an item. In a list by project an artifact can have several, and
+// then it's the one in the group that last had the keyboard.
+export function rowOf(id) {
+  const rows = [...ui.list.querySelectorAll('.row')].filter(r => r.dataset.id === id);
+  return rows.find(r => groupOf(r) === lastGroup) || rows[0];
+}
+
+export function onListFocus(e) {
+  lastGroup = groupOf(e.target);
+}
+let lastGroup;
+
+export function groupOf(el) {
+  return el.closest('.group')?.dataset.group;
 }

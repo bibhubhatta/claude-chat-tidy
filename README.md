@@ -51,6 +51,8 @@ Moving, pinning, renaming, marking, resolving, archiving and deleting run in a l
 
 There's no undo for archiving, deleting, importing, converting, duplicating, or making something new. Undoing a move into a new project leaves the new project there.
 
+You can close the organizer while changes are under way. The **Organize chats** button then shows how many are left, or that something went wrong. Keep the claude.ai page itself open until they're done: leaving it drops the ones that are still waiting, so the browser asks first.
+
 If something fails, the line says which ones and why. **Try again** repeats it for those, and **Select them** ticks them, to do something else with them. What a change is still on the way for can't be ticked, so **Select all** leaves it out.
 
 ### Find, group and select
@@ -126,7 +128,7 @@ The **Artifacts** tab lists your artifacts and the ones others shared with you, 
 - A run stops at once if claude.ai answers that you're signed out (401/403), and after 3 failures in a row.
 - Sections and pinned threads are part of the settings claude.ai syncs for its sidebar, so the organizer changes only those parts and leaves the rest as it was. If the settings changed since it read them, for example in another tab, claude.ai refuses the change and the organizer makes it again on the new ones. If saving fails, nothing moves. A claude.ai page that's already open may need a reload to show the change.
 - After a move, archive or delete, once nothing has changed for a moment, the organizer reads the chat list again. It reports any chat that didn't end up where it was sent, and any archived or deleted chat that's still listed.
-- **Undo** moves back only what's still where the change put it. It leaves alone, and says so, what was moved since or came from a place that's gone.
+- **Undo** takes back only what's still as the change left it. It leaves alone, and says so, what was moved or renamed since, and what came from a place that's archived or gone. An undo that fails stays the next one in line, so pressing it again never reaches past it to an older change.
 - Going through chats one by one never archives or deletes anything. What you mark is only ticked at the end.
 - With **backup first** on, a chat whose backup fails is not deleted.
 - Moving chats into a shared project needs an extra confirmation, because people in that project may be able to see them. Every other move happens at once.

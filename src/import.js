@@ -8,6 +8,7 @@ import { api } from './api.js';
 import { begin } from './actions.js';
 import { showDialog, titleList } from './dialogs.js';
 import { buildZip, download } from './export.js';
+import { noUndo } from './line.js';
 import { renderAll } from './list.js';
 import { loadChats, readChannels } from './load.js';
 import { fetchConversations, runSteps, summaryHtml } from './run.js';
@@ -77,7 +78,7 @@ export async function importChats(chats, channelId) {
     },
   });
   if (!choice) return;
-  await begin('An import can’t be undone.');
+  await begin();
   const { target } = choice;
   let todo = ready;
   const notes = [];
@@ -100,6 +101,7 @@ export async function importChats(chats, channelId) {
     gap: WRITE_GAP_MS,
     work: c => api.importChat(S.org, target.id, c.uuid, daysOf.get(c.uuid)),
   });
+  if (run.ok.length) noUndo('An import can’t be undone.');
   run.ui.note('Checking the result with claude.ai…');
   await loadChats();
   S.threadCounts.delete(target.id);

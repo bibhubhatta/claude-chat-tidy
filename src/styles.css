@@ -7,7 +7,8 @@
   background: #fff; color: #333; opacity: .55; cursor: pointer; box-shadow: 0 1px 4px rgba(0,0,0,.12);
 }
 :host([data-theme=dark]) .launch { background: #2b2926; color: #e8e4de; border-color: rgba(255,255,255,.15); }
-.launch:hover, .launch:focus-visible { opacity: 1; }
+.launch:hover, .launch:focus-visible, .launch:has(span:not(:empty)) { opacity: 1; }
+.launch span:not(:empty)::before { content: "·"; margin-right: 6px; }
 
 /* Colours. Each strong one has a single job: orange is what you picked and
    where it will land, red removes something for good, amber is to be read

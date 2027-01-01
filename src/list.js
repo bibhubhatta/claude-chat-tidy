@@ -10,8 +10,9 @@ import {
   selectable, threadStatus, title, typeView, unhidden, unreadChannels, viewChannel, viewFolder, viewKind, viewProject,
   viewsArtifacts,
 } from './lookup.js';
-import { onTheWay, renderLine } from './line.js';
+import { holdLine, onTheWay } from './line.js';
 import { passable, renderPass } from './pass.js';
+import { groupOf } from './preview.js';
 
 // The buttons for each kind of item the list shows. What a narrow window leaves out is under More.
 const TOOLBAR = {
@@ -183,19 +184,23 @@ export function renderList() {
 }
 
 // What puts the keyboard back where it is in the list once that's drawn
-// again: on the same row or heading, or on the row that took its place.
+// again: on the same row or heading, or on the row that took its place. An
+// item that's in several groups has a row in each.
 function heldFocus() {
   const el = ui.list.contains(focused()) && focused();
   const row = el && el.closest('.row');
-  const group = el && !row && el.closest('.group')?.dataset.group;
+  const group = el && groupOf(el);
   if (!row && !group) return () => {};
-  const ids = [...ui.list.querySelectorAll('.row')].map(r => r.dataset.id);
-  const at = row && ids.indexOf(row.dataset.id);
+  const rows = () => [...ui.list.querySelectorAll('.row')];
+  const key = r => JSON.stringify([groupOf(r), r.dataset.id]);
+  const keys = rows().map(key);
+  const at = row && rows().indexOf(row);
   const control = el === row || !row ? '' : el.matches('[data-pick]') ? '[data-pick]' : el.matches('.open') ? '.open' : `[data-act=${el.dataset.act}]`;
   return () => {
-    const there = new Set(S.visible);
-    const id = row && [...ids.slice(at), ...ids.slice(0, at).reverse()].find(x => there.has(x)); // the same one, or the nearest that's left
-    const now = group ? ui.list.querySelector(`${groupSelector(group)} .ghead button`) : id && ui.list.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+    const there = new Map(rows().map(r => [key(r), r]));
+    const nearest = () => there.get([...keys.slice(at), ...keys.slice(0, at).reverse()].find(k => there.has(k)));
+    const now = row ? there.get(keys[at]) || rows().find(r => r.dataset.id === row.dataset.id) || nearest()
+      : ui.list.querySelector(`${groupSelector(group)} .ghead button`);
     (control && now?.querySelector(control) || now || ui.app).focus({ preventScroll: true });
   };
 }
@@ -404,6 +409,7 @@ export function renderSelection() {
   ui.all.disabled = S.held || !shown.length;
   ui.onebyone.disabled = S.held;
   ui.reload.disabled = ui.org.disabled = S.held || S.busy;
+  holdLine();
 }
 
 // The headings of the list's columns, each with the class that folds it away.

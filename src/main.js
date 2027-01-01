@@ -21,7 +21,8 @@ function main() {
   const launch = document.createElement('button');
   launch.className = 'launch';
   launch.type = 'button';
-  launch.textContent = 'Organize chats';
+  const left = document.createElement('span'); // what line.js says of changes on their way
+  launch.append('Organize chats', left);
   launch.title = 'Open Claude Chat Tidy (Alt+Shift+O)';
   launch.addEventListener('click', open);
   root.appendChild(launch);
@@ -30,7 +31,7 @@ function main() {
     attach();
     host.dataset.theme = isDark() ? 'dark' : 'light';
     if (!ui.app) {
-      Object.assign(ui, buildApp(root));
+      Object.assign(ui, buildApp(root), { left });
       start();
     }
     ui.app.hidden = false;
@@ -47,6 +48,8 @@ function main() {
   }
   S.close = close;
 
+  // Changes that wait for their turn are gone with the page.
+  window.addEventListener('beforeunload', e => { if (S.busy || S.onWait) e.preventDefault(); });
   if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Organize chats', open);
   document.addEventListener('keydown', e => {
     if (e.altKey && e.shiftKey && e.code === 'KeyO') {

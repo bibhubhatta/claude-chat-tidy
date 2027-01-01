@@ -22,6 +22,7 @@ import { refocus, refreshPreview } from './preview.js';
 //   kind    what it changes about them: a later job of the kind can solve this one's problem
 //   keep    whether they stay selected
 //   of      the job it tries again, if it does that
+//   undoes  the change it undoes, if it does that
 //   left    once it's over, the items it or the last try didn't change
 //   run     does it, with the progress it's given, and answers a result
 // }
@@ -34,6 +35,16 @@ import { refocus, refreshPreview } from './preview.js';
 //   problem  { text, html, again }: what went wrong, more about it, and a function that makes the job to try again
 //   undo     { job }, a function that makes the job to put it back, or { cant }, why there's none
 //   more     the words on the button that undoes the change before it, when it has no undo of its own
+// }
+//
+// S.undo has the changes that can be undone, the last one last. Each is there
+// from the moment it's asked for, so that Undo never reaches past it to an
+// older one:
+// {
+//   of, items  the job it came from, or the one that job tried again, and what that changes
+//   job, cant  as in the result's undo, once the change is made
+//   ticked     what to select again
+//   taken      whether an undo of it is on the way
 // }
 const queue = [];
 let running = null;
@@ -48,6 +59,7 @@ const unchecked = new Map();
 export function later(job, asked = job.items) {
   const picks = asked.length ? picksOf(asked) : null;
   job.ticked = job.keep ? [] : asked.filter(c => picks.delete(c.uuid));
+  if (job.items.length && !job.undoes) S.undo.push(job.change = { of: job.of || job, items: job.items });
   S.before = null;
   queue.push(job);
   if (!S.busy) idle = work();
@@ -64,38 +76,58 @@ export function onTheWay() {
   return new Map([running, ...queue].filter(Boolean).flatMap(job => job.items.map(c => [c.uuid, job.to])));
 }
 
-// Undoes the last change, or else the one a job made. That's looked up when its
-// turn comes, so a change that's still running is the one that gets undone.
+// Undoes the last change, or else the one a job made. One that's still on its
+// way is undone once it's made.
 export function undoLast(job = null) {
-  if (!job && !S.undo.length && !S.busy) return;
+  const change = S.undo.findLast(u => !u.taken && (!job || u.of === job));
+  if (change) return undo(change);
+  if (!job) return;
+  S.problems = S.problems.filter(p => p.of !== job);
+  renderLine();
+}
+
+function undo(change) {
+  assert(S.undo.includes(change) && !change.taken, 'a change is undone once');
+  change.taken = true;
+  S.problems = S.problems.filter(p => p.undoes !== change);
   later({
     doing: 'Undoing the last change',
-    items: job ? job.items : [], // otherwise it isn't known yet
+    items: change.items,
+    kind: change.of?.kind,
     to: 'Undoing…',
+    undoes: change,
     run: async progress => {
-      const i = job ? S.undo.findIndex(u => u.of === job) : S.undo.length - 1;
-      const last = i < 0 ? null : S.undo.splice(i, 1)[0];
       const more = 'Undo one more';
-      if (job) S.problems = S.problems.filter(p => p.of !== job);
-      if (!last || last.cant) return { text: last?.cant || 'There’s nothing to undo.', quiet: true, more };
-      let result;
-      try {
-        result = await last.job().run(progress);
-      } catch (e) {
-        S.undo.splice(i, 0, last); // it can be undone yet
-        throw e;
-      }
-      for (const c of last.of.items) S.passed.delete(c.uuid); // going through them one by one shows them again
-      return { ...result, undo: null, more, left: [], ticks: last.ticked };
+      if (change.of) S.problems = S.problems.filter(p => p.of !== change.of); // what it didn't change isn't wanted now either
+      if (!change.job) return { text: change.cant || 'Nothing was changed, so there’s nothing to undo.', quiet: true, more };
+      const result = await change.job().run(progress);
+      const { left = [], quiet } = result;
+      for (const c of change.items) S.passed.delete(c.uuid); // going through them one by one shows them again
+      return { ...result, undo: null, more: left.length ? 'Undo the rest' : more, ticks: quiet ? [] : change.ticked.filter(c => !left.some(x => x.uuid === c.uuid)) };
     },
   }, []);
 }
 
+// Notes that the last change is one Undo can't take back, and why.
+export function noUndo(why) {
+  S.undo.push({ items: [], cant: why });
+  S.result = null; // that's of the change before it
+  renderLine();
+}
+
+function forget(change) {
+  S.undo = S.undo.filter(u => u !== change);
+}
+
 // Has claude.ai's next list of chats checked for a change it accepted.
 // `holds` tells whether a chat as listed has it, and `wrong` words what's
-// wrong with the ones that don't.
-export function expect(kind, chats, holds, wrong) {
-  for (const c of chats) unchecked.set(`${kind}:${c.uuid}`, { kind, c, holds, wrong });
+// wrong with the ones that don't. A change that isn't `worth` reading the
+// list for only takes the place of an earlier one that is.
+export function expect(kind, chats, holds, wrong, worth = true) {
+  for (const c of chats) {
+    const key = `${kind}:${c.uuid}`;
+    if (worth || unchecked.has(key)) unchecked.set(key, { kind, c, holds, wrong });
+  }
 }
 
 // Compares a fresh list of chats with the changes made since the last one.
@@ -164,11 +196,11 @@ export function resetLine() {
 
 export function onLineClick(e) {
   const btn = e.target.closest('[data-act]');
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const i = Number(btn.closest('[data-i]')?.dataset.i);
   const problem = S.problems[i];
   switch (btn.dataset.act) {
-    case 'undo': undoLast(); break;
+    case 'undo': undo(S.result.change); break;
     case 'stop': running?.progress.stop(); return refocus(); // it's disabled now
     case 'hide-result': S.result = null; break;
     case 'why': return void guard(() => tell(problem.text, problem.html));
@@ -178,10 +210,14 @@ export function onLineClick(e) {
       tick(problem.items);
       renderSelection();
       break;
-    case 'hide-problem': S.problems.splice(i, 1); break;
+    case 'hide-problem':
+      S.problems.splice(i, 1);
+      if (problem.undoes) forget(problem.undoes); // or Undo would try this one again, and never the ones before it
+      break;
     case 'again':
       S.problems.splice(i, 1);
-      if (problem.again) later({ ...problem.again(), of: problem.of });
+      if (problem.undoes) undo(problem.undoes);
+      else if (problem.again) later({ ...problem.again(), of: problem.of });
       else problem.retry();
       break;
     default: assert(false, `unknown action ${btn.dataset.act}`);
@@ -201,8 +237,7 @@ async function work() {
     try {
       result = await job.run(job.progress);
     } catch (e) {
-      const again = job.items.length ? () => ({ ...job }) : null;
-      result = { left: job.items, problem: { text: `${job.doing} didn’t work. ${e.message}`, again } };
+      result = { left: job.items, problem: { text: `${job.doing} didn’t work. ${e.message}`, again: () => ({ ...job }) } };
     }
     while (S.drag) await sleep(100); // showing it can move rows
     running = null;
@@ -217,11 +252,17 @@ async function work() {
 function settle(job, { text = '', quiet = false, left = [], stopped = false, ticks = [], problem = null, undo = null, more = '' }) {
   const out = new Set(left.map(c => c.uuid));
   const of = job.of || job;
+  const { change, undoes } = job;
   of.left = left;
-  if (undo) S.undo.push({ ...undo, of, ticked: job.ticked.filter(c => !out.has(c.uuid)) });
-  S.result = text ? { text, quiet, undo: undo?.job ? 'Undo' : S.undo.length ? more : '' } : null;
+  if (undo) Object.assign(change, undo, { ticked: job.ticked.filter(c => !out.has(c.uuid)) });
+  else if (change) forget(change); // it changed nothing
+  if (undoes) {
+    undoes.taken = false;
+    if (!left.length) forget(undoes);
+  }
+  S.result = text ? { text, quiet, undo: undo?.job ? 'Undo' : more, change: undo?.job ? change : S.undo.findLast(u => !u.taken) } : null;
   dropSolved(job, out);
-  if (problem) S.problems.push({ ...problem, of, kind: job.kind, items: left.length ? left : null });
+  if (problem) S.problems.push({ ...problem, of, undoes, kind: job.kind, items: left.length ? left : null });
   // Only after the person pressed Stop or Undo, and not once they've started on
   // another selection: it could go along with that unnoticed.
   const again = stopped ? job.ticked.filter(c => out.has(c.uuid)) : ticks;
@@ -287,10 +328,19 @@ export function renderLine() {
   const status = running ? `<div class="lrow"><i class="lbar"></i><span class="cut"><b>${esc(running.doing)}</b> <span class="lnum muted"></span> <span class="lnote muted"></span></span>`
       + `<span class="grow"></span><span class="muted cut">${esc(next)}</span><button type="button" class="soft" data-act="stop" hidden>Stop</button></div>`
     : S.result ? `<div class="lrow">${S.result.quiet ? '' : icon('check', '', 'ok')}<span class="cut" title="${esc(S.result.text)}">${esc(S.result.text)}</span>`
-      + (S.result.undo ? `<button type="button" class="soft" data-act="undo">${S.result.undo} <kbd>${UNDO_KEYS}</kbd></button>` : '') + `<span class="grow"></span>${hide('hide-result', 'message')}</div>` : '';
+      + (S.result.undo && S.undo.includes(S.result.change) ? `<button type="button" class="soft" data-act="undo">${S.result.undo} <kbd>${UNDO_KEYS}</kbd></button>` : '') + `<span class="grow"></span>${hide('hide-result', 'message')}</div>` : '';
   ui.line.innerHTML = (problems.length ? `<div class="problems">${problems.join('')}</div>` : '') + status;
   const box = ui.line.querySelector('.problems');
   if (box) box.scrollTop = box.scrollHeight; // the newest
   ui.app.style.setProperty('--under', `${ui.line.offsetHeight}px`); // what a preview over the list leaves free
   running?.progress.draw();
+  holdLine();
+  // Once the organizer is closed, this is all there is to see of it.
+  const waiting = queue.length + (running ? 1 : 0);
+  ui.left.textContent = waiting ? `${plural(waiting, 'change')} to go` : S.problems.length ? plural(S.problems.length, 'problem') : '';
+}
+
+// Keeps changes from being started in the line while an action is on.
+export function holdLine() {
+  for (const btn of ui.line.querySelectorAll('[data-act=undo], [data-act=again]')) btn.disabled = S.held;
 }

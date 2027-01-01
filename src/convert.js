@@ -7,6 +7,7 @@ import { channelPath, convertible } from './lookup.js';
 import { api, fetchProjects } from './api.js';
 import { begin } from './actions.js';
 import { progressDialog, showDialog } from './dialogs.js';
+import { noUndo } from './line.js';
 import { renderAll } from './list.js';
 import { loadChannels, readChannels } from './load.js';
 import { runSteps, summaryHtml } from './run.js';
@@ -50,7 +51,7 @@ export async function convertProject(p) {
     confirmLabel: 'Convert project',
   });
   if (!ok) return;
-  await begin('A conversion isn’t undone from here. To undo it, restore the project from its page in claude.ai.');
+  await begin();
 
   const prog = progressDialog(`Converting “${p.name}”`, 1);
   prog.set(0, p.name);
@@ -58,6 +59,7 @@ export async function convertProject(p) {
   let outcome;
   try {
     outcome = await followConversion(p, prog);
+    if (!/_(FAILED|CANCELLED)$/.test(outcome.conv.state)) noUndo('A conversion isn’t undone from here. To undo it, restore the project from its page in claude.ai.');
   } catch (e) {
     outcome = { error: e.reason ? convertReason(e.reason) : e.message };
   } finally {

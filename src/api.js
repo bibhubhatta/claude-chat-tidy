@@ -191,15 +191,17 @@ export function readSidebar(entries) {
 // Changes one settings entry. `change` gets its state as claude.ai has it now
 // and returns the new one; everything it doesn't touch goes back as it was.
 // If the settings change between the read and the write, both happen again.
-// `blank` is the entry to start from when claude.ai has none.
+// `blank` is the entry to start from when claude.ai has none. Answers the
+// entries as they are then.
 export async function changeSettings(key, change, blank = null) {
   for (let tries = 1; ; tries++) {
     const { entries, checksum } = await fetchSettings(S.org);
     const entry = readEntry(entries, key) || blank;
     if (!entry) throw new Error(NO_SIDEBAR);
     try {
-      await api.saveSettings(S.org, { [key]: JSON.stringify({ ...entry, state: change(entry.state), updatedAt: Date.now() }) }, checksum);
-      return;
+      const changed = { [key]: JSON.stringify({ ...entry, state: change(entry.state), updatedAt: Date.now() }) };
+      await api.saveSettings(S.org, changed, checksum);
+      return { ...entries, ...changed };
     } catch (e) {
       if (![409, 412].includes(e.status) || tries === SETTINGS_TRIES) throw e;
     }

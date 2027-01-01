@@ -32,7 +32,7 @@ export function action(act) {
   }
 }
 
-let turn = null; // once the action has begun: { cant }, as begin() got it
+let begun = false; // whether the action has
 
 // Runs one action of the person's at a time and reports unexpected errors in
 // the banner. An action either hands its change to the line under the list,
@@ -55,9 +55,8 @@ export async function guard(fn) {
     if (!(e instanceof Cancelled)) showBanner(e.message);
   } finally {
     S.held = false;
-    if (turn?.cant) S.undo.push({ cant: turn.cant });
-    if (turn) checkSoon();
-    turn = null;
+    if (begun) checkSoon();
+    begun = false;
     renderSelection();
     // Disabling the clicked control meanwhile (Reload, the account list) drops focus out of the organizer.
     if (ui.modal.hidden && !ui.app.getRootNode().activeElement) refocus();
@@ -65,12 +64,12 @@ export async function guard(fn) {
 }
 
 // Waits until no change is running in the line, and keeps new ones from
-// starting until the action is over. An action that only reads at first calls
-// it again before its change, with `cant`, what Undo says about that.
-export async function begin(cant = '') {
+// starting until the action is over. What it read and asked before this can
+// be out of date by then.
+export async function begin() {
   assert(S.held, 'only an action can begin');
   if (S.busy) await waitForLine();
-  turn = { cant };
+  begun = true;
   S.changes++;
   renderSelection();
 }

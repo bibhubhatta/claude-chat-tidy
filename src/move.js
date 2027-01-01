@@ -6,30 +6,33 @@ import { assert, chunk, plural, sleep } from './util.js';
 import { current, isPinned, nounFor, openFolders, sectionById, sectionOf, title } from './lookup.js';
 import { api, changeSettings, fileInState } from './api.js';
 import { expect } from './line.js';
-import { loadSidebar, readArtifacts } from './load.js';
+import { loadSidebar, readAgain } from './load.js';
 import { report, runSteps } from './run.js';
 
 // The three ways to file something. `at` tells where an item is now, as an id
-// or null for nowhere, `open` whether items can go to a place, `out` words
-// leaving one, and `put` sends changes to claude.ai and answers the run and
+// or null for nowhere, `open` whether items can go to a place, `shut` says why
+// not to one they were in, `out` words leaving one, and `put` sends changes to claude.ai and answers the run and
 // what failed. In claude.ai's sidebar a chat is in a section, pinned, or
 // neither, so there "pinned" is a place too.
 export const WAYS = {
   project: {
     at: c => c.project_uuid || null,
     open: id => S.projects.some(p => p.uuid === id && !p.archived),
+    shut: n => `${n === 1 ? 'its old project is' : 'their old projects are'} archived or gone`,
     out: n => `taken out of ${n === 1 ? 'its project' : 'their projects'}`,
     put: putInProjects,
   },
   sidebar: {
     at: c => sectionOf(c)?.id || (isPinned(c) ? 'pinned' : null),
     open: id => id === 'pinned' || !!sectionById(id),
+    shut: n => `${n === 1 ? 'its old section is' : 'their old sections are'} gone`,
     out: n => `taken out of ${n === 1 ? 'its section' : 'their sections'}`,
     put: putInSidebar,
   },
   folder: {
     at: a => a.folder || null,
     open: id => openFolders().some(f => f.id === id),
+    shut: n => `${n === 1 ? 'its old folder is' : 'their old folders are'} shared or gone`,
     out: n => `taken out of ${n === 1 ? 'its folder' : 'their folders'}`,
     put: putInFolders,
   },
@@ -59,24 +62,33 @@ export function fileJob(way, changes, { name = '', make = null, doing = '', did 
       if (!todo.length) return { text: note || `${items.length === 1 ? 'It isn’t' : 'They aren’t'} in claude.ai’s list any more.`, quiet: true };
       const before = new Map(todo.map(x => [x.c.uuid, at(x.c)]));
       const { run, done, failures } = await put(todo, progress, name);
+      const filed = done.map(x => ({ ...x, from: before.get(x.c.uuid) }));
       return report({
         items: todo.map(x => x.c), done: done.map(x => x.c), failures, run, did: words, note,
         again: left => {
           const to = new Map(todo.map(x => [x.c.uuid, x.to]));
           return fileJob(way, left.map(c => ({ c, to: to.get(c.uuid) })), { name, doing, did });
         },
-        undo: { job: () => putBack(way, done.map(x => ({ ...x, from: before.get(x.c.uuid) })), make && `The new ${way === 'sidebar' ? 'section' : way} “${name}” stays.`) },
+        undo: filed.some(x => canReturn(way, x)) ? { job: () => putBack(way, filed, make && `The new ${way === 'sidebar' ? 'section' : way} “${name}” stays.`) }
+          : { cant: `There’s no way back from here: ${WAYS[way].shut(filed.length)}.` },
       });
     },
   };
 }
 
+function canReturn(way, { from }) {
+  return from === null || WAYS[way].open(from);
+}
+
 // The job that undoes filing, for the items that are still where they were put.
 function putBack(way, filed, kept) {
-  const { at, open } = WAYS[way];
-  const back = filed.filter(({ c, to, from }) => current(c) && at(current(c)) === to && (from === null || open(from)));
-  const left = filed.length - back.length;
-  const note = left ? `${plural(left, nounFor([filed[0].c]))} moved since, or ${left === 1 ? 'its' : 'their'} old place is gone, so ${left === 1 ? 'it was' : 'they were'} left alone.` : '';
+  const { at, shut } = WAYS[way];
+  const still = filed.filter(({ c, to }) => current(c) && at(current(c)) === to);
+  const back = still.filter(x => canReturn(way, x));
+  const alone = (n, why) => (n ? `${plural(n, nounFor([filed[0].c]))} ${n === 1 ? 'was' : 'were'} left alone, because ${why}.` : '');
+  const moved = filed.length - still.length;
+  const stuck = still.length - back.length;
+  const note = [alone(moved, `${moved === 1 ? 'it has' : 'they have'} moved since`), alone(stuck, shut(stuck))].filter(Boolean).join(' ');
   if (!back.length) return { run: async () => ({ text: `Nothing was moved back. ${note}`, quiet: true }) };
   const job = fileJob(way, back.map(({ c, from }) => ({ c, to: from })), { doing: 'Moving back', did: () => 'moved back' });
   return { ...job, run: async progress => {
@@ -149,21 +161,20 @@ async function putInSidebar(changes, progress, name) {
   const filed = sent.filter(x => sectionOf(x.c) || (x.to !== null && x.to !== 'pinned'));
   if (filed.length) {
     const section = id => (id === null || id === 'pinned' ? null : sectionById(id) || { id, name });
+    let saved;
     try {
-      await changeSettings(SIDEBAR_ENTRY, state => [...new Set(filed.map(x => x.to))].reduce((s, to) => {
+      saved = await changeSettings(SIDEBAR_ENTRY, state => [...new Set(filed.map(x => x.to))].reduce((s, to) => {
         const chats = filed.filter(x => x.to === to).map(x => x.c);
         return fileInState(s, chats, section(to), starred.map(x => x.c).filter(c => chats.includes(c)));
       }, state));
     } catch (e) {
-      // The chats didn't move, so their stars go back to what they were.
-      for (const { c, was } of starred) await api.star(S.org, c.uuid, was).catch(() => {});
-      throw e;
+      throw new Error([e.message, ...await restoreStars(starred)].join(' '));
     }
-    await loadSidebar();
+    await loadSidebar(saved);
   }
   for (const { c, to } of sent) {
     c.is_starred = to !== null;
-    if (changes.length > 1) expect('sidebar', [c], now => !now || !!now.is_starred === (to !== null), 'still show as before in claude.ai’s list');
+    expect('sidebar', [c], now => !now || !!now.is_starred === (to !== null), 'still show as before in claude.ai’s list', changes.length > 1);
   }
   const done = sent.filter(x => WAYS.sidebar.at(x.c) === x.to);
   return {
@@ -176,6 +187,20 @@ async function putInSidebar(changes, progress, name) {
   };
 }
 
+// The chats didn't move after all, so their stars go back to what they were.
+// Answers what there is to say about the ones that don't.
+async function restoreStars(starred) {
+  const stuck = [];
+  for (const { c, was } of starred) {
+    await api.star(S.org, c.uuid, was).catch(() => {
+      c.is_starred = !was;
+      stuck.push(c);
+    });
+  }
+  return [true, false].map(on => [on, stuck.filter(c => c.is_starred === on).length]).filter(([, n]) => n)
+    .map(([on, n]) => `${plural(n, 'chat')} ended up ${on ? 'pinned' : 'unpinned'}, and that couldn’t be put back.`);
+}
+
 async function putInFolders(changes, progress) {
   const run = await runSteps({
     ui: progress,
@@ -186,8 +211,8 @@ async function putInFolders(changes, progress) {
   });
   const sent = run.ok.map(r => r.step);
   for (const { c, to } of sent) c.folder = to;
-  if (changes.length > 1) await readArtifacts();
-  const done = sent.filter(x => !current(x.c) || WAYS.folder.at(current(x.c)) === x.to);
+  const fresh = changes.length > 1 && sent.length ? await readAgain(changes.map(x => x.c)) : null;
+  const done = fresh ? sent.filter(x => !fresh.has(x.c.uuid) || WAYS.folder.at(fresh.get(x.c.uuid)) === x.to) : sent;
   return {
     run,
     done,

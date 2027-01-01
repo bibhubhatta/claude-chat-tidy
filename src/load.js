@@ -12,7 +12,7 @@ import {
   fetchProjects, fetchSettings, fetchThreads, readSidebar, request,
 } from './api.js';
 import { begin, guard } from './actions.js';
-import { checkChanges, renderLine } from './line.js';
+import { addProblem, checkChanges, renderLine } from './line.js';
 import { hideBanner, projectsText, renderAll, renderList, renderSide, setStatus } from './list.js';
 import { closePreview, factsHtml } from './preview.js';
 
@@ -60,6 +60,7 @@ async function loadAll() {
   S.fileArtifacts.clear();
   S.channelsRead = false;
   S.people.clear();
+  S.problems = S.problems.filter(p => !p.unread);
   renderAll();
   try {
     setStatus('Loading projects…');
@@ -109,14 +110,15 @@ export async function loadChannels() {
 }
 
 // claude.ai's sidebar settings: sections and pinned threads. As with Cowork projects, a failure
-// shows in the sidebar and leaves the rest working.
-export async function loadSidebar() {
+// shows in the sidebar and leaves the rest working. After a change, `saved` has them as claude.ai
+// took them, which is good enough when they can't be read.
+export async function loadSidebar(saved = null) {
   try {
     S.sidebar = readSidebar((await fetchSettings(S.org)).entries);
     S.sidebarError = '';
   } catch (e) {
-    S.sidebar = readSidebar({});
-    S.sidebarError = e.message;
+    S.sidebar = readSidebar(saved || {});
+    S.sidebarError = saved ? '' : e.message;
   }
 }
 
@@ -146,6 +148,38 @@ export async function readArtifacts(withShared = false) {
   S.pickedArtifacts = new Set([...S.pickedArtifacts].filter(id => ids.has(id)));
   leaveGoneView();
   if (S.previewId && !itemById(S.previewId)) closePreview();
+}
+
+// Reads the list these threads or artifacts are in again, after a change to
+// them that claude.ai accepted. Answers what's in it, by id. When it can't be
+// read, the line says so, the answer is null, and the list shows the change
+// as it was made here.
+export async function readAgain(items) {
+  const channel = items[0].thread ? items[0].channel : null;
+  const list = channel || 'artifacts';
+  const forgetOld = () => { S.problems = S.problems.filter(p => p.unread !== list); };
+  try {
+    const fresh = channel ? await rereadThreads(channel) : await readArtifacts().then(() => S.artifacts);
+    forgetOld();
+    return new Map(fresh.map(c => [c.uuid, c]));
+  } catch (e) {
+    forgetOld();
+    const what = channel ? 'threads' : 'artifacts';
+    addProblem({
+      text: `The change is made, but the ${what} couldn’t be read again to check it. ${e.message}`,
+      again: () => ({ doing: `Reading the ${what} again`, items: [], run: async () => { await readAgain(items); return {}; } }),
+      unread: list,
+    });
+    return null;
+  }
+}
+
+// By now another Cowork project can be open. Its threads stay where they are then.
+async function rereadThreads(channel) {
+  const threads = await fetchThreads(S.org, channel);
+  if (S.threadsOf === channel) showThreads(channel, threads);
+  else noteThreads(channel, threads);
+  return threads;
 }
 
 async function readShared() {

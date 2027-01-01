@@ -51,8 +51,8 @@ export const S = {
   before: null,         // the selection as it was before a whole list or group was ticked, or null
   visible: [],          // uuids in display order; one listed under several projects repeats
   groups: [],           // the groups of the list, or [] when it isn't grouped
-  undo: [],             // how to undo each change, the last one last, as line.js describes them
-  result: null,         // what the line says of the last change: { text, quiet, undo }, with the words on its Undo button
+  undo: [],             // the changes that can be undone, the last one last, as line.js describes them
+  result: null,         // what the line says of the last change: { text, quiet, undo, change }, with the words on its Undo button and what that undoes
   problems: [],         // what the line says went wrong, until it's dismissed
   total: 0,             // how many items the open sidebar entry has
   filtered: false,      // whether the search or the filter leaves some of them out

@@ -204,6 +204,7 @@ const ACTS = {
 };
 
 export function onPassClick(e) {
+  if (S.held) return; // everything is being read again
   const op = e.target.closest('.op[data-n]');
   const act = e.target.closest('[data-act]')?.dataset.act;
   if (e.detail > 1 && !['prev', 'leave', 'undo-step'].includes(act)) return; // the second half of a double click
@@ -216,6 +217,7 @@ export function onPassRow(id) {
 }
 
 export function onPassKey(e) {
+  if (S.held) return;
   const p = S.pass;
   const act = run => { e.preventDefault(); run(); };
   const ctrl = e.ctrlKey || e.metaKey;

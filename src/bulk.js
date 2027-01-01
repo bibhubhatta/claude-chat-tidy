@@ -3,14 +3,14 @@
 import { PINS_ENTRY, WRITE_GAP_MS } from './constants.js';
 import { S } from './state.js';
 import { assert, fileStamp, isGone, plural } from './util.js';
-import { allPinned, allUnread, current, isPinned, isResolved, nounFor, resolvable, threadPin, title } from './lookup.js';
-import { api, changeSettings, fetchThreads } from './api.js';
+import { allPinned, allUnread, current, isPinned, isResolved, nounFor, picksOf, resolvable, threadPin, title } from './lookup.js';
+import { api, changeSettings } from './api.js';
 import { begin } from './actions.js';
 import { deleteArtifacts, pinArtifacts } from './artifacts.js';
 import { askName, forGood, leavingHtml, onlyShown, onScreen, showDialog } from './dialogs.js';
 import { buildZip, download } from './export.js';
 import { addProblem, expect, later, whyHtml } from './line.js';
-import { loadSidebar, readArtifacts, showThreads } from './load.js';
+import { loadSidebar, readAgain } from './load.js';
 import { fileJob } from './move.js';
 import { fetchConversations, report, runSteps, summaryHtml } from './run.js';
 
@@ -28,7 +28,8 @@ function renameJob(c, name) {
     work: x => (x.thread ? api.renameThread(S.org, x, name) : x.artifact ? api.renameArtifact(S.org, x.uuid, name) : api.rename(S.org, x.uuid, name)),
     holds: x => x.name === name,
     apply: x => { x.name = name; },
-    undo: old ? ([x]) => renameJob(x, old) : null,
+    undo: old ? ([x]) => ((current(x) || x).name === name ? renameJob(x, old)
+      : { run: async () => ({ text: 'It has another title by now, so it was left alone.', quiet: true }) }) : null,
     keep: true,
     cant: 'It had no title before, so there’s nothing to change it back to.',
   });
@@ -83,13 +84,13 @@ function pinThreadsJob(threads, pin) {
     kind: 'Pinning',
     to: pin ? 'Pinning…' : 'Unpinning…',
     run: async () => {
-      await changeSettings(PINS_ENTRY, state => {
+      const saved = await changeSettings(PINS_ENTRY, state => {
         const ids = new Set(state.starredIds);
         for (const t of threads) pin ? ids.add(threadPin(t)) : ids.delete(threadPin(t));
         return { ...state, starredIds: [...ids] };
       }, { state: { starredIds: [] }, version: 0 });
-      await loadSidebar();
-      if (S.sidebarError || threads.some(t => isPinned(t) !== pin)) throw new Error("claude.ai's sidebar doesn't show the change. Reload the organizer to see where things stand.");
+      await loadSidebar(saved);
+      if (threads.some(t => isPinned(t) !== pin)) throw new Error("claude.ai's sidebar doesn't show the change. Reload the organizer to see where things stand.");
       return { text: `${plural(threads.length, 'thread')} ${pin ? 'pinned' : 'unpinned'}.`, undo: { job: () => pinThreadsJob(threads, !pin) } };
     },
   };
@@ -128,12 +129,15 @@ function resolveJob(threads, resolved) {
     did: () => (resolved ? 'resolved' : 'reopened'),
     work: t => api.resolveThread(S.org, t, resolved),
     holds: t => isResolved(t) === resolved,
+    apply: t => { t.status = resolved ? 'resolved' : 'idle'; },
+    check: true, // claude.ai can have put it in another state
     undo: done => resolveJob(done, !resolved),
   });
 }
 
 // The organizer doesn't list archived chats, so the dialog says where to find them.
 export async function archiveChats(chats) {
+  const shown = onScreen(chats); // as the dialog says it, whatever moves meanwhile
   const part = onlyShown('Archive', chats);
   const chosen = await showDialog({
     title: `Archive ${plural(chats.length, 'chat')}?`,
@@ -141,7 +145,7 @@ export async function archiveChats(chats) {
       + `<p class="muted">${chats.length === 1 ? 'It leaves' : 'They leave'} your chat list and ${chats.length === 1 ? 'isn’t' : 'aren’t'} deleted. To bring one back, open <b>Your library</b> in claude.ai and change <b>Active</b> to <b>Archived</b>.</p>`,
     confirmLabel: `Archive ${part ? 'all ' : ''}${plural(chats.length, 'chat')}`,
     alt: part,
-    wire: () => byAlt => (byAlt ? onScreen(chats) : chats),
+    wire: () => byAlt => (byAlt ? shown : chats),
   });
   if (!chosen) return;
   later(changeJob(chosen, {
@@ -149,25 +153,26 @@ export async function archiveChats(chats) {
     did: () => 'archived',
     work: c => api.archive(S.org, c.uuid),
     gone: true,
-    apply: dropChat,
     cant: 'Archiving isn’t undone from here. In claude.ai, open Your library and change Active to Archived.',
   }));
 }
 
-// A chat that's gone from claude.ai's list leaves the organizer's too.
-function dropChat(c) {
-  S.chats = S.chats.filter(x => x !== c);
-  S.selected.delete(c.uuid);
+// What's gone from claude.ai's list leaves the organizer's too.
+function drop(c) {
+  const list = { chat: 'chats', thread: 'threads', artifact: 'artifacts' }[nounFor([c])];
+  S[list] = S[list].filter(x => x.uuid !== c.uuid);
+  picksOf([c]).delete(c.uuid);
+  if (c.thread && S.threadCounts.has(c.channel)) S.threadCounts.set(c.channel, S.threadCounts.get(c.channel) - 1);
 }
 
 // The job that makes one call per item. `holds` tells whether an item has the
 // change, or `gone` says that items with it leave the list. `apply` makes the
-// change to a loaded item. That's how chats change here, and claude.ai's next
-// list of them has to agree. Threads and artifacts are read again at once,
-// unless it's a single one that `apply` can change. `undo` makes the job that
-// puts back the items it gets, and `cant` says why there's none. With `keep`
-// the items stay selected.
-export function changeJob(items, { doing, did, work, gone = false, holds = () => !gone, apply, undo = null, cant = '', note = '', keep = false }) {
+// change to a loaded item. For chats, claude.ai's next list of them has to
+// agree. Threads and artifacts are read again at once, except for a change to
+// a single one that leaves nothing to `check`. `undo` makes the job that puts
+// back the items it gets, and `cant` says why there's none. With `keep` the
+// items stay selected.
+export function changeJob(items, { doing, did, work, gone = false, holds = () => !gone, apply = gone ? drop : () => {}, check = gone, undo = null, cant = '', note = '', keep = false }) {
   assert(items.length > 0, 'a change needs something to change');
   const noun = nounFor(items);
   return {
@@ -181,29 +186,23 @@ export function changeJob(items, { doing, did, work, gone = false, holds = () =>
       if (!todo.length) return { text: `There was nothing left to change. ${note}`.trim(), quiet: true };
       const run = await runSteps({ ui: progress, steps: todo, label: title, gap: WRITE_GAP_MS, work });
       const sent = run.ok.map(r => r.step);
-      if (noun !== 'chat' && !(apply && items.length === 1)) await rereadItems(todo);
-      else for (const c of sent) apply(c);
-      // What one chat's title or mark says isn't worth reading the whole list for.
-      if (noun === 'chat' && (gone || items.length > 1)) expect(doing, sent, c => !c || holds(c), gone ? 'still show in claude.ai’s list' : 'still show as before in claude.ai’s list');
-      const done = sent.filter(c => !current(c) || holds(current(c)));
+      for (const c of sent) apply(c);
+      const checked = check || items.length > 1; // what one chat's title or mark says isn't worth reading the whole list for
+      if (noun === 'chat') expect(doing, sent, c => !c || holds(c), gone ? 'still show in claude.ai’s list' : 'still show as before in claude.ai’s list', checked);
+      const fresh = noun !== 'chat' && checked && sent.length ? await readAgain(todo) : null;
+      const done = fresh ? sent.filter(c => !fresh.has(c.uuid) || holds(fresh.get(c.uuid))) : sent;
+      for (const c of todo) Object.assign(c, fresh?.get(c.uuid)); // a thread of a project that isn't open has no other copy
       return report({
         items: todo, done, run, did, note,
         failures: [
           ...run.failed.map(f => ({ item: f.step, error: f.error })),
           ...sent.filter(c => !done.includes(c)).map(item => ({ item, error: new Error(`It still shows ${gone ? '' : 'as before '}in claude.ai’s list.`) })),
         ],
-        again: left => changeJob(left, { doing, did, work, gone, holds, apply, undo, cant, keep }),
+        again: left => changeJob(left, { doing, did, work, gone, holds, apply, check, undo, cant, keep }),
         undo: undo ? { job: () => undo(done) } : cant ? { cant } : null,
       });
     },
   };
-}
-
-// Reads the list these items are in again.
-async function rereadItems(items) {
-  const noun = nounFor(items);
-  if (noun === 'thread') showThreads(items[0].channel, await fetchThreads(S.org, items[0].channel));
-  else await readArtifacts();
 }
 
 export function deleteItems(items) {
@@ -215,6 +214,7 @@ async function deleteChats(chats) {
   const noun = nounFor(chats);
   const ch = noun === 'thread' ? S.channels.find(x => x.id === chats[0].channel) : null;
   const working = chats.filter(c => c.status === 'working').length;
+  const shown = onScreen(chats); // as the dialog says it, whatever moves meanwhile
   const part = onlyShown('Delete', chats);
   const choice = await showDialog({
     title: `Delete ${plural(chats.length, noun)}?`,
@@ -225,7 +225,7 @@ async function deleteChats(chats) {
     confirmLabel: `Delete ${part ? 'all ' : ''}${plural(chats.length, noun)}`,
     alt: part,
     danger: true,
-    wire: d => byAlt => ({ backup: d.querySelector('[data-f=backup]').checked, only: byAlt ? onScreen(chats) : chats }),
+    wire: d => byAlt => ({ backup: d.querySelector('[data-f=backup]').checked, only: byAlt ? shown : chats }),
   });
   if (!choice) return;
   chats = choice.only;
@@ -262,7 +262,6 @@ async function deleteChats(chats) {
       }
     },
     gone: true,
-    apply: noun === 'chat' ? dropChat : null, // threads are read again, which counts them too
     note,
     cant: `Deleted ${noun}s can’t be brought back.`,
   }));
