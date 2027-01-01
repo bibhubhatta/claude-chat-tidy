@@ -9,7 +9,7 @@ import { renameOne } from './bulk.js';
 import { drop, dropTarget, endDrag, markDrop, onDragStart } from './drag.js';
 import { importChats } from './import.js';
 import { onLineClick, resetLine, undoLast } from './line.js';
-import { renderList, renderSelection, tickable, touchList } from './list.js';
+import { fitHeadings, renderList, renderSelection, tickable, touchList } from './list.js';
 import { openTab, openView, reload, setGrouping, setHideShared, toggleAllGroups, toggleGroup } from './load.js';
 import {
   closeMenu, itemMenu, onMenuKey, openMenu, openMenuAt, openPlaceMenu, openSelectionMenu, placeMenu, runMenuItem,
@@ -129,6 +129,7 @@ export function buildApp(root) {
   refs.onebyone.addEventListener('click', () => startPass(passable(), false));
   refs.foldall.addEventListener('click', toggleAllGroups);
   refs.placeacts.addEventListener('click', () => openPlaceMenu(S.view, refs.placeacts));
+  new ResizeObserver(() => { if (ui.app) fitHeadings(); }).observe(refs.selbar);
   refs.selbar.addEventListener('click', e => {
     const btn = e.target.closest('.verb');
     if (!btn) return;

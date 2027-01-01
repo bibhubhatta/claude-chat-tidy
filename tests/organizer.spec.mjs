@@ -4296,3 +4296,31 @@ test('185. giving up on the rest of an undo leaves the change before it alone', 
   await expect(undoButton(page)).toHaveCount(0); // it would be of the change before
   expect(placed(ids[25])).toBe(PROJECT.private);
 });
+
+test('186. headings are over their columns, or left out', async ({ page }) => {
+  // How far each heading is from its column, or null without headings.
+  const offsets = () => page.evaluate(() => {
+    const root = document.querySelector('#claude-chat-tidy').shadowRoot;
+    const left = el => el.getBoundingClientRect().left;
+    const heads = [...root.querySelectorAll('#cols span')].filter(el => el.offsetWidth).map(left);
+    const cells = [...root.querySelector('.row').children].slice(3).filter(el => el.offsetWidth).map(left);
+    return heads.length ? cells.map((x, i) => Math.round(Math.abs(x - heads[i]))) : null;
+  });
+  const aligned = list => list === null || list.every(d => d <= 1);
+  await openArtifacts(page);
+  for (const width of [1440, 1280, 1180, 1000, 800]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect.poll(async () => (await offsets())?.every(d => d <= 1), `artifacts at ${width}`).toBe(true);
+  }
+  await page.locator('#q').fill('e');
+  await groupMenu(page).selectOption('type');
+  for (const width of [1440, 1280, 1180, 1000, 800]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect.poll(async () => aligned(await offsets()), `a search in groups at ${width}`).toBe(true);
+  }
+  await chatTab(page).click();
+  for (const width of [1440, 1280, 1000, 800]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect.poll(async () => aligned(await offsets()), `chats at ${width}`).toBe(true);
+  }
+});

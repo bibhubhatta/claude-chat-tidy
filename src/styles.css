@@ -144,6 +144,7 @@ select option { background: var(--pop); }
 .all { font-weight: 600; cursor: pointer; white-space: nowrap; margin-right: 6px; }
 #count { white-space: nowrap; margin-right: 6px; }
 .cols { margin-left: auto; align-self: stretch; display: grid; grid-template-columns: var(--cols); align-items: center; font-size: 12px; color: var(--muted); font-weight: 600; flex: none; }
+.cols.off { display: none; }
 .cols span { padding-left: 9px; }
 
 /* The list */
@@ -304,18 +305,25 @@ aside:has(> #preview[hidden]) { display: none; }
 @media (prefers-reduced-motion: reduce) { .bar > div { transition: none; } }
 
 /* Narrower windows: columns and buttons fold away, and the preview covers the list */
+@container (max-width: 1140px) {
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 150px 180px 128px 96px 80px; }
+  .c-type { display: none; }
+}
+@container (max-width: 1030px) {
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 150px 128px 96px 80px; }
+  .c-proj { display: none; }
+}
 @container (max-width: 900px) {
   :is(.selbar, #list) { --cols: 190px 84px 76px; }
   [data-list=plain] > :is(.selbar, #list) { --cols: 84px 150px; }
   [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 118px 84px 76px; }
-  .c-type, .c-proj, .fold1 { display: none; }
+  .fold1 { display: none; }
 }
 @container (max-width: 700px) {
   :is(.selbar, #list) { --cols: 150px 76px 44px; }
   [data-list=plain] > :is(.selbar, #list) { --cols: 76px 120px; }
   [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 76px 44px; }
   .sec, .c-open, .fold2, .acts a { display: none; }
-  .tight .cols { display: none; }
 }
 @container (max-width: 560px) {
   .tools { flex-wrap: wrap; gap: 4px 2px; padding: 8px 8px 4px; }

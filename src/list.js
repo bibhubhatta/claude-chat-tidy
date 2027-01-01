@@ -385,7 +385,6 @@ export function renderSelection() {
   const begun = through.filter(c => S.passed.has(c.uuid)).length;
   ui.onebyone.textContent = `${begun && begun < through.length ? 'Continue' : 'Go through'} one by one`;
   ui.cols.innerHTML = columns().map(([name, cls]) => `<span${cls ? ` class="${cls}"` : ''}>${name}</span>`).join('');
-  ui.selbar.classList.toggle('tight', S.filtered || S.groups.length > 0);
 
   const items = pickedItems();
   const acts = n ? TOOLBAR[kind].filter(act => !['move', 'pass'].includes(act) || items.every(movable)) : [];
@@ -410,6 +409,13 @@ export function renderSelection() {
   ui.onebyone.disabled = S.held;
   ui.reload.disabled = ui.org.disabled = S.held || S.busy;
   holdLine();
+  fitHeadings();
+}
+
+// Leaves the columns without headings where what's beside them takes the room.
+export function fitHeadings() {
+  ui.cols.classList.remove('off');
+  ui.cols.classList.toggle('off', ui.selbar.scrollWidth > ui.selbar.clientWidth + 1);
 }
 
 // The headings of the list's columns, each with the class that folds it away.
