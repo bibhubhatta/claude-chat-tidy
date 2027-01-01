@@ -56,6 +56,8 @@ export const S = {
   problems: [],         // what the line says went wrong, until it's dismissed
   total: 0,             // how many items the open sidebar entry has
   filtered: false,      // whether the search or the filter leaves some of them out
+  pass: null,           // going through items one by one, as pass.js describes it
+  passed: new Set(),    // ids of the items that were decided on in one, to continue where it stopped
   previewId: null,
   previewSeq: 0,
   drag: null,           // uuids of the chats being dragged

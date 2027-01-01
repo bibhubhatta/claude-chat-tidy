@@ -15,6 +15,7 @@ import { convertProject } from './convert.js';
 import { importChats } from './import.js';
 import { later } from './line.js';
 import { fileJob } from './move.js';
+import { startPass } from './pass.js';
 import { openPicker } from './picker.js';
 import { refocus } from './preview.js';
 import { deleteProject } from './projects.js';
@@ -63,6 +64,7 @@ function chatMenu(chats) {
     { head: one ? title(chats[0]) : `${plural(chats.length, 'selected chat')}${hidden ? ` (${hidden} not shown)` : ''}` },
     one && { label: 'Open in new tab ↗', href: `/chat/${chats[0].uuid}` },
     { label: 'Move to…', run: (at, row) => openPicker(at, chats, row) },
+    !one && { label: 'Go through one by one', run: () => startPass(chats, true) },
     inProject.length && { label: 'Remove from project', run: () => takeOut('project', inProject, chats) },
     inSection.length && { label: 'Remove from section', run: () => takeOut('sidebar', inSection, chats) },
     openChannels().length && { label: 'Import into Cowork project…', run: () => importChats(chats, null) },
@@ -144,6 +146,7 @@ function artifactMenu(artifacts) {
     { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
     one && { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) },
     S.folders && { label: 'Move to…', run: (at, row) => openPicker(at, artifacts, row) },
+    S.folders && !one && { label: 'Go through one by one', run: () => startPass(artifacts, true) },
     inFolder.length && { label: 'Remove from folder', run: () => takeOut('folder', inFolder, artifacts) },
     { label: 'Rename…', run: () => renameOne(artifacts[0]), disabled: !one },
     { label: pinLabel(artifacts), run: () => pinItems(artifacts) },

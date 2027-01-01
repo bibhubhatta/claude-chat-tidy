@@ -14,6 +14,7 @@ import { openTab, openView, reload, setGrouping, setHideShared, toggleAllGroups,
 import {
   closeMenu, itemMenu, onMenuKey, openMenu, openMenuAt, openPlaceMenu, openSelectionMenu, placeMenu, runMenuItem,
 } from './menu.js';
+import { finishPass, onPassClick, onPassInput, onPassKey, onPassRow, passable, startPass } from './pass.js';
 import { closePicker, onPickerClick, onPickerInput, onPickerKey, openPicker } from './picker.js';
 import { closePreview, openPreview, refocus } from './preview.js';
 
@@ -37,6 +38,7 @@ export function buildApp(root) {
     <div class="body">
       <nav id="side" aria-label="Places"></nav>
       <section class="main" id="main">
+        <div id="passbar" class="passbar" hidden></div>
         <div class="tools">
           <label class="find">${icon('search')}<input id="q" type="search" aria-label="Search titles"><kbd>/</kbd></label>
           <span class="filter"><select id="age" aria-label="Last used"></select><button type="button" id="noage" aria-label="Clear this filter" title="Clear this filter">${icon('close')}</button></span>
@@ -56,6 +58,7 @@ export function buildApp(root) {
           <button type="button" class="link" id="showall">Show all</button>
           <button type="button" class="link" id="clear">Clear</button>
           <button type="button" class="link" id="back"></button>
+          <button type="button" class="link" id="onebyone"></button>
           <button type="button" class="link" id="foldall"></button>
           <button type="button" class="link" id="placeacts" aria-haspopup="menu"></button>
           <button type="button" class="verb primary" data-act="move" aria-haspopup="dialog">Move to… <kbd>M</kbd></button>
@@ -67,13 +70,17 @@ export function buildApp(root) {
           <button type="button" class="verb fold1" data-act="pin"></button>
           <button type="button" class="verb fold1" data-act="rename">Rename</button>
           <button type="button" class="verb fold1" data-act="export">Export</button>
+          <button type="button" class="verb fold1" data-act="pass">One by one</button>
           <button type="button" class="verb" data-act="more" aria-haspopup="menu">More ${icon('down')}</button>
           <span class="cols" id="cols"></span>
         </div>
         <div id="list"></div>
         <div id="line" role="status"></div>
       </section>
-      <aside id="preview" aria-label="Preview" hidden></aside>
+      <aside aria-label="Preview">
+        <div id="preview" hidden></div>
+        <div id="file" class="file" hidden></div>
+      </aside>
     </div>
     <div id="modal" class="modal" hidden><div class="dialog" role="dialog" aria-modal="true"></div></div>
     <div id="menu" class="menu" role="menu" hidden></div>
@@ -85,7 +92,9 @@ export function buildApp(root) {
 
   refs.tabs.addEventListener('click', e => {
     const tab = e.target.closest('[data-tab]');
-    if (tab) openTab(tab.dataset.tab);
+    if (!tab) return;
+    if (S.pass) finishPass();
+    openTab(tab.dataset.tab);
   });
   refs.hideshared.checked = S.hideShared;
   refs.hideshared.addEventListener('change', () => setHideShared(refs.hideshared.checked));
@@ -117,6 +126,7 @@ export function buildApp(root) {
   refs.all.addEventListener('change', () => pickAll(S.visible, refs.all.checked));
   refs.clear.addEventListener('click', () => pickAll([...picked()], false));
   refs.back.addEventListener('click', backToBefore);
+  refs.onebyone.addEventListener('click', () => startPass(passable(), false));
   refs.foldall.addEventListener('click', toggleAllGroups);
   refs.placeacts.addEventListener('click', () => openPlaceMenu(S.view, refs.placeacts));
   refs.selbar.addEventListener('click', e => {
@@ -124,6 +134,7 @@ export function buildApp(root) {
     if (!btn) return;
     if (btn.dataset.act === 'more') openSelectionMenu(btn);
     else if (btn.dataset.act === 'move') openPicker(btn.getBoundingClientRect(), pickedItems());
+    else if (btn.dataset.act === 'pass') startPass(pickedItems(), true);
     else action(btn.dataset.act);
   });
 
@@ -132,7 +143,9 @@ export function buildApp(root) {
     if (act?.dataset.act === 'placemenu') return openPlaceMenu(act.previousElementSibling.dataset.view, act);
     if (act) return void action(act.dataset.act);
     const nav = e.target.closest('[data-view]');
-    if (nav) openView(nav.dataset.view);
+    if (!nav) return;
+    if (S.pass) finishPass();
+    openView(nav.dataset.view);
   });
   refs.list.addEventListener('click', onListClick);
   refs.list.addEventListener('dragstart', onDragStart);
@@ -156,13 +169,13 @@ export function buildApp(root) {
   });
   refs.list.addEventListener('contextmenu', e => {
     const row = e.target.closest('.row');
-    if (!row || e.target.closest('a') || S.held) return; // the ↗ link keeps the browser's own menu
+    if (!row || e.target.closest('a') || S.held || S.pass) return; // the ↗ link keeps the browser's own menu
     e.preventDefault();
     openMenu(e.clientX, e.clientY, itemMenu(gestureChats(row.dataset.id)), row);
   });
   refs.side.addEventListener('contextmenu', e => {
     const nav = e.target.closest('.nav[data-view]');
-    const items = nav && !S.held && placeMenu(nav.dataset.view);
+    const items = nav && !S.held && !S.pass && placeMenu(nav.dataset.view);
     if (!items) return;
     e.preventDefault();
     openMenu(e.clientX, e.clientY, items, nav);
@@ -178,6 +191,10 @@ export function buildApp(root) {
   refs.picker.addEventListener('click', onPickerClick);
   refs.picker.addEventListener('keydown', onPickerKey);
   refs.line.addEventListener('click', onLineClick);
+  refs.passbar.addEventListener('click', onPassClick);
+  refs.file.addEventListener('mousedown', e => { if (!e.target.matches('input')) e.preventDefault(); });
+  refs.file.addEventListener('input', onPassInput);
+  refs.file.addEventListener('click', onPassClick);
   app.addEventListener('pointerdown', e => {
     if (!refs.menu.contains(e.target)) closeMenu();
     if (!refs.picker.contains(e.target)) closePicker();
@@ -201,6 +218,7 @@ export function buildApp(root) {
 function onKey(e) {
   e.stopPropagation(); // keep claude.ai's own shortcuts from reacting while the organizer is open
   const row = e.target.closest('.row');
+  if (S.pass && [ui.menu, ui.modal, ui.picker].every(el => el.hidden)) return onPassKey(e);
   const typing = e.target.matches('input:not([type=checkbox], [type=radio]), select, textarea');
   const go = run => { e.preventDefault(); run(); };
   if (e.key === 'Escape') {
@@ -262,6 +280,7 @@ function onListClick(e) {
   const row = e.target.closest('.row');
   if (!row) return;
   const id = row.dataset.id;
+  if (S.pass) return onPassRow(id);
   if (e.target.matches('[data-pick]')) return toggle(row, e.target.checked, e.shiftKey);
   if (e.target.closest('a, .tick')) return; // the open-in-new-tab link, or the label whose box gets a click of its own
   const btn = e.target.closest('[data-act]');

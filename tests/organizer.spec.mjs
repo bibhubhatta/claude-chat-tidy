@@ -3398,3 +3398,299 @@ test('146. a dialog waits for the line, and can be called off', async ({ page })
   await expect(chatTab(page)).toHaveText(`Chats ${TEAM_CHAT_COUNT - 3}`);
   await expect(page.locator('#banner')).toBeHidden();
 });
+
+// ---------------------------------------------------------------- going through one by one
+
+const passLink = page => page.locator('#onebyone');
+const passHead = page => page.locator('#passbar');
+const file = page => page.locator('#file');
+const findPlace = page => file(page).getByRole('combobox');
+const undoStep = page => file(page).getByRole('button', { name: 'Undo' });
+const slot = (page, name) => file(page).getByRole('option', { name });
+const keyOf = (page, name) => slot(page, name).locator('kbd').innerText();
+const showing = page => page.locator('.row.cur').getAttribute('data-id');
+// A press that soon after the last decision counts as meant for the item before.
+const press = async (page, key) => { await page.waitForTimeout(320); await page.keyboard.press(key); };
+const outcome = (page, id) => row(page, id).locator('.cell');
+
+test('147. go through chats one by one with the keyboard', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await expect(passLink(page)).toHaveText('Go through one by one');
+  await passLink(page).click();
+  await expect(passHead(page)).toContainText(`1 of ${ids.length}`);
+  await expect(page.locator('#preview h2')).toHaveText(titleOf(mock.org(TEAM_ORG).chats.get(ids[0])));
+  await expect(page.locator('#preview .msg')).not.toHaveCount(0);
+  await expect(findPlace(page)).toBeFocused();
+  const field = await keyOf(page, 'Field Management app');
+
+  await page.keyboard.press(field);
+  await expect.poll(() => showing(page)).toBe(ids[1]);
+  await expect(outcome(page, ids[0])).toHaveText('Field Management app');
+  expect(placed(ids[0])).toBe(PROJECT.private);
+  await press(page, '0');
+  await expect(outcome(page, ids[1])).toHaveText('To archive');
+  await press(page, 'ArrowRight');
+  await expect(outcome(page, ids[2])).toHaveText('Left as it is');
+  await expect(passHead(page)).toContainText('1 filed, 1 to archive at the end, 1 left as it is');
+  await press(page, 'ArrowLeft'); // to look at the last one again, which decides nothing
+  await expect.poll(() => showing(page)).toBe(ids[2]);
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => showing(page)).toBe(ids[3]);
+  await expect(passHead(page)).toContainText('1 filed, 1 to archive at the end, 1 left as it is');
+  await expect(line(page)).toHaveText(/./); // kept for after
+  await expect(line(page).locator('.lrow')).toBeHidden();
+
+  await page.keyboard.press('Escape');
+  await expect(passHead(page)).toBeHidden();
+  await expect(file(page)).toBeHidden();
+  await expect(page.locator('#preview')).toBeHidden();
+  await expect(line(page)).toContainText('1 chat filed. The one you marked is ticked: press Archive to archive it.');
+  expect(await ticked(page)).toEqual([ids[1]]);
+  expect(mock.writes()).toHaveLength(1); // the mark archives nothing by itself
+
+  // It goes on where it stopped.
+  await clearSelection(page);
+  await expect(passLink(page)).toHaveText('Continue one by one');
+  await passLink(page).click();
+  await expect.poll(() => showing(page)).toBe(ids[3]);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(line(page)).toContainText('1 chat moved back.');
+  expect(placed(ids[0])).toBe(null);
+  await passLink(page).click(); // what was put back comes up again
+  await expect.poll(() => showing(page)).toBe(ids[0]);
+});
+
+test('148. undo in a pass takes back one decision at a time', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  const field = await keyOf(page, 'Field Management app');
+  await expect(undoStep(page)).toBeDisabled();
+  for (const key of [field, 'ArrowRight', field, '0']) await press(page, key);
+  await expect.poll(() => showing(page)).toBe(ids[4]);
+  await expect.poll(() => placed(ids[2])).toBe(PROJECT.private);
+
+  await page.keyboard.press('ControlOrMeta+z'); // the mark
+  await expect.poll(() => showing(page)).toBe(ids[3]);
+  expect(placed(ids[2])).toBe(PROJECT.private);
+  await undoStep(page).click(); // the second move
+  await expect.poll(() => showing(page)).toBe(ids[2]);
+  await expect.poll(() => placed(ids[2])).toBe(null);
+  expect(placed(ids[0])).toBe(PROJECT.private);
+  await expect(passHead(page)).toContainText('1 filed, 0 to archive at the end, 1 left as it is');
+  await page.keyboard.press('ControlOrMeta+z'); // having left one
+  await expect.poll(() => showing(page)).toBe(ids[1]);
+
+  // The right key straight after undoing the wrong one waits for the chat to be back.
+  mock.delay({ method: 'POST', path: 'move_many', ms: 400 });
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect.poll(() => showing(page)).toBe(ids[0]);
+  await page.keyboard.press(field);
+  await expect.poll(() => showing(page)).toBe(ids[1]);
+  await expect(outcome(page, ids[0])).toHaveText('Field Management app');
+  expect(placed(ids[0])).toBe(PROJECT.private);
+  expect(moveCalls().slice(-2)).toEqual([[null, [ids[0]]], [PROJECT.private, [ids[0]]]]);
+  await expect(undoStep(page)).toBeEnabled();
+});
+
+test('149. a pass asks before a shared project', async ({ page }) => {
+  await nav(page, 'none').click();
+  const [id, next] = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  const shared = file(page).locator('.op:has([role=img])');
+  const name = await shared.locator('.cut').innerText();
+  const key = await shared.locator('kbd').innerText();
+  await page.keyboard.press(key);
+  await expect(file(page).locator('[data-f=sharedwarn]')).toContainText('this chat');
+  await expect(file(page).getByRole('button', { name: 'Back' })).toBeFocused();
+  await page.keyboard.press(key); // the keys of the places are off
+  await page.keyboard.press('Escape');
+  await expect(findPlace(page)).toBeFocused();
+  expect(await showing(page)).toBe(id);
+  expect(moveCalls()).toEqual([]);
+  await page.keyboard.press(key);
+  await file(page).getByRole('button', { name: 'Move to shared project' }).click();
+  await expect.poll(() => showing(page)).toBe(next);
+  await expect(outcome(page, id)).toHaveText(name);
+  expect(placed(id)).toBe(PROJECT.shared);
+  await expect(findPlace(page)).toBeFocused();
+});
+
+test('150. find or make a place in a pass', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  await page.keyboard.type('zebra');
+  await expect(slot(page, 'New project “zebra”')).toBeVisible();
+  await page.keyboard.press('Enter'); // makes nothing out of a typo
+  expect(await showing(page)).toBe(ids[0]);
+  await page.keyboard.press('Escape');
+  await expect(findPlace(page)).toHaveValue('');
+  await page.keyboard.type('Garden 2');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => showing(page)).toBe(ids[1]);
+  await expect(findPlace(page)).toHaveValue('');
+  await expect(outcome(page, ids[0])).toHaveText('Garden 2');
+
+  // It has a number from now on.
+  await press(page, await keyOf(page, 'Garden 2'));
+  await expect(outcome(page, ids[1])).toHaveText('Garden 2');
+  expect(placed(ids[1])).toBe(placed(ids[0]));
+  await page.keyboard.type('field');
+  await page.keyboard.press('Enter');
+  await expect(outcome(page, ids[2])).toHaveText('Field Management app');
+  expect(placed(ids[2])).toBe(PROJECT.private);
+  expect(mock.writes().filter(w => w.path.endsWith('/projects'))).toHaveLength(1);
+});
+
+test('151. making the same place twice in a row makes it once', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  mock.delay({ method: 'POST', path: '/projects', ms: 500 });
+  await passLink(page).click();
+  for (const id of ids.slice(0, 2)) {
+    await expect.poll(() => showing(page)).toBe(id);
+    await findPlace(page).fill('Garden');
+    await slot(page, 'New project “Garden”').click();
+  }
+  await expect(outcome(page, ids[1])).toHaveText('Garden');
+  expect(placed(ids[1])).toBe(placed(ids[0]));
+  expect(mock.writes().filter(w => w.path.endsWith('/projects'))).toHaveLength(1);
+});
+
+test('152. a chat that fails to move in a pass says so and comes up again', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  const field = await keyOf(page, 'Field Management app');
+  mock.fail({ method: 'POST', path: 'move_many', status: 500, times: 1 });
+  await page.keyboard.press(field);
+  await expect(outcome(page, ids[0])).toHaveText('Not moved');
+  await expect(problem(page)).toContainText('1 chat wasn’t moved to “Field Management app”.');
+  await expect(passHead(page)).toContainText('1 not moved');
+  await press(page, field);
+  await expect(outcome(page, ids[1])).toHaveText('Field Management app');
+
+  // Undoing both leaves no trace, and doesn't touch what was moved before.
+  await undoStep(page).click();
+  await expect.poll(() => placed(ids[1])).toBe(null);
+  await undoStep(page).click();
+  await expect(problem(page)).toHaveCount(0);
+  expect(moveCalls()).toHaveLength(3);
+
+  mock.fail({ method: 'POST', path: 'move_many', status: 500, times: 1 });
+  await press(page, field);
+  await expect(outcome(page, ids[0])).toHaveText('Not moved');
+  await page.keyboard.press('Escape');
+  await expect(line(page)).toContainText('Nothing was changed.');
+  await passLink(page).click();
+  await expect.poll(() => showing(page)).toBe(ids[0]);
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect.poll(() => placed(ids[0])).toBe(PROJECT.private);
+  await expect(problem(page)).toHaveCount(0);
+  await expect(fact(page, 'Project')).toHaveText('Field Management app');
+});
+
+test('153. go through a selection, and keep what’s left of it', async ({ page }) => {
+  const ids = ordered(() => true).slice(0, 6).filter(c => !c.project_uuid).slice(0, 3).map(c => c.uuid);
+  expect(ids).toHaveLength(3);
+  await selectChats(page, ids.toReversed());
+  await action(page, 'pass').click();
+  await expect(passHead(page)).toContainText('1 of 3');
+  await expect(page.locator('.row')).toHaveCount(3);
+  expect(await showing(page)).toBe(ids[0]); // in the order of the list
+  const field = await keyOf(page, 'Field Management app');
+  await page.keyboard.press(field);
+  await expect.poll(() => showing(page)).toBe(ids[1]);
+  await page.keyboard.press('Escape');
+  await expect(line(page)).toContainText('1 chat filed.');
+  expect(await ticked(page)).toEqual(ids.slice(1).sort());
+
+  // The last one ends it. What's marked is all that's ticked then.
+  await fromMore(page, 'Go through one by one');
+  await expect(passHead(page)).toContainText('1 of 2');
+  await press(page, '0');
+  await press(page, field);
+  await expect(passHead(page)).toBeHidden();
+  await expect(line(page)).toContainText('1 chat filed. The one you marked is ticked');
+  expect(await ticked(page)).toEqual([ids[1]]);
+  await action(page, 'archive').click();
+  await confirm(page).click();
+  await expect(line(page)).toContainText('1 chat archived.');
+});
+
+test('154. a second press or click that comes too soon files nothing', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  const field = await keyOf(page, 'Field Management app');
+  await page.keyboard.press(field);
+  await page.keyboard.press(field);
+  await expect.poll(() => placed(ids[0])).toBe(PROJECT.private);
+  expect(await showing(page)).toBe(ids[1]);
+  await page.waitForTimeout(320);
+  await page.keyboard.down(field);
+  await page.waitForTimeout(320);
+  await page.keyboard.down(field); // held down, so it repeats
+  await page.keyboard.up(field);
+  await expect.poll(() => placed(ids[1])).toBe(PROJECT.private);
+  expect(await showing(page)).toBe(ids[2]);
+  await slot(page, 'Field Management app').dblclick();
+  await expect.poll(() => placed(ids[2])).toBe(PROJECT.private);
+  expect(await showing(page)).toBe(ids[3]);
+  expect(placed(ids[3])).toBe(null);
+  await row(page, ids[5]).click();
+  await expect.poll(() => showing(page)).toBe(ids[5]);
+  await expect(findPlace(page)).toBeFocused();
+});
+
+test('155. go through artifacts one by one', async ({ page }) => {
+  await openArtifacts(page);
+  const theirs = await page.locator('.row:not(:has([data-pick]))').evaluateAll(rows => rows.map(r => r.dataset.id));
+  const mine = await page.locator('.row:has([data-pick])').evaluateAll(rows => rows.map(r => r.dataset.id));
+  await passLink(page).click();
+  await expect(passHead(page)).toContainText(`1 of ${mine.length}`);
+  for (const id of theirs) await expect(row(page, id)).toHaveCount(0);
+  await expect(file(page)).not.toContainText('Mark to archive');
+  await page.keyboard.press('0');
+  expect(await showing(page)).toBe(mine[0]);
+  const at = mine.indexOf(ARTIFACT.budget);
+  await row(page, ARTIFACT.budget).click();
+  await press(page, await keyOf(page, 'House / Kitchen'));
+  await expect(outcome(page, ARTIFACT.budget)).toHaveText('House / Kitchen');
+  await page.keyboard.press('Escape');
+  await expect(line(page)).toContainText('1 artifact filed.');
+  await expect(placeOf(page, ARTIFACT.budget)).toHaveText('House / Kitchen');
+  expect(at).toBeGreaterThanOrEqual(0);
+});
+
+test('156. a pass ends when another place, tab or the page is opened', async ({ page }) => {
+  await nav(page, 'none').click();
+  for (const leave of [() => nav(page, 'all').click(), () => artifactTab(page).click(), () => page.locator('#close').click()]) {
+    await passLink(page).click();
+    await expect(passHead(page)).toBeVisible();
+    await expect(page.locator('#reload')).toBeHidden();
+    await leave();
+    await expect(passHead(page)).toBeHidden();
+  }
+  await page.getByRole('button', { name: 'Organize chats' }).click();
+  await expect(passHead(page)).toBeHidden();
+  await expect(line(page)).toBeEmpty(); // nothing was decided
+});
+
+test('157. a chat deleted elsewhere during a pass is passed over', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  await page.keyboard.press(await keyOf(page, 'Field Management app'));
+  await expect.poll(() => showing(page)).toBe(ids[1]);
+  mock.org(TEAM_ORG).chats.delete(ids[1]); // before the list is read again in the background
+  await expect.poll(() => showing(page)).toBe(ids[2]);
+  await expect(row(page, ids[1])).toHaveCount(0);
+  await expect(page.locator('#preview')).toBeVisible();
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(() => showing(page)).toBe(ids[0]);
+});

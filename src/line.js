@@ -20,6 +20,7 @@ import { refocus, refreshPreview } from './preview.js';
 //   items   what it changes
 //   to      what their rows say meanwhile, as "→ Garden"
 //   keep    whether they stay selected
+//   of      the job it tries again, if it does that
 //   run     does it, with the progress it's given, and answers a result
 // }
 // and a result is, all of it optional,
@@ -29,6 +30,7 @@ import { refocus, refreshPreview } from './preview.js';
 //   ticks    other items to select again
 //   problem  { text, html, again }: what went wrong, more about it, and a function that makes the job to try again
 //   undo     { job }, a function that makes the job to put it back, or { cant }, why there's none
+//   more     the words on the button that undoes the change before it, when it has no undo of its own
 // }
 const queue = [];
 let running = null;
@@ -59,18 +61,22 @@ export function onTheWay() {
   return new Map([running, ...queue].filter(Boolean).flatMap(job => job.items.map(c => [c.uuid, job.to])));
 }
 
-// Undoes the last change. That's looked up when its turn comes, so a change
-// that's still running is the one that gets undone.
-export function undoLast() {
-  if (!S.undo.length && !S.busy) return;
+// Undoes the last change, or else the one a job made. That's looked up when its
+// turn comes, so a change that's still running is the one that gets undone.
+export function undoLast(job = null) {
+  if (!job && !S.undo.length && !S.busy) return;
   later({
     doing: 'Undoing the last change',
     items: [],
     run: async progress => {
-      const last = S.undo.pop();
-      if (!last || last.cant) return { text: last?.cant || 'There’s nothing to undo.', quiet: true };
+      const i = job ? S.undo.findIndex(u => u.of === job) : S.undo.length - 1;
+      const last = i < 0 ? null : S.undo.splice(i, 1)[0];
+      const more = 'Undo one more';
+      if (job) S.problems = S.problems.filter(p => p.of !== job);
+      if (!last || last.cant) return { text: last?.cant || 'There’s nothing to undo.', quiet: true, more };
       const result = await last.job().run(progress);
-      return { ...result, undo: null, left: [], ticks: last.ticked };
+      for (const c of last.of.items) S.passed.delete(c.uuid); // going through them one by one shows them again
+      return { ...result, undo: null, more, left: [], ticks: last.ticked };
     },
   });
 }
@@ -156,7 +162,7 @@ export function onLineClick(e) {
     case 'hide-problem': S.problems.splice(i, 1); break;
     case 'again':
       S.problems.splice(i, 1);
-      if (problem.again) later(problem.again());
+      if (problem.again) later({ ...problem.again(), of: problem.of });
       else problem.retry();
       break;
     default: assert(false, `unknown action ${btn.dataset.act}`);
@@ -189,11 +195,12 @@ async function work() {
   checkSoon();
 }
 
-function settle(job, { text = '', quiet = false, left = [], ticks = [], problem = null, undo = null }) {
+function settle(job, { text = '', quiet = false, left = [], ticks = [], problem = null, undo = null, more = '' }) {
   const out = new Set(left.map(c => c.uuid));
-  if (undo) S.undo.push({ ...undo, ticked: job.ticked.filter(c => !out.has(c.uuid)) });
-  S.result = text ? { text, quiet, undo: undo?.job ? 'Undo' : !job.items.length && S.undo.length ? 'Undo one more' : '' } : null;
-  if (problem) S.problems.push(problem);
+  const of = job.of || job;
+  if (undo) S.undo.push({ ...undo, of, ticked: job.ticked.filter(c => !out.has(c.uuid)) });
+  S.result = text ? { text, quiet, undo: undo?.job ? 'Undo' : S.undo.length ? more : '' } : null;
+  if (problem) S.problems.push({ ...problem, of });
   tickAgain([...job.ticked.filter(c => out.has(c.uuid)), ...ticks]);
   renderAll();
   refreshPreview();
@@ -240,7 +247,7 @@ function progressInLine() {
   };
 }
 
-const UNDO_KEYS = /Mac|iP(hone|ad)/.test(navigator.platform) ? '⌘Z' : 'Ctrl Z';
+export const UNDO_KEYS = /Mac|iP(hone|ad)/.test(navigator.platform) ? '⌘Z' : 'Ctrl Z';
 
 export function renderLine() {
   const hide = (act, what) => `<button type="button" data-act="${act}" aria-label="Dismiss this ${what}" title="Dismiss">${icon('close')}</button>`;

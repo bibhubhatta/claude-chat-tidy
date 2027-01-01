@@ -6,6 +6,7 @@ import { buildApp } from './app.js';
 import css from './styles.css';
 import { start } from './load.js';
 import { closeMenu } from './menu.js';
+import { finishPass } from './pass.js';
 import { closePicker } from './picker.js';
 
 function main() {
@@ -39,6 +40,7 @@ function main() {
     if (!ui.app || S.held) return; // changes in the line go on
     closeMenu();
     closePicker();
+    if (S.pass) finishPass();
     ui.app.hidden = true;
     launch.hidden = false;
   }

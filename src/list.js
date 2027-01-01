@@ -11,12 +11,13 @@ import {
   viewsArtifacts,
 } from './lookup.js';
 import { onTheWay } from './line.js';
+import { passable, renderPass } from './pass.js';
 
 // The buttons for each kind of item the list shows. What a narrow window leaves out is under More.
 const TOOLBAR = {
-  chat: ['move', 'archive', 'delete', 'pin', 'rename', 'export', 'more'],
+  chat: ['move', 'archive', 'delete', 'pin', 'rename', 'export', 'pass', 'more'],
   thread: ['resolve', 'reopen', 'delete', 'pin', 'rename', 'export', 'more'],
-  artifact: ['move', 'duplicate', 'delete', 'pin', 'rename', 'more'],
+  artifact: ['move', 'duplicate', 'delete', 'pin', 'rename', 'pass', 'more'],
 };
 
 // The choices for "not used in", as days and words.
@@ -103,6 +104,7 @@ function navNote(text) {
 }
 
 export function renderList() {
+  if (S.pass) return renderPass();
   const keepFocus = heldFocus();
   const ch = viewChannel();
   const kind = viewKind();
@@ -338,13 +340,16 @@ export function renderSelection() {
   const place = viewProject() || viewChannel() ? 'Project' : viewFolder() ? 'Folder' : '';
   ui.placeacts.textContent = `${place} actions`;
   ui.back.textContent = S.before ? `Back to ${S.before.size}` : '';
+  const through = n ? [] : passable();
+  const begun = through.filter(c => S.passed.has(c.uuid)).length;
+  ui.onebyone.textContent = `${begun && begun < through.length ? 'Continue' : 'Go through'} one by one`;
   ui.cols.innerHTML = columns().map(([name, cls]) => `<span${cls ? ` class="${cls}"` : ''}>${name}</span>`).join('');
   ui.selbar.classList.toggle('tight', S.filtered || S.groups.length > 0);
 
   const items = pickedItems();
-  const acts = n ? TOOLBAR[kind].filter(act => act !== 'move' || items.every(movable)) : [];
+  const acts = n ? TOOLBAR[kind].filter(act => !['move', 'pass'].includes(act) || items.every(movable)) : [];
   const off = {
-    resolve: !items.some(resolvable), reopen: !items.some(isResolved), rename: n !== 1,
+    resolve: !items.some(resolvable), reopen: !items.some(isResolved), rename: n !== 1, pass: n < 2,
     pin: kind === 'thread' && !!S.sidebarError,
   };
   const many = n > 1 ? ` ${n}` : '';
@@ -357,10 +362,11 @@ export function renderSelection() {
   }
   const show = {
     allLabel: !n, count: n, clear: n, total: !n && S.filtered, showall: !n && S.filtered, back: S.before,
-    foldall: !n && S.groups.length, placeacts: !n && place, cols: !n,
+    foldall: !n && S.groups.length, onebyone: through.length > 1, placeacts: !n && place, cols: !n,
   };
   for (const [el, on] of Object.entries(show)) ui[el].hidden = !on;
   ui.all.disabled = S.held || !shown.length;
+  ui.onebyone.disabled = S.held;
   ui.reload.disabled = ui.org.disabled = S.held || S.busy;
 }
 

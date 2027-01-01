@@ -130,11 +130,11 @@ export function found(items, q) {
     : [make('project', 'project'), ...(noSections() ? [] : [make('sidebar', 'section')])])];
 }
 
-// One place as the picker lists it. `key` is the key that picks it.
-export function opHtml(p, n, { on = false, search = false, key = '' } = {}) {
+// One place as the picker lists it. `tagged` says so of a section, and `key` is the key that picks it.
+export function opHtml(p, n, { on = false, tagged = false, key = '' } = {}) {
   return `<button type="button" class="op${on ? ' hi' : ''}" role="option" id="op-${n}" data-n="${n}" tabindex="-1" aria-selected="${on}"${p.here ? ' disabled' : ''}>`
     + `${key ? `<kbd>${key}</kbd>` : ''}${p.make ? icon('plus') : ''}<span class="cut">${p.make ? `New ${p.what} “${esc(p.name)}”` : esc(p.name)}</span>`
-    + `${p.here ? '<span class="muted small">Already there</span>' : p.make && p.way === 'project' ? '<span class="muted small">Private</span>' : search && !p.make && p.way === 'sidebar' ? '<span class="muted small">Section</span>' : ''}`
+    + `${p.here ? '<span class="muted small">Already there</span>' : p.make && p.way === 'project' ? '<span class="muted small">Private</span>' : tagged && !p.make && p.way === 'sidebar' ? '<span class="muted small">Section</span>' : ''}`
     + `${p.shared ? icon('shared', 'Shared, asks first') : ''}${on ? '<kbd>Enter</kbd>' : ''}</button>`;
 }
 
@@ -201,7 +201,7 @@ function draw() {
   };
   const notes = nounFor(items) === 'chat' ? noSections() && `Sections can’t be picked. ${noSections()}`
     : S.folders.some(f => f.shared) && 'Shared folders aren’t listed: moving something there shares it, which claude.ai asks about first.';
-  ops.innerHTML = places.map((p, i) => before(p, i) + opHtml(p, i, { on: i === at, search: !!q })).join('')
+  ops.innerHTML = places.map((p, i) => before(p, i) + opHtml(p, i, { on: i === at, tagged: !!q })).join('')
     + (notes && !q ? `<p class="muted small">${esc(notes)}</p>` : '');
   field().setAttribute('aria-activedescendant', at < 0 ? '' : `op-${at}`);
 }

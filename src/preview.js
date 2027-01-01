@@ -20,7 +20,9 @@ export async function openPreview(id) {
   if (c.artifact) return showArtifact(c);
   show(c, '<p class="muted">Loading…</p>');
   try {
-    const conv = c.thread ? threadAsChat(await fetchThread(c), c) : await api.chat(S.org, id);
+    const reading = ahead?.id === id ? ahead.reading : readMessages(c);
+    ahead = null;
+    const conv = await reading;
     if (seq !== S.previewSeq) return;
     const msgs = currentBranch(conv);
     show(c, msgs.slice(0, PREVIEW_MESSAGES).map(m => `<div class="msg ${m.sender === 'human' ? 'you' : 'claude'}">`
@@ -31,6 +33,20 @@ export async function openPreview(id) {
     if (seq !== S.previewSeq) return;
     show(c, `<p class="err">${esc(e.message)}</p>`);
   }
+}
+
+async function readMessages(c) {
+  return c.thread ? threadAsChat(await fetchThread(c), c) : api.chat(S.org, c.uuid);
+}
+
+let ahead = null; // what's being read before it's asked for: { id, reading }
+
+// Reads the messages of the chat that's likely next, so that they're there at once.
+export function readAhead(id) {
+  const c = itemById(id);
+  if (!c || c.artifact) return;
+  ahead = { id, reading: readMessages(c) };
+  ahead.reading.catch(() => {}); // its preview says so, if it comes to that
 }
 
 // claude.ai keeps a picture of each artifact. The artifact itself runs on a
