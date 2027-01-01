@@ -5,7 +5,7 @@ import { icon } from './icons.js';
 import { S, SORTS, ui } from './state.js';
 import { assert, esc, fmtDate, fmtDay, plural } from './util.js';
 import {
-  accessText, closed, folderOf, folderView, grouping, groupKey, groupSelector, isPinned, isResolved, isShared, itemPath, listItems,
+  accessText, addable, closed, folderOf, folderView, grouping, groupKey, groupSelector, isPinned, isResolved, isShared, itemPath, listItems,
   movable, picked, pickedItems, pinLabel, placeText, projectName, projectsOf, resolvable, sectionById, sectionOf,
   selectable, threadStatus, title, typeView, unhidden, unreadChannels, viewChannel, viewFolder, viewKind, viewProject,
   viewsArtifacts,
@@ -18,7 +18,7 @@ import { groupOf } from './preview.js';
 const TOOLBAR = {
   chat: ['move', 'archive', 'delete', 'pin', 'rename', 'export', 'pass', 'more'],
   thread: ['resolve', 'reopen', 'delete', 'pin', 'rename', 'export', 'more'],
-  artifact: ['move', 'duplicate', 'delete', 'pin', 'rename', 'pass', 'more'],
+  artifact: ['move', 'project', 'duplicate', 'delete', 'pin', 'rename', 'pass', 'more'],
 };
 
 // The choices for "not used in", as days and words.
@@ -32,7 +32,7 @@ export function renderAll() {
 const REST_MS = 600; // how long the pointer has to rest in the list before its rows may move
 let touched = 0;      // when it last did something there
 let waiting = 0;      // the timer, while changes wait for that
-const kept = new Map(); // what the rows say of changes that are over but not drawn yet, by id
+const kept = new Map(); // the jobs that are over but whose rows aren't drawn again yet, by id
 
 export function touchList() {
   touched = Date.now();
@@ -42,7 +42,7 @@ export function touchList() {
 // until the pointer rests, so that no row moves away under a click. Until
 // then the rows of the job that's over stay as they were.
 export function renderLater(job = null) {
-  for (const c of job?.items || []) if (job.to) kept.set(c.uuid, job.to);
+  for (const c of job?.items || []) if (job.to) kept.set(c.uuid, job);
   clearTimeout(waiting);
   const wait = touched + REST_MS - Date.now();
   if (S.pass || wait <= 0) return renderAll();
@@ -323,24 +323,36 @@ function rowHtml(c, withPlace) {
   const section = sectionOf(c) && grouping() !== 'section' ? `<span class="sec" title="Section">${esc(sectionOf(c).name)}</span>` : '';
   const where = esc(placeText(c));
   const mover = (cls, label) => `<button type="button" class="${cls}" data-act="place" aria-haspopup="dialog" title="${where || 'Move to…'}" aria-label="${where ? `${where}. ` : ''}Move ${esc(t)} to…">${label}</button>`;
-  const place = !withPlace ? '' : movable(c) ? mover('cell place', `<span class="pl cut">${where}</span><span class="hint cut">Move to…</span>${icon('down')}`)
-    : `<span class="cell place" title="${where}"><span class="pl cut">${where}</span></span>`;
+  const place = !withPlace ? '' : movable(c) ? mover('cell pull place', `<span class="pl cut">${where}</span><span class="hint cut">Move to…</span>${icon('down')}`)
+    : `<span class="cell pull place" title="${where}"><span class="pl cut">${where}</span></span>`;
   const access = c.artifact && accessText(c);
   // Threads and other people's artifacts can't be moved, so they don't drag.
   return `<div class="row${S.previewId === c.uuid ? ' cur' : ''}${c.unread ? ' unread' : ''}" data-id="${esc(c.uuid)}" tabindex="-1" draggable="${!c.thread && !c.owner}">`
     + (c.owner ? '<span class="tick" title="Only its owner can change it"></span>' : `<label class="tick"><input type="checkbox" data-pick="row" aria-label="Select ${esc(t)}"></label>`)
     + `<span class="mark">${c.unread ? icon('dot', 'Unread', 'dot') : isPinned(c) ? icon('star', 'Pinned', 'star') : ''}</span>`
     + `<span class="title"><span class="t" title="${esc(t)}">${esc(t)}</span>${section}</span>`
-    + (c.artifact ? `<span class="cell cut c-type">${esc(c.typeName)}</span>${place}<span class="cell cut c-proj">${projectsText(c)}</span>`
+    + (c.artifact ? `<span class="cell cut c-type">${esc(c.typeName)}</span>${place}${projectsHtml(c)}`
       + `<span class="cell cut c-open${c.audience === 'public' && !c.owner ? ' open-to-all' : ''}" title="${esc(access)}">${esc(access)}</span>` : place)
     + `<span class="cell cut date" title="${esc(fmtDate(date))}">${esc(fmtDay(date))}</span>`
     + `<span class="acts">${withPlace ? '' : mover('mv', 'Move to…')}<a class="btn open" href="${esc(itemPath(c))}" target="_blank" rel="noopener" draggable="false" title="Open in a new tab" aria-label="Open ${esc(t)} in a new tab">${icon('out')}</a>`
     + `<button type="button" data-act="rowmenu" aria-haspopup="menu" title="Actions" aria-label="Actions for ${esc(t)}">${icon('more')}</button></span></div>`;
 }
 
-// The projects an artifact is in, as its row shows them.
-export function projectsText(a) {
-  return projectsOf(a).map(p => `<span title="${p.kind}">${esc(p.name)}</span>`).join(', ');
+// The projects an artifact is in, as its row shows them. It's also the button to add it to others.
+function projectsHtml(a) {
+  const projects = projectsOf(a);
+  const names = `<span class="pl cut">${projects.map(p => `<span title="${p.kind}">${esc(p.name)}</span>`).join(', ')}</span>`;
+  const all = esc(projects.map(p => p.name).join(', '));
+  if (!addable(a)) return `<span class="cell pull c-proj" title="${all}">${names}</span>`;
+  return `<button type="button" class="cell pull c-proj" data-act="project" aria-haspopup="dialog" title="${all || 'Add to project…'}" aria-label="${all ? `In ${all}. ` : ''}Add ${esc(title(a))} to a project…">`
+    + `${names}<span class="hint cut">Add to…</span>${icon('down')}</button>`;
+}
+
+// Shows them in a row that's drawn already.
+export function showProjects(cell, a) {
+  const focus = cell === focused();
+  cell.outerHTML = projectsHtml(a);
+  if (focus) ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .c-proj`).focus({ preventScroll: true });
 }
 
 // What depends on the selection: the ticks, and the line above the list.
@@ -349,11 +361,12 @@ export function renderSelection() {
   for (const row of ui.list.querySelectorAll('.row')) {
     const on = picked().has(row.dataset.id);
     row.classList.toggle('sel', on);
-    const to = going.get(row.dataset.id);
-    row.classList.toggle('going', !!to);
-    row.querySelector('.place, .mv')?.setAttribute('data-to', to || '');
+    const job = going.get(row.dataset.id);
+    row.classList.toggle('going', !!job);
+    for (const cell of row.querySelectorAll('[data-to]')) cell.removeAttribute('data-to');
+    if (job) row.querySelector(job.cell || '.place, .mv')?.setAttribute('data-to', job.to);
     const box = row.querySelector('[data-pick]');
-    if (box) Object.assign(box, { checked: on, disabled: !!to && !on });
+    if (box) Object.assign(box, { checked: on, disabled: !!job && !on });
   }
   const setBox = (box, ids) => {
     const on = ids.filter(id => picked().has(id)).length;
@@ -387,7 +400,7 @@ export function renderSelection() {
   ui.cols.innerHTML = columns().map(([name, cls]) => `<span${cls ? ` class="${cls}"` : ''}>${name}</span>`).join('');
 
   const items = pickedItems();
-  const acts = n ? TOOLBAR[kind].filter(act => !['move', 'pass'].includes(act) || items.every(movable)) : [];
+  const acts = n ? TOOLBAR[kind].filter(act => (act === 'project' ? items.every(addable) : !['move', 'pass'].includes(act) || items.every(movable))) : [];
   const off = {
     resolve: !items.some(resolvable), reopen: !items.some(isResolved), rename: n !== 1, pass: n < 2,
     pin: kind === 'thread' && !!S.sidebarError,

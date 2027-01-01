@@ -171,17 +171,25 @@ function drop(c) {
 // agree. Threads and artifacts are read again at once, except for a change to
 // a single one that leaves nothing to `check`. `undo` makes the job that puts
 // back the items it gets, and `cant` says why there's none. With `keep` the
-// items stay selected.
-export function changeJob(items, { doing, did, work, gone = false, holds = () => !gone, apply = gone ? drop : () => {}, check = gone, undo = null, cant = '', note = '', keep = false }) {
+// items stay selected. `first` runs before anything else, and `reread` reads
+// what `holds` goes by where that isn't the items themselves. `where` ends what
+// the line says while it runs, and `kind`, `to` and `cell` are as in line.js.
+export function changeJob(items, how) {
+  const {
+    doing, where = '', did, work, gone = false, holds = () => !gone, apply = gone ? drop : () => {}, check = gone, undo = null, cant = '', note = '',
+    first = null, reread = null, kind = doing, to = `${doing}…`, cell = '', keep = false,
+  } = how;
   assert(items.length > 0, 'a change needs something to change');
   const noun = nounFor(items);
   return {
-    doing: `${doing} ${plural(items.length, noun)}`,
+    doing: `${doing} ${plural(items.length, noun)}${where}`,
     items,
-    kind: doing,
-    to: `${doing}…`,
+    kind,
+    to,
+    cell,
     keep,
     run: async progress => {
+      await first?.();
       const todo = items.map(current).filter(c => c && !holds(c));
       if (!todo.length) return { text: `There was nothing left to change. ${note}`.trim(), quiet: true };
       const run = await runSteps({ ui: progress, steps: todo, label: title, gap: WRITE_GAP_MS, work });
@@ -189,7 +197,7 @@ export function changeJob(items, { doing, did, work, gone = false, holds = () =>
       for (const c of sent) apply(c);
       const checked = check || items.length > 1; // what one chat's title or mark says isn't worth reading the whole list for
       if (noun === 'chat') expect(doing, sent, c => !c || holds(c), gone ? 'still show in claude.ai’s list' : 'still show as before in claude.ai’s list', checked);
-      const fresh = noun !== 'chat' && checked && sent.length ? await readAgain(todo) : null;
+      const fresh = noun !== 'chat' && checked && sent.length ? await readAgain(todo, reread) : null;
       const done = fresh ? sent.filter(c => !fresh.has(c.uuid) || holds(fresh.get(c.uuid))) : sent;
       for (const c of todo) Object.assign(c, fresh?.get(c.uuid)); // a thread of a project that isn't open has no other copy
       return report({
@@ -198,7 +206,7 @@ export function changeJob(items, { doing, did, work, gone = false, holds = () =>
           ...run.failed.map(f => ({ item: f.step, error: f.error })),
           ...sent.filter(c => !done.includes(c)).map(item => ({ item, error: new Error(`It still shows ${gone ? '' : 'as before '}in claude.ai’s list.`) })),
         ],
-        again: left => changeJob(left, { doing, did, work, gone, holds, apply, check, undo, cant, keep }),
+        again: left => changeJob(left, { ...how, note: '' }),
         undo: undo ? { job: () => undo(done) } : cant ? { cant } : null,
       });
     },

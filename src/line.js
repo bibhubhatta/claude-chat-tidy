@@ -19,6 +19,7 @@ import { refocus, refreshPreview } from './preview.js';
 //   doing   what it does, as "Moving 4 chats to “Garden”"
 //   items   what it changes
 //   to      what their rows say meanwhile, as "→ Garden"
+//   cell    the selector of the cell that says it, if it isn't the one for where they are
 //   kind    what it changes about them: a later job of the kind can solve this one's problem
 //   keep    whether they stay selected
 //   of      the job it tries again, if it does that
@@ -71,9 +72,9 @@ export function whenIdle() {
   return idle;
 }
 
-// What the rows of items on their way say, by id.
+// The jobs that items are on their way in, by id. Their rows say so.
 export function onTheWay() {
-  return new Map([running, ...queue].filter(Boolean).flatMap(job => job.items.map(c => [c.uuid, job.to])));
+  return new Map([running, ...queue].filter(Boolean).flatMap(job => job.items.map(c => [c.uuid, job])));
 }
 
 // Undoes the last change, or else the one a job made. One that's still on its
@@ -95,6 +96,7 @@ function undo(change) {
     items: change.items,
     kind: change.of?.kind,
     to: 'Undoing…',
+    cell: change.of?.cell,
     undoes: change,
     run: async progress => {
       const more = 'Undo one more';

@@ -16,7 +16,7 @@ export const S = {
   sidebarError: '',     // why they didn't load, if they didn't
   threadCounts: new Map(), // Cowork project id -> how many threads it has, once read
   threadArtifacts: new Map(), // Cowork project id -> ids of the artifacts made in its threads, once read
-  fileArtifacts: new Map(), // Cowork project id -> ids of the artifacts among its files, once read
+  fileArtifacts: new Map(), // Cowork project id -> the artifacts among its files, once read: id -> the paths of its links
   channelsRead: false,  // whether the reads for these three are over
   countSeq: 0,
   threads: [],          // the threads of one Cowork project, read when it's opened

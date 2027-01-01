@@ -106,9 +106,24 @@ export function folderOf(a) {
 export function projectsOf(a) {
   const chats = S.chats.filter(c => c.started_with === a.uuid && c.project_uuid);
   return [
-    ...S.channels.filter(ch => [S.threadArtifacts, S.fileArtifacts].some(known => known.get(ch.id)?.has(a.uuid))).map(ch => ({ id: ch.id, kind: 'Cowork project', name: ch.name })),
+    ...S.channels.filter(ch => inChannel(a, ch)).map(ch => ({ id: ch.id, kind: 'Cowork project', name: ch.name })),
     ...new Map(chats.map(c => [c.project_uuid, { id: c.project_uuid, kind: 'Project', name: projectName(c) }])).values(),
   ];
+}
+
+export function inChannel(a, ch) {
+  return [S.threadArtifacts, S.fileArtifacts].some(known => !!known.get(ch.id)?.has(a.uuid));
+}
+
+// Whether an artifact can be taken out of a Cowork project. claude.ai keeps
+// showing one in the project whose thread made it.
+export function filedIn(a, ch) {
+  return inChannel(a, ch) && !S.threadArtifacts.get(ch.id)?.has(a.uuid);
+}
+
+// Whether there are projects an item can be added to. claude.ai has that for artifacts and Cowork projects.
+export function addable(c) {
+  return !!c.artifact && !c.owner && openChannels().length > 0;
 }
 
 // The Cowork projects whose artifacts aren't all known.
@@ -258,7 +273,7 @@ export function isShared(x) {
   return x.artifact ? !!x.owner || !!audienceName(x) || !!folderOf(x)?.shared : x.is_private === false || !!x.shared;
 }
 
-// The Cowork projects the person can pick to import chats into.
+// The Cowork projects the person can pick to import chats into or add artifacts to.
 export function openChannels() {
   return unhidden(S.channels).filter(ch => !closed(ch));
 }

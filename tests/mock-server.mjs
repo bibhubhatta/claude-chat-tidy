@@ -7,6 +7,7 @@
 // The page at / sets the lastActiveOrg cookie and loads the userscript, built
 // from src/ on each load, the way a userscript manager would on claude.ai.
 
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { buildScript } from '../build.mjs';
@@ -207,7 +208,7 @@ export async function startMockServer({ port = 0 } = {}) {
         org.channels.set(channel.id, channel);
         return reply(200, { channel: channelItem(channel, true) });
       }
-      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|mark_read|threads|files:list)(?:\/([^/]+))?)?$/);
+      const ch = u.pathname.match(/^\/v1\/code\/channels\/([^/:]+)(?:\/(archive|unarchive|mark_read|threads|files:(?:list|open|write|delete))(?:\/([^/]+))?)?$/);
       if (ch) {
         const channel = org.channels.get(ch[1]);
         if (!channel) return reply(404, notFound(`channel ${ch[1]} not found`));
@@ -392,6 +393,8 @@ export async function startMockServer({ port = 0 } = {}) {
       org.artifacts.set(made.id, made);
       return reply(200, { slug: made.id, title: made.title });
     }
+    const access = path.match(/^(perm|agent-space-resolve|agent-space)\/([^/]+)(?:\/([^/]+))?$/);
+    if (access) return accessCall(req, entry, res, reply, body, org, ...access.slice(1));
     const [, act, id] = path.match(/^(?:(retitle|favorite|duplicate|trash\/artifacts)\/)?([^/]+)$/) || [];
     const artifact = org.artifacts.get(id);
     if (!artifact) return reply(404, { error: 'not_found', reason: 'not_found' });
@@ -407,7 +410,7 @@ export async function startMockServer({ port = 0 } = {}) {
         artifact.starred = req.method === 'POST';
         return done();
       case 'POST duplicate': {
-        const copy = { ...artifact, id: newArtifactId(), title: `${artifact.title} (Copy)`, folder: null, audience: 'owner', starred: false, updated_at: new Date().toISOString() };
+        const copy = { ...artifact, id: newArtifactId(), title: `${artifact.title} (Copy)`, folder: null, audience: 'owner', starred: false, roles: new Map(), updated_at: new Date().toISOString() };
         org.artifacts.set(copy.id, copy);
         return reply(200, { slug: copy.id, title: copy.title, source_title: artifact.title });
       }
@@ -422,6 +425,41 @@ export async function startMockServer({ port = 0 } = {}) {
       default:
         return reply(405, { error: 'method not allowed' });
     }
+  }
+
+  // Calls on who can open an artifact: the Claude of each Cowork project has an id of its own there.
+  function accessCall(req, entry, res, reply, body, org, call, id, of) {
+    const artifact = org.artifacts.get(id);
+    if (!artifact) return reply(404, { error: 'not_found', reason: 'not_found' });
+    const channels = [...org.channels.values()];
+    const maker = channels.find(ch => ch.threads.some(t => t.messages.some(m => m.attached_outputs?.some(o => o.frame_slug === id))));
+    if (call === 'perm' && req.method === 'GET') {
+      const withRole = (...roles) => [...artifact.roles].filter(([, role]) => roles.includes(role)).map(([claude]) => claude);
+      return reply(200, {
+        owner_account: PEOPLE[0].uuid, read: { mode: 'owner' }, compartment: null, projectsEnabled: org.sharing.on, spaceEditorsEnabled: org.sharing.editors,
+        agent_space_readers: withRole('reader', 'viewer'), agent_space_writers: withRole('writer', 'editor'),
+        agent_space_viewers: withRole('viewer'), agent_space_editors: withRole('editor'),
+        origin_agent_space: maker?.claude ?? null,
+      });
+    }
+    if (call === 'agent-space-resolve') {
+      const channel = org.channels.get(of);
+      return reply(200, channel && !org.sharing.denied ? { outcome: 'granted', agent_uuid: channel.claude.toUpperCase() } : { outcome: 'denied' });
+    }
+    if (call === 'agent-space' && channels.some(ch => ch.claude === of)) {
+      if (req.method === 'PUT') {
+        if (!['reader', 'editor'].includes(body?.role) || (body.role === 'editor' && !org.sharing.editors)) return reply(409, { error: 'frame_space_level_unavailable' });
+        artifact.roles.set(of, body.role);
+        return reply(200, { role: body.role });
+      }
+      if (req.method === 'DELETE') {
+        artifact.roles.delete(of);
+        entry.status = 204;
+        res.writeHead(204);
+        return res.end();
+      }
+    }
+    return reply(404, { error: 'not_found', reason: 'not_found' });
   }
 
   // Calls on the folders of the artifact library, and moves between them.
@@ -494,8 +532,24 @@ export async function startMockServer({ port = 0 } = {}) {
     if (call === 'POST files:list') {
       const start = Number(body?.cursor || 0);
       const end = start + Math.min(body?.limit, pageSize.files);
-      const entries = channel.files.slice(start, end).map(path => ({ created_at: channel.created_at, is_directory: false, mounted_path: `/mnt/project-files/${path}`, path, size_bytes: '196' }));
+      const entries = channel.files.slice(start, end).map(path => fileEntry(channel, path));
       return reply(200, { cursor: end < channel.files.length ? String(end) : '', entries });
+    }
+    if (call === 'POST files:write') {
+      // One answer per file. It doesn't write over a file unless asked to.
+      const results = body.files.map(f => {
+        if (channel.files.includes(f.path) && !f.overwrite) return { path: f.path, error_reason: 'project_file_write_rejected' };
+        channel.files.push(f.path);
+        channel.texts.set(f.path, Buffer.from(f.content, 'base64').toString('utf8'));
+        return { path: f.path, entry: fileEntry(channel, f.path) };
+      });
+      return reply(200, { results });
+    }
+    if (call === 'POST files:open' || call === 'POST files:delete') {
+      if (!channel.files.includes(body?.path)) return reply(404, notFound('file not found'));
+      if (part === 'files:open') return reply(200, { content: channel.texts.get(body.path) ?? linkText(channel, body.path) });
+      channel.files.splice(channel.files.indexOf(body.path), 1);
+      return reply(200, {});
     }
     if (call === 'POST mark_read') {
       const marked = channel.threads.find(t => t.id === body?.thread_id);
@@ -556,8 +610,8 @@ export async function startMockServer({ port = 0 } = {}) {
       settings.entries[key] = JSON.stringify({ ...entry, state: { ...entry.state, ...change } });
       settings.version++;
     },
-    // Listing files is a read, though claude.ai makes it a POST.
-    writes: () => log.filter(e => e.method !== 'GET' && !e.path.endsWith('/files:list')),
+    // Listing and opening files are reads, though claude.ai makes them a POST.
+    writes: () => log.filter(e => e.method !== 'GET' && !/\/files:(list|open)$/.test(e.path)),
     close: () => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }),
   };
 }
@@ -583,6 +637,7 @@ function createOrgs() {
     //   polls      how many reads report it running before it settles
     //   state, error_code, failedStep ([name, error_code])  how it settles
     settings: { version: 1, entries: sidebarSettings() },
+    sharing: { on: true, editors: true, denied: false }, // whether artifacts can be shared with Cowork projects, and with the right to edit
     artifacts: new Map(),
     sharedArtifacts: new Map(),
     trash: { on: false, days: 14, artifacts: [] },
@@ -668,6 +723,7 @@ function addThreads(org) {
   });
   makeThread(org.channels.get(CHANNEL.team), { title: 'Launch checklist', body: 'Write a checklist', author: COLLEAGUE, age: 3, made: [ARTIFACT.deck], replies: [[AGENT, 'Done.'], [ME, 'Thanks.']] });
   research.files = ['UPGRADE-NOTES.md', `Colors/Paint colors.${ARTIFACT.paint}.link`];
+  research.texts.set('UPGRADE-NOTES.md', '# Notes');
 }
 
 function addArtifacts(org) {
@@ -679,6 +735,7 @@ function addArtifacts(org) {
   add(ARTIFACT.paint, 'Paint colors', TYPE.docs, 200, { folder: FOLDER.house });
   add(ARTIFACT.tiles, 'Tile calculator', null, 50, { folder: FOLDER.kitchen });
   add(ARTIFACT.untitled, '', null, 60, { picture: false });
+  org.artifacts.get(ARTIFACT.paint).roles.set(org.channels.get(CHANNEL.research).claude, 'editor');
 }
 
 // Shares other people's artifacts with the signed-in person.
@@ -694,6 +751,7 @@ function makeArtifact(id, title, type, { owner = null, age = 0, openedAge, audie
   return {
     id, title, type, owner, audience, starred, description, picture, folder, created_at: at(age + 5), updated_at: at(age),
     last_viewed_at: openedAge === undefined ? undefined : at(openedAge),
+    roles: new Map(), // the Claude of a Cowork project -> what it can do with it
   };
 }
 
@@ -799,10 +857,21 @@ function fromTaggedId(prefix, id) {
 
 function makeChannel(id, name, { members = 1, archived = false, owner = true } = {}) {
   return {
-    id, name, members, owner, threads: [], files: [], messageCount: 0,
+    id, name, members, owner, threads: [], files: [], texts: new Map(), messageCount: 0,
+    claude: `c1a0de00-0000-4000-8000-${createHash('sha1').update(id).digest('hex').slice(0, 12)}`, // its id where it's about who can open an artifact
     archived_at: archived ? '2026-09-01T00:00:00Z' : null,
     created_at: new Date(BASE_TIME - 30 * DAY).toISOString(),
   };
+}
+
+function fileEntry(channel, path) {
+  return { created_at: channel.created_at, is_directory: false, mounted_path: `/mnt/project-files/${path}`, path, size_bytes: '196' };
+}
+
+// The text of the file that puts an artifact in a Cowork project, as claude.ai writes it.
+export function linkText(channel, path) {
+  const id = path.match(/\.([a-z0-9-]+)\.link$/)[1];
+  return `{\n  "type": "claude-artifact-link",\n  "version": 1,\n  "url": "https://claude.ai/code/artifact/${id}",\n  "project": {\n    "id": "${channel.id}"\n  }\n}\n`;
 }
 
 // What claude.ai's thread_import_check answers for a chat.

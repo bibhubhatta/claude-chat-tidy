@@ -4,7 +4,7 @@ import { NO_SHARED_CONVERT, NOT_ALLOWED, OWNER_ONLY } from './constants.js';
 import { S, ui } from './state.js';
 import { assert, esc, plural } from './util.js';
 import {
-  channelPath, convertible, folderPath, folderView, isResolved, itemPath, markLabel, noFolderDelete, noSections, nounFor,
+  addable, channelPath, convertible, folderPath, folderView, isResolved, itemPath, markLabel, noFolderDelete, noSections, nounFor,
   openChannels, pickedItems, pinLabel, resolvable, sectionOf, title,
 } from './lookup.js';
 import { guard } from './actions.js';
@@ -16,7 +16,7 @@ import { importChats } from './import.js';
 import { later } from './line.js';
 import { fileJob } from './move.js';
 import { startPass } from './pass.js';
-import { openPicker } from './picker.js';
+import { fileIn, openPicker, placesFor } from './picker.js';
 import { refocus } from './preview.js';
 import { deleteProject } from './projects.js';
 
@@ -141,6 +141,7 @@ function artifactMenu(artifacts) {
   const one = artifacts.length === 1;
   if (artifacts[0].owner) return [{ head: title(artifacts[0]) }, { label: 'Open in new tab ↗', href: itemPath(artifacts[0]) }];
   const inFolder = artifacts.filter(a => a.folder);
+  const inProjects = placesFor(artifacts, true).filter(p => p.out);
   const hidden = artifacts.filter(a => !S.visible.includes(a.uuid)).length;
   return [
     { head: one ? title(artifacts[0]) : `${plural(artifacts.length, 'selected artifact')}${hidden ? ` (${hidden} not shown)` : ''}` },
@@ -148,6 +149,9 @@ function artifactMenu(artifacts) {
     S.folders && { label: 'Move to…', run: (at, row) => openPicker(at, artifacts, row) },
     S.folders && !one && { label: 'Go through one by one', run: () => startPass(artifacts, true) },
     inFolder.length && { label: 'Remove from folder', run: () => takeOut('folder', inFolder, artifacts) },
+    addable(artifacts[0]) && { label: 'Add to project…', run: (at, row) => openPicker(at, artifacts, row, true) },
+    inProjects.length === 1 && { label: `Remove from “${inProjects[0].name}”`, run: () => later(fileIn(inProjects[0], artifacts), artifacts) },
+    inProjects.length > 1 && { label: 'Remove from project…', run: (at, row) => openPicker(at, artifacts, row, true) },
     { label: 'Rename…', run: () => renameOne(artifacts[0]), disabled: !one },
     { label: pinLabel(artifacts), run: () => pinItems(artifacts) },
     { label: 'Duplicate', run: () => duplicateArtifacts(artifacts) },

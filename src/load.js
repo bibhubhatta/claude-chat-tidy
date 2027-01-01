@@ -13,7 +13,7 @@ import {
 } from './api.js';
 import { begin, guard } from './actions.js';
 import { addProblem, checkChanges, renderLine } from './line.js';
-import { hideBanner, projectsText, renderAll, renderList, renderSide, setStatus } from './list.js';
+import { hideBanner, renderAll, renderList, renderSide, setStatus, showProjects } from './list.js';
 import { closePreview, factsHtml } from './preview.js';
 
 export function start() {
@@ -153,13 +153,14 @@ export async function readArtifacts(withShared = false) {
 // Reads the list these threads or artifacts are in again, after a change to
 // them that claude.ai accepted. Answers what's in it, by id. When it can't be
 // read, the line says so, the answer is null, and the list shows the change
-// as it was made here.
-export async function readAgain(items) {
+// as it was made here. `more` reads anything else the change was about.
+export async function readAgain(items, more = null) {
   const channel = items[0].thread ? items[0].channel : null;
   const list = channel || 'artifacts';
   const forgetOld = () => { S.problems = S.problems.filter(p => p.unread !== list); };
   try {
     const fresh = channel ? await rereadThreads(channel) : await readArtifacts().then(() => S.artifacts);
+    await more?.();
     forgetOld();
     return new Map(fresh.map(c => [c.uuid, c]));
   } catch (e) {
@@ -167,7 +168,7 @@ export async function readAgain(items) {
     const what = channel ? 'threads' : 'artifacts';
     addProblem({
       text: `The change is made, but the ${what} couldn’t be read again to check it. ${e.message}`,
-      again: () => ({ doing: `Reading the ${what} again`, items: [], run: async () => { await readAgain(items); return {}; } }),
+      again: () => ({ doing: `Reading the ${what} again`, items: [], run: async () => { await readAgain(items, more); return {}; } }),
       unread: list,
     });
     return null;
@@ -284,7 +285,7 @@ export async function readChannels() {
       const answer = await read(S.org, id);
       while (S.drag && showsProjectGroups()) await sleep(READ_GAP_MS); // showing it can move rows
       if (seq !== S.countSeq) return;
-      show(id, answer);
+      if (!known.has(id)) show(id, answer); // or a change has read it since
     } catch (e) {
       if (e.status === 401) return; // signed out, so the rest would fail too
     }
@@ -321,7 +322,7 @@ function markArtifacts(ids) {
   if (found.length && showsProjectGroups()) renderList();
   for (const a of found) {
     const cell = ui.list.querySelector(`.row[data-id="${CSS.escape(a.uuid)}"] .c-proj`);
-    if (cell) cell.innerHTML = projectsText(a);
+    if (cell) showProjects(cell, a);
     if (S.previewId === a.uuid) ui.preview.querySelector('.facts').innerHTML = factsHtml(a);
   }
 }

@@ -4,7 +4,7 @@ import { crc32 } from 'node:zlib';
 import {
   startMockServer, TEAM_ORG, PERSONAL_ORG, PROJECT, CHANNEL, TEAM_CHAT_COUNT,
   BRANCHED_CHAT, UNTITLED_CHAT, DUPLICATE_TITLE_CHATS, FILES_LEFT_OUT_CHAT, ROUTINES_CHAT, NEVER_ANSWERED, ARTIFACT_CHAT, DELETE_DAYS, SIDEBAR, PINS,
-  ARTIFACT, THEIRS, TYPE, FOLDER, artifactPath, chatId, memberId, shareWithMe,
+  ARTIFACT, THEIRS, TYPE, FOLDER, artifactPath, chatId, linkText, memberId, shareWithMe,
 } from './mock-server.mjs';
 
 const DAY = 86_400_000;
@@ -2261,7 +2261,7 @@ test('100. preview an artifact and open it from the menu', async ({ page }) => {
   await row(page, ARTIFACT.budget).click({ button: 'right' });
   await expect(menu(page).locator('.mhead')).toHaveText('Kitchen budget');
   await expect(menuItem(page, 'Open in new tab')).toHaveAttribute('href', artifactPath(ARTIFACT.budget));
-  await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in new tab ↗', 'Move to…', 'Rename…', 'Pin', 'Duplicate', 'Delete…']);
+  await expect(menu(page).getByRole('menuitem')).toHaveText(['Open in new tab ↗', 'Move to…', 'Add to project…', 'Rename…', 'Pin', 'Duplicate', 'Delete…']);
 });
 
 test('101. artifacts are read page by page', async ({ page }) => {
@@ -2582,7 +2582,7 @@ test('115. deleting a folder keeps what is in it', async ({ page }) => {
 
 // ---------------------------------------------------------------- the projects of artifacts
 
-const projectTags = (page, id) => row(page, id).locator('.c-proj span');
+const projectTags = (page, id) => row(page, id).locator('.c-proj .pl span');
 const fileLists = () => mock.log.filter(e => e.path.endsWith('/files:list'));
 
 test('116. artifacts show the projects they are in', async ({ page }) => {
@@ -3208,7 +3208,7 @@ test('138. undo renames, marks, pins and folders too', async ({ page }) => {
   await pickPlace(page, 'House');
   await expect(line(page)).toContainText('1 artifact moved to “House”.');
   await undoButton(page).click();
-  await expect(row(page, ARTIFACT.tiles).locator('.pl')).toHaveText('House / Kitchen');
+  await expect(placeOf(page, ARTIFACT.tiles)).toHaveText('House / Kitchen');
   expect(moves().map(m => [m.from, m.to])).toEqual([[FOLDER.kitchen, FOLDER.house], [FOLDER.house, FOLDER.kitchen]]);
   await action(page, 'pin').click();
   await expect(line(page)).toContainText('1 artifact pinned.');
@@ -4063,7 +4063,7 @@ test('174. a change that can’t be checked still counts as made', async ({ page
   await pickPlace(page, 'Kitchen');
   await expect(line(page)).toContainText('2 artifacts moved to “House / Kitchen”.');
   await expect(unread).toBeVisible();
-  await expect(row(page, ARTIFACT.budget).locator('.pl')).toHaveText('House / Kitchen');
+  await expect(placeOf(page, ARTIFACT.budget)).toHaveText('House / Kitchen');
   await undoButton(page).click();
   await expect(line(page)).toContainText('2 artifacts moved back.');
   expect(where()).toEqual(before);
@@ -4323,4 +4323,325 @@ test('186. headings are over their columns, or left out', async ({ page }) => {
     await page.setViewportSize({ width, height: 720 });
     await expect.poll(async () => aligned(await offsets()), `chats at ${width}`).toBe(true);
   }
+});
+
+// ---------------------------------------------------------------- artifacts in Cowork projects
+
+const linkOf = id => `artifact.${id}.link`;
+const projectCell = (page, id) => row(page, id).locator('.c-proj');
+const roleIn = (id, ch) => artifacts().get(id).roles.get(channel(ch).claude);
+// What was sent to claude.ai, short: "PUT agent-space" gives access, "POST files:write" adds the link.
+const sent = () => mock.writes().map(w => `${w.method} ${w.path.match(/files:\w+|agent-space/)?.[0] ?? w.path}`);
+const filesRead = async page => {
+  await expect.poll(() => fileLists().length).toBe(Object.keys(CHANNEL).length);
+  await expect(projectTags(page, ARTIFACT.paint)).toHaveText(['Research notes']);
+};
+
+test('187. add an artifact to a Cowork project from its row, and undo it', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit } = ARTIFACT;
+  mock.delay({ method: 'POST', path: 'files:write', ms: 400 });
+  await projectCell(page, visit).click();
+  await expect(picker(page).locator('.ttl')).toHaveText('Cowork projects of 1 artifact');
+  await expect(picker(page).locator('.oh')).toHaveText(['Add to']);
+  await expect(picker(page).locator('.op')).toHaveText(['Research notes', /Team launch/]); // not the archived one
+  await expect(picker(page)).toContainText('The project’s Claude gets access too');
+  expect(mock.writes()).toEqual([]);
+  await option(page, 'Research notes').click();
+  await expect(projectCell(page, visit)).toHaveAttribute('data-to', '→ Research notes');
+  await expect(row(page, visit).locator('.place')).not.toHaveAttribute('data-to');
+  await expect(line(page)).toContainText('1 artifact added to “Research notes”.');
+  await expect(projectTags(page, visit)).toHaveText(['Research notes']);
+  // As claude.ai does it: access for the project's Claude, then a link among its files.
+  const [share, write] = mock.writes();
+  expect([share.method, share.path, share.body]).toEqual(['PUT', `/api/frame/agent-space/${visit}/${channel(CHANNEL.research).claude}`, { role: 'editor' }]);
+  expect([write.method, write.path, write.body.files.length, write.body.files[0].path, write.body.files[0].overwrite])
+    .toEqual(['POST', `/v1/code/channels/${CHANNEL.research}/files:write`, 1, linkOf(visit), false]);
+  expect(Buffer.from(write.body.files[0].content, 'base64').toString()).toBe(linkText(channel(CHANNEL.research), linkOf(visit)));
+  expect(mock.writes()).toHaveLength(2);
+
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('1 artifact taken out of “Research notes”.');
+  await expect(projectTags(page, visit)).toHaveCount(0);
+  expect(sent().slice(2)).toEqual(['POST files:delete', 'DELETE agent-space']);
+  expect(channel(CHANNEL.research).files).not.toContain(linkOf(visit));
+  expect(roleIn(visit, CHANNEL.research)).toBeUndefined();
+});
+
+test('188. take an artifact out of a Cowork project, and undo it', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { paint } = ARTIFACT;
+  const path = channel(CHANNEL.research).files[1];
+  await row(page, paint).locator('.t').click();
+  await expect(fact(page, 'Cowork')).toHaveText('Research notes');
+  await row(page, paint).click({ button: 'right' });
+  await menuItem(page, 'Remove from “Research notes”').click();
+  await expect(line(page)).toContainText('1 artifact taken out of “Research notes”.');
+  await expect(projectTags(page, paint)).toHaveCount(0);
+  await expect(fact(page, 'Cowork')).toHaveCount(0);
+  expect(channel(CHANNEL.research).files).toEqual(['UPGRADE-NOTES.md']);
+  expect(roleIn(paint, CHANNEL.research)).toBeUndefined();
+  expect(artifacts().has(paint)).toBe(true);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('1 artifact put back in “Research notes”.');
+  await expect(projectTags(page, paint)).toHaveText(['Research notes']);
+  expect(channel(CHANNEL.research).files).toEqual(['UPGRADE-NOTES.md', path]); // where it was, with the access it had
+  expect(roleIn(paint, CHANNEL.research)).toBe('editor');
+});
+
+test('189. several artifacts go to a Cowork project at once, and some may be there', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit, budget, paint, ideas } = ARTIFACT;
+  await selectChats(page, [visit, budget, paint, ideas]);
+  await action(page, 'project').click();
+  await expect(picker(page).locator('.oh')).toHaveText(['Take out of', 'Add to']);
+  await expect(picker(page).locator('.op')).toHaveText(['Research notesTake out', 'Research notes', /Team launch/]);
+  await picker(page).locator('.op').nth(1).click();
+  await expect(line(page)).toContainText('2 artifacts added to “Research notes”. 2 artifacts were already there.');
+  await expect(page.locator('#count')).toHaveText('');
+  for (const id of [visit, budget]) await expect(projectTags(page, id)).toHaveText(['Research notes']);
+
+  // All of them can be taken out but the one that was made there.
+  await selectChats(page, [visit, budget, paint, ideas]);
+  await fromMore(page, 'Remove from “Research notes”');
+  await expect(line(page)).toContainText('3 artifacts taken out of “Research notes”.');
+  for (const id of [visit, budget, paint]) await expect(projectTags(page, id)).toHaveCount(0);
+  await expect(projectTags(page, ideas)).toHaveText(['Research notes', 'Field Management app']);
+  expect(channel(CHANNEL.research).files).toEqual(['UPGRADE-NOTES.md']);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('3 artifacts put back in “Research notes”.');
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('2 artifacts taken out of “Research notes”.');
+  for (const id of [visit, budget]) await expect(projectTags(page, id)).toHaveCount(0);
+  await expect(projectTags(page, paint)).toHaveText(['Research notes']);
+});
+
+test('190. adding to a shared Cowork project asks first', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit, deck } = ARTIFACT;
+  await projectCell(page, visit).click();
+  await option(page, 'Team launch').click();
+  await expect(picker(page).locator('[data-f=sharedwarn]')).toContainText('may be able to see this artifact once it’s in it');
+  await picker(page).getByRole('button', { name: 'Back' }).click();
+  expect(mock.writes()).toEqual([]);
+  await option(page, 'Team launch').click();
+  await picker(page).getByRole('button', { name: 'Add to shared project' }).click();
+  await expect(line(page)).toContainText('1 artifact added to “Team launch”.');
+  await expect(projectTags(page, visit)).toHaveText(['Team launch']);
+  // It's in several at once.
+  await projectCell(page, visit).click();
+  await option(page, 'Research notes').click();
+  await expect(projectTags(page, visit)).toHaveText(['Research notes', 'Team launch']);
+  await row(page, visit).click({ button: 'right' });
+  await menuItem(page, 'Remove from project…').click();
+  await expect(picker(page).locator('.op')).toHaveText(['Research notesTake out', 'Team launchTake out']);
+  await page.keyboard.press('Escape');
+
+  // The one made there stays there, and hidden projects aren't offered.
+  await projectCell(page, deck).click();
+  await expect(option(page, 'Team launch')).toBeDisabled();
+  await expect(picker(page).locator('.oh')).toHaveText(['Add to']);
+  await page.keyboard.press('Escape');
+  await hideShared(page).check();
+  await projectCell(page, visit).click();
+  await expect(picker(page).locator('.op')).toHaveText(['Research notesTake out']);
+});
+
+test('191. add artifacts to a new Cowork project', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit, budget } = ARTIFACT;
+  mock.delay({ method: 'POST', path: '/v1/code/channels', ms: 300 });
+  for (const id of [visit, budget]) { // the second finds the one that the first makes
+    await projectCell(page, id).click();
+    await page.keyboard.type('Garden');
+    await expect(picker(page).locator('.op')).toHaveText(['New Cowork project “Garden”Private']);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+  }
+  for (const id of [visit, budget]) await expect(projectTags(page, id)).toHaveText(['Garden']);
+  const made = [...mock.org(TEAM_ORG).channels.values()].filter(ch => ch.name === 'Garden');
+  expect(made.map(ch => ch.files)).toEqual([[linkOf(visit), linkOf(budget)]]);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('1 artifact taken out of “Garden”. The new Cowork project “Garden” stays.');
+  await expect(projectTags(page, budget)).toHaveCount(0);
+  await expect(projectTags(page, visit)).toHaveText(['Garden']);
+  await chatTab(page).click();
+  await expect(nav(page, made[0].id)).toBeVisible();
+});
+
+test('192. what fails on the way in or out of a Cowork project is put right', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit, paint } = ARTIFACT;
+  // The link isn't accepted, so the access that was given goes again.
+  mock.fail({ method: 'POST', path: 'files:write', status: 200, body: { results: [{ path: linkOf(visit), error_reason: 'project_files_full' }] } });
+  await projectCell(page, visit).click();
+  await option(page, 'Research notes').click();
+  await expect(problem(page)).toContainText('1 artifact wasn’t added to “Research notes”. claude.ai didn’t put it in the project (project_files_full).');
+  expect(sent()).toEqual(['PUT agent-space', 'POST files:write', 'DELETE agent-space']);
+  expect(roleIn(visit, CHANNEL.research)).toBeUndefined();
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(line(page)).toContainText('1 artifact added to “Research notes”.');
+  await expect(problem(page)).toHaveCount(0);
+  expect(roleIn(visit, CHANNEL.research)).toBe('editor');
+
+  // The access can't be taken, so the link goes back.
+  const { files } = channel(CHANNEL.research);
+  const before = [...files].sort();
+  mock.fail({ method: 'DELETE', path: 'agent-space', status: 500 });
+  await projectCell(page, paint).click();
+  await option(page, 'Research notes').click();
+  await expect(problem(page)).toContainText('1 artifact wasn’t taken out of “Research notes”.');
+  expect([...files].sort()).toEqual(before);
+  await expect(projectTags(page, paint)).toHaveText(['Research notes']);
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(line(page)).toContainText('1 artifact taken out of “Research notes”.');
+  expect(roleIn(paint, CHANNEL.research)).toBeUndefined();
+});
+
+test('193. the project’s Claude gets only the access it lacks, and loses only what it was given', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit, budget, tiles, untitled } = ARTIFACT;
+  const { sharing } = mock.org(TEAM_ORG);
+  const addTo = async id => {
+    mock.log.length = 0;
+    await projectCell(page, id).click();
+    await option(page, 'Research notes').click();
+    await expect(projectTags(page, id)).toHaveText(['Research notes']);
+    await expect(line(page)).toContainText('1 artifact added to “Research notes”.');
+  };
+  artifacts().get(visit).roles.set(channel(CHANNEL.research).claude, 'reader');
+  await addTo(visit);
+  expect(sent()).toEqual(['POST files:write']);
+  await undoButton(page).click();
+  await expect(projectTags(page, visit)).toHaveCount(0);
+  expect(sent()).toEqual(['POST files:write', 'POST files:delete']);
+  expect(roleIn(visit, CHANNEL.research)).toBe('reader');
+
+  sharing.editors = false;
+  await addTo(budget);
+  expect(roleIn(budget, CHANNEL.research)).toBe('reader');
+  sharing.denied = true;
+  await addTo(tiles);
+  expect(sent()).toEqual(['POST files:write']);
+  sharing.on = false;
+  await addTo(untitled);
+  expect(sent()).toEqual(['POST files:write']);
+});
+
+test('194. a file that isn’t claude.ai’s own link stays', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { paint } = ARTIFACT;
+  const { files, texts } = channel(CHANNEL.research);
+  texts.set(files[1], 'My own notes about it');
+  await projectCell(page, paint).click();
+  await option(page, 'Research notes').click();
+  await expect(problem(page)).toContainText('claude.ai keeps it there in a way this script doesn’t know. Take it out in claude.ai.');
+  expect(mock.writes()).toEqual([]);
+  expect(files).toHaveLength(2);
+  expect(roleIn(paint, CHANNEL.research)).toBe('editor');
+
+  // One that was added from elsewhere meanwhile is left as it is, and so is it by Undo.
+  files.push(linkOf(ARTIFACT.visit));
+  await projectCell(page, ARTIFACT.visit).click();
+  await option(page, 'Research notes').click();
+  await expect(projectTags(page, ARTIFACT.visit)).toHaveText(['Research notes']);
+  await undoButton(page).click();
+  await expect(line(page)).toContainText('Nothing was taken out: it was in the project before.');
+  expect(files).toContain(linkOf(ARTIFACT.visit));
+});
+
+test('195. the dropdown for projects is there where it’s of use', async ({ page }) => {
+  await openArtifacts(page);
+  for (const [width, shown] of [[1440, true], [1180, true], [1000, true], [700, false]]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect(projectCell(page, ARTIFACT.visit)).toBeVisible({ visible: shown });
+    await expect(page.locator('#cols .c-proj')).toBeVisible({ visible: shown });
+  }
+  await row(page, ARTIFACT.visit).click({ button: 'right' }); // the menu has it at any width
+  await expect(menuItem(page, 'Add to project…')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // Other people's artifacts only show theirs, and so does everything without a Cowork project to add to.
+  shareWithMe(mock.org(TEAM_ORG));
+  channel(CHANNEL.team).files.push(linkOf(THEIRS.safety));
+  await page.locator('#reload').click();
+  await expect(projectTags(page, THEIRS.safety)).toHaveText(['Team launch']);
+  await expect(row(page, THEIRS.safety).getByRole('button', { name: /project/ })).toHaveCount(0);
+  await page.setViewportSize({ width: 700, height: 720 });
+  await expect(projectCell(page, THEIRS.safety)).toBeHidden();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  mock.fail({ method: 'GET', path: '/v1/code/channels', status: 500 });
+  await page.locator('#reload').click();
+  await expect(projectTags(page, THEIRS.safety)).toHaveCount(0);
+  await expect(projectTags(page, ARTIFACT.ideas)).toHaveText(['Field Management app']);
+  await expect(page.locator('button.c-proj')).toHaveCount(0);
+  await check(page, ARTIFACT.visit);
+  await expect(action(page, 'project')).toBeHidden();
+  await expect(action(page, 'move')).toBeVisible();
+});
+
+test('196. projects can be picked with the keyboard, which takes nothing out by accident', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  const { visit, paint } = ARTIFACT;
+  await projectCell(page, visit).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('combobox', { name: 'Add to project' })).toBeFocused();
+  await page.keyboard.type('rese');
+  await page.keyboard.press('Enter');
+  await expect(line(page)).toContainText('1 artifact added to “Research notes”.');
+  await expect(row(page, visit)).toBeFocused();
+  await projectCell(page, paint).focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('rese');
+  await expect(picker(page).locator('.op')).toHaveText(['Research notesTake out', 'New Cowork project “rese”Private']);
+  await expect(picker(page).locator('.op.hi')).toHaveCount(0);
+  await page.keyboard.press('Enter');
+  await expect(picker(page)).toBeVisible();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(line(page)).toContainText('1 artifact taken out of “Research notes”.');
+});
+
+test('197. a list of files read before a change doesn’t hide it', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  await page.route(`**/${CHANNEL.research}/files:list`, async route => {
+    const response = await route.fetch(); // as it is now
+    if (++reads === 1) await held;
+    await route.fulfill({ response });
+  });
+  await page.locator('#reload').click();
+  await expect.poll(() => reads).toBe(1);
+  await projectCell(page, ARTIFACT.visit).click();
+  await option(page, 'Research notes').click();
+  await expect(projectTags(page, ARTIFACT.visit)).toHaveText(['Research notes']);
+  release();
+  await expect.poll(() => fileLists().filter(e => e.path.includes(CHANNEL.archived)).length).toBe(2); // it went on to the next
+  await openArtifacts(page, 'artifacts:none'); // draws the rows from what's known now
+  await expect(projectTags(page, ARTIFACT.visit)).toHaveText(['Research notes']);
+});
+
+test('198. an artifact moves between groups as its projects change', async ({ page }) => {
+  await openArtifacts(page);
+  await filesRead(page);
+  await groupMenu(page).selectOption('project');
+  await group(page, 'No project found').locator(`.row[data-id="${ARTIFACT.visit}"] .c-proj`).click();
+  await option(page, 'Research notes').click();
+  await expect(group(page, 'Research notes').locator(`.row[data-id="${ARTIFACT.visit}"]`)).toBeVisible();
+  await expect(group(page, 'No project found').locator(`.row[data-id="${ARTIFACT.visit}"]`)).toHaveCount(0);
+  await undoButton(page).click();
+  await expect(group(page, 'No project found').locator(`.row[data-id="${ARTIFACT.visit}"]`)).toBeVisible();
 });

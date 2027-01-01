@@ -62,6 +62,7 @@ export function buildApp(root) {
           <button type="button" class="link" id="foldall"></button>
           <button type="button" class="link" id="placeacts" aria-haspopup="menu"></button>
           <button type="button" class="verb primary" data-act="move" aria-haspopup="dialog">Move to… <kbd>M</kbd></button>
+          <button type="button" class="verb fold2" data-act="project" aria-haspopup="dialog">Add to project…</button>
           <button type="button" class="verb" data-act="resolve">Resolve</button>
           <button type="button" class="verb" data-act="reopen">Reopen</button>
           <button type="button" class="verb" data-act="archive"></button>
@@ -135,6 +136,7 @@ export function buildApp(root) {
     if (!btn) return;
     if (btn.dataset.act === 'more') openSelectionMenu(btn);
     else if (btn.dataset.act === 'move') openPicker(btn.getBoundingClientRect(), pickedItems());
+    else if (btn.dataset.act === 'project') openPicker(btn.getBoundingClientRect(), pickedItems(), null, true);
     else if (btn.dataset.act === 'pass') startPass(pickedItems(), true);
     else action(btn.dataset.act);
   });
@@ -289,7 +291,7 @@ function onListClick(e) {
   const btn = e.target.closest('[data-act]');
   if (btn && S.held) return;
   if (btn?.dataset.act === 'rowmenu') return openMenuAt(btn, itemMenu(gestureChats(id)), row);
-  if (btn) return openPicker(btn.getBoundingClientRect(), gestureChats(id), id);
+  if (btn) return openPicker(btn.getBoundingClientRect(), gestureChats(id), id, btn.dataset.act === 'project');
   if (itemById(id).owner) return openPreview(id);
   if (e.ctrlKey || e.metaKey) return toggle(row, !picked().has(id), false);
   if (e.shiftKey) return toggle(row, true, true);

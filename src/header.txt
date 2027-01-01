@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Chat Tidy
 // @namespace    claude-chat-tidy
-// @version      0.15.0
+// @version      0.16.0
 // @description  Organize claude.ai chats in bulk: move them into projects and sections, go through them one by one, import them into Cowork projects, archive, pin, rename, export and delete chats and Cowork threads, and manage projects and artifacts.
 // @match        https://claude.ai/*
 // @grant        GM_registerMenuCommand

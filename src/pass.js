@@ -102,7 +102,7 @@ export function renderPass() {
   if (!item()) return go(0); // it's gone from claude.ai meanwhile
   const n = p.items.length;
   const going = onTheWay();
-  const rows = p.items.map(current).map((c, i) => c && { c, i, o: p.out.get(c.uuid), going: going.get(c.uuid) }).filter(Boolean);
+  const rows = p.items.map(current).map((c, i) => c && { c, i, o: p.out.get(c.uuid), going: going.get(c.uuid)?.to }).filter(Boolean);
   for (const r of rows) r.failed = r.o?.kind === 'file' && !r.going && r.o.job.left.length > 0;
   const count = kind => rows.filter(r => r.o?.kind === kind && !r.failed).length;
   const failed = rows.filter(r => r.failed).length;
@@ -156,7 +156,7 @@ function draw() {
   if (p.ask) {
     if (askBox.dataset.id === p.ask.id) return;
     askBox.dataset.id = p.ask.id;
-    askBox.innerHTML = askHtml(p.ask, 1);
+    askBox.innerHTML = askHtml(p.ask, [item()]);
     return void askBox.querySelector('[data-act=back]').focus();
   }
   delete askBox.dataset.id;

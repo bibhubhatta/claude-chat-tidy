@@ -166,22 +166,22 @@ select option { background: var(--pop); }
 .unread .t { font-weight: 650; }
 .sec { color: var(--muted); font-size: 12px; margin-left: auto; white-space: nowrap; flex: none; }
 .cell { font-size: 13px; color: var(--muted); padding-left: 9px; }
-.cell.place { color: var(--ink); }
+.cell.pull { color: var(--ink); }
 .cell.open-to-all { color: var(--warn-ink); font-weight: 600; }
-/* Where a row's item is, which is also the button to move it. */
-span.place { display: flex; min-width: 0; }
-button.place { justify-content: space-between; width: 100%; padding: 0 9px; min-width: 0; font-weight: 400; }
-.place .i { opacity: 0; width: 13px; color: var(--muted); }
-.place :is(.hint, .pl:empty) { display: none; }
-.place .hint { color: var(--muted); }
-.row:is(:hover, :focus-within) button.place { background: var(--pop); box-shadow: inset 0 0 0 1px var(--edge); }
-.row:is(:hover, :focus-within) .place .i { opacity: 1; }
+/* Where a row's item is, which is also the button to move it. An artifact has one for its projects too. */
+span.pull { display: flex; min-width: 0; }
+button.pull { justify-content: space-between; width: 100%; padding: 0 9px; min-width: 0; font-weight: 400; }
+.pull .i { opacity: 0; width: 13px; color: var(--muted); }
+.pull :is(.hint, .pl:empty) { display: none; }
+.pull .hint { color: var(--muted); }
+.row:is(:hover, :focus-within) button.pull { background: var(--pop); box-shadow: inset 0 0 0 1px var(--edge); }
+.row:is(:hover, :focus-within) .pull .i { opacity: 1; }
 .row:is(:hover, :focus-within) .pl:empty + .hint { display: inline; }
 .row.going { color: var(--muted); }
 .row.going > :is(.tick, .mark, .acts) { opacity: .45; }
-.row.going button.place { background: none; box-shadow: none; }
-.row.going .place > * { display: none; }
-.row.going .place::before { content: attr(data-to); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row.going button.pull { background: none; box-shadow: none; }
+.pull[data-to] > * { display: none; }
+.pull[data-to]::before { content: attr(data-to); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acts { display: flex; justify-content: flex-end; padding-right: 10px; }
 .acts :is(button, a) { padding: 0 6px; }
 .acts :is(a, .mv) { visibility: hidden; }
@@ -310,20 +310,20 @@ aside:has(> #preview[hidden]) { display: none; }
   .c-type { display: none; }
 }
 @container (max-width: 1030px) {
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 150px 128px 96px 80px; }
-  .c-proj { display: none; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 140px 160px 96px 80px; }
+  .c-open { display: none; }
 }
 @container (max-width: 900px) {
   :is(.selbar, #list) { --cols: 190px 84px 76px; }
   [data-list=plain] > :is(.selbar, #list) { --cols: 84px 150px; }
-  [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 118px 84px 76px; }
+  [data-list=artifact] > :is(.selbar, #list) { --cols: 120px 126px 94px 76px; }
   .fold1 { display: none; }
 }
 @container (max-width: 700px) {
   :is(.selbar, #list) { --cols: 150px 76px 44px; }
   [data-list=plain] > :is(.selbar, #list) { --cols: 76px 120px; }
   [data-list=artifact] > :is(.selbar, #list) { --cols: 132px 76px 44px; }
-  .sec, .c-open, .fold2, .acts a { display: none; }
+  .sec, :is(.row, .cols) .c-proj, .fold2, .acts a { display: none; }
 }
 @container (max-width: 560px) {
   .tools { flex-wrap: wrap; gap: 4px 2px; padding: 8px 8px 4px; }

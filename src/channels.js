@@ -26,13 +26,20 @@ export async function newChannel() {
   });
   if (!name) return;
   await begin();
-  const res = await api.createChannel(S.org, name);
+  await createChannel(name);
   noUndo('A new Cowork project isn’t undone from here. Delete it instead.');
-  if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
-  S.channels.push(normalizeChannel(res.channel));
-  noteThreads(res.channel.id, []);
-  S.fileArtifacts.set(res.channel.id, new Set());
   renderSide();
+}
+
+// Makes a private Cowork project, and answers it as the list has it.
+export async function createChannel(name) {
+  const res = await api.createChannel(S.org, name);
+  if (!res?.channel?.id) throw new Error('claude.ai did not return the new Cowork project.');
+  const ch = normalizeChannel(res.channel);
+  S.channels.push(ch);
+  noteThreads(ch.id, []);
+  S.fileArtifacts.set(ch.id, new Map());
+  return ch;
 }
 
 export async function renameChannel(ch) {

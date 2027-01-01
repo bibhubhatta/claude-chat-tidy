@@ -33,6 +33,9 @@ export const api = {
   // claude.ai deletes the Cowork project's threads and files with it.
   deleteChannel: (org, id) => code(org, 'DELETE', channelApi(id)),
   channelFiles: (org, id, cursor) => code(org, 'POST', `${channelApi(id)}/files:list`, { recursive: true, limit: FILES_PAGE, ...(cursor && { cursor }) }),
+  openFile: (org, id, path) => code(org, 'POST', `${channelApi(id)}/files:open`, { path }),
+  writeFile: (org, id, path, text) => code(org, 'POST', `${channelApi(id)}/files:write`, { files: [{ path, overwrite: false, content: btoa(text) }] }),
+  deleteFile: (org, id, path) => code(org, 'POST', `${channelApi(id)}/files:delete`, { path }),
   // Without a status, the first threads of every status at once.
   threads: (org, channelId, status, cursor) =>
     code(org, 'GET', `${channelApi(channelId)}/threads?limit=${PAGE_SIZE}${status ? `&status=${status}` : ''}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
@@ -74,6 +77,11 @@ export const api = {
   // skip it and delete the artifact for good.
   trashArtifact: (org, id) => frame(org, 'POST', `trash/artifacts/${id}`),
   removeArtifact: (org, id) => frame(org, 'DELETE', id),
+  // Who can open an artifact, and the id by which that answer names the Claude of a Cowork project.
+  artifactAccess: (org, id) => frame(org, 'GET', `perm/${id}`),
+  projectClaude: (org, id, channelId) => frame(org, 'GET', `agent-space-resolve/${id}/${encodeURIComponent(channelId)}`),
+  shareArtifact: (org, id, claude, role) => frame(org, 'PUT', `agent-space/${id}/${claude}`, { role }),
+  unshareArtifact: (org, id, claude) => frame(org, 'DELETE', `agent-space/${id}/${claude}`),
   folders: org => frame(org, 'GET', 'folders'),
   createFolder: (org, name) => frame(org, 'POST', 'folders', { name }),
   renameFolder: (org, f, name) => frame(org, 'PATCH', `folders/${f.id}`, { name }, {}, { 'if-match': f.etag }),
@@ -287,21 +295,21 @@ export async function fetchNames(org, ids) {
   return new Map(res.data.filter(p => byUuid.has(p?.account_uuid) && p.display_name).map(p => [byUuid.get(p.account_uuid), p.display_name]));
 }
 
-// The artifacts among a Cowork project's files. claude.ai keeps each one there
-// as a small file whose name ends in ".<artifact id>.link".
+// The artifacts among a Cowork project's files, each with the paths of its
+// links there: small files whose names end in ".<artifact id>.link".
 export async function fetchFileArtifacts(org, channelId) {
-  const ids = new Set();
+  const links = new Map();
   let cursor = '';
   do {
     const page = await api.channelFiles(org, channelId, cursor);
     if (!page || !Array.isArray(page.entries)) throw new ApiError(200, 'The project files came back in an unexpected shape.');
     for (const f of page.entries) {
       const id = artifactId(/\.([a-z0-9-]+)\.link$/i.exec(f?.path)?.[1]);
-      if (id) ids.add(id);
+      if (id) links.set(id, [...(links.get(id) || []), f.path]);
     }
     cursor = nextCursor({ next_cursor: page.cursor }, cursor);
   } while (cursor);
-  return ids;
+  return links;
 }
 
 // A thread with all of its messages, oldest first, as claude.ai returns them.
