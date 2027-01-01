@@ -10,7 +10,7 @@ import {
   selectable, threadStatus, title, typeView, unhidden, unreadChannels, viewChannel, viewFolder, viewKind, viewProject,
   viewsArtifacts,
 } from './lookup.js';
-import { onTheWay } from './line.js';
+import { onTheWay, renderLine } from './line.js';
 import { passable, renderPass } from './pass.js';
 
 // The buttons for each kind of item the list shows. What a narrow window leaves out is under More.
@@ -26,6 +26,35 @@ const AGES = { 30: '30 days', 90: '90 days', 180: '6 months', 365: 'a year' };
 export function renderAll() {
   renderSide();
   renderList();
+}
+
+const REST_MS = 600; // how long the pointer has to rest in the list before its rows may move
+let touched = 0;      // when it last did something there
+let waiting = 0;      // the timer, while changes wait for that
+const kept = new Map(); // what the rows say of changes that are over but not drawn yet, by id
+
+export function touchList() {
+  touched = Date.now();
+}
+
+// Draws everything again after a change in the background. The list waits
+// until the pointer rests, so that no row moves away under a click. Until
+// then the rows of the job that's over stay as they were.
+export function renderLater(job = null) {
+  for (const c of job?.items || []) if (job.to) kept.set(c.uuid, job.to);
+  clearTimeout(waiting);
+  const wait = touched + REST_MS - Date.now();
+  if (S.pass || wait <= 0) return renderAll();
+  renderSide();
+  renderSelection();
+  waiting = setTimeout(renderLater, wait);
+}
+
+// The ones of these that can be selected now. What a change is on the way for
+// would go along with the next one, mostly unnoticed.
+export function tickable(ids) {
+  const going = onTheWay();
+  return selectable(ids).filter(id => !going.has(id) && !kept.has(id));
 }
 
 // The sidebar has the places for what the open tab shows: chats and threads, or artifacts.
@@ -104,6 +133,8 @@ function navNote(text) {
 }
 
 export function renderList() {
+  clearTimeout(waiting);
+  kept.clear();
   if (S.pass) return renderPass();
   const keepFocus = heldFocus();
   const ch = viewChannel();
@@ -158,11 +189,13 @@ function heldFocus() {
   const row = el && el.closest('.row');
   const group = el && !row && el.closest('.group')?.dataset.group;
   if (!row && !group) return () => {};
-  const at = row && [...ui.list.querySelectorAll('.row')].indexOf(row);
+  const ids = [...ui.list.querySelectorAll('.row')].map(r => r.dataset.id);
+  const at = row && ids.indexOf(row.dataset.id);
   const control = el === row || !row ? '' : el.matches('[data-pick]') ? '[data-pick]' : el.matches('.open') ? '.open' : `[data-act=${el.dataset.act}]`;
   return () => {
-    const now = group ? ui.list.querySelector(`${groupSelector(group)} .ghead button`)
-      : ui.list.querySelector(`.row[data-id="${CSS.escape(row.dataset.id)}"]`) || ui.list.querySelectorAll('.row')[Math.min(at, S.visible.length - 1)];
+    const there = new Set(S.visible);
+    const id = row && [...ids.slice(at), ...ids.slice(0, at).reverse()].find(x => there.has(x)); // the same one, or the nearest that's left
+    const now = group ? ui.list.querySelector(`${groupSelector(group)} .ghead button`) : id && ui.list.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
     (control && now?.querySelector(control) || now || ui.app).focus({ preventScroll: true });
   };
 }
@@ -307,7 +340,7 @@ export function projectsText(a) {
 
 // What depends on the selection: the ticks, and the line above the list.
 export function renderSelection() {
-  const going = onTheWay();
+  const going = new Map([...kept, ...onTheWay()]);
   for (const row of ui.list.querySelectorAll('.row')) {
     const on = picked().has(row.dataset.id);
     row.classList.toggle('sel', on);
@@ -315,7 +348,7 @@ export function renderSelection() {
     row.classList.toggle('going', !!to);
     row.querySelector('.place, .mv')?.setAttribute('data-to', to || '');
     const box = row.querySelector('[data-pick]');
-    if (box) box.checked = on;
+    if (box) Object.assign(box, { checked: on, disabled: !!to && !on });
   }
   const setBox = (box, ids) => {
     const on = ids.filter(id => picked().has(id)).length;
@@ -325,15 +358,18 @@ export function renderSelection() {
   };
   for (const box of ui.list.querySelectorAll('[data-pick=group]')) {
     const g = S.groups.find(x => x.id === box.closest('.group').dataset.group);
-    setBox(box, selectable(g.items.map(c => c.uuid)));
+    setBox(box, tickable(g.items.map(c => c.uuid)));
   }
   const n = picked().size;
   const kind = viewKind();
-  const shown = selectable([...new Set(S.visible)]);
-  const hidden = n - setBox(ui.all, shown);
+  const visible = new Set(S.visible);
+  const mine = selectable([...visible]).length;
+  const shown = tickable([...visible]);
+  const hidden = [...picked()].filter(id => !visible.has(id)).length;
+  setBox(ui.all, shown);
   if (n && !ui.all.checked) ui.all.indeterminate = true;
-  const theirs = shown.length < new Set(S.visible).size;
-  ui.allLabel.textContent = theirs && !shown.length ? 'View only' : `Select all ${shown.length}${theirs ? ' of yours' : ''}`;
+  const theirs = mine < visible.size;
+  ui.allLabel.textContent = theirs && !mine ? 'View only' : `Select all ${shown.length}${theirs ? ' of yours' : ''}`;
   ui.count.textContent = n ? `${n} selected${hidden ? ` (${hidden} not shown)` : ''}` : '';
   ui.total.textContent = `of ${S.total}`;
   ui.foldall.textContent = S.groups.some(g => g.open) ? 'Close all groups' : 'Open all groups';

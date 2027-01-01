@@ -68,9 +68,9 @@ export function report({ items, done, failures, run, did, note = '', again = nul
   const noun = nounFor(items);
   const ids = new Set(done.map(c => c.uuid));
   const left = items.filter(c => !ids.has(c.uuid));
-  const n = failures.length;
-  const untried = left.length - n;
+  const untried = left.length - failures.length;
   assert(untried >= 0, 'an item can’t be both done and failed');
+  const n = run.stopReason ? left.length : failures.length; // stopped by itself, so the rest wasn't changed either
   const rest = `the other ${untried} ${untried === 1 ? 'is' : 'are'} unchanged`;
   return {
     text: [
@@ -79,8 +79,9 @@ export function report({ items, done, failures, run, did, note = '', again = nul
       note,
     ].filter(Boolean).join(' '),
     left,
+    stopped: run.cancelled,
     undo: done.length ? undo : null,
-    problem: n ? {
+    problem: failures.length ? {
       text: `${plural(n, noun)} ${n === 1 ? 'wasn’t' : 'weren’t'} ${did(n)}. ${run.stopReason || (n === 1 ? failures[0].error.message : '')}`.trim(),
       html: whyHtml(failures) + (untried ? `<p>${esc(run.stopReason || 'Stopped before finishing.')} ${rest[0].toUpperCase()}${rest.slice(1)}.</p>` : ''),
       again: again && (() => again(left)),

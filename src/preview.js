@@ -99,13 +99,14 @@ export function refreshPreview() {
 }
 
 export function closePreview() {
+  const id = S.previewId;
   S.previewId = null;
   S.previewSeq++;
   if (!ui.app) return;
   ui.preview.hidden = true;
   ui.preview.innerHTML = '';
   for (const row of ui.list.querySelectorAll('.row.cur')) row.classList.remove('cur');
-  refocus();
+  focusRow(id);
 }
 
 // Removing a focused control drops focus to the page body, where the

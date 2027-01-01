@@ -5,7 +5,7 @@ import { icon } from './icons.js';
 import { S, ui } from './state.js';
 import { assert, esc, fmtDay, plural } from './util.js';
 import { current, listItems, movable, nounFor, picksOf, title } from './lookup.js';
-import { later, onTheWay, UNDO_KEYS, undoLast, whenIdle } from './line.js';
+import { later, onTheWay, UNDO_KEYS, undoLast } from './line.js';
 import { renderAll, renderList, renderSelection } from './list.js';
 import { WAYS } from './move.js';
 import { askHtml, fileIn, found, opHtml, placesFor } from './picker.js';
@@ -32,11 +32,10 @@ export function startPass(items, ticked) {
   S.pass = {
     items, noun, ticked,
     i: items.findIndex(c => !S.passed.has(c.uuid)),
-    out: new Map(), // id -> what was decided: { kind: 'file', way, from, name, job }, { kind: 'archive' } or { kind: 'leave' }
+    out: new Map(), // id -> what was decided: { kind: 'file', name, job }, { kind: 'archive' } or { kind: 'leave' }
     steps: [],      // the decisions, for Undo: { i, was }, where `was` is the item's decision before
     slots: fullest(items),
     q: '', at: -1, shown: [], ask: null, drawn: '',
-    undoing: false, // whether the line is still putting an item back
     time: 0,        // when the decision that led here was made, if one did
   };
   picksOf(items).clear();
@@ -81,7 +80,7 @@ export function finishPass() {
     items: [],
     run: async () => {
       const filed = decided('file');
-      const failed = filed.filter(c => notMoved(c, p.out.get(c.uuid)));
+      const failed = filed.filter(c => p.out.get(c.uuid).job.left.length);
       for (const c of failed) S.passed.delete(c.uuid); // they come up again
       const n = filed.length - failed.length;
       const one = marked.length === 1;
@@ -103,8 +102,8 @@ export function renderPass() {
   if (!item()) return go(0); // it's gone from claude.ai meanwhile
   const n = p.items.length;
   const going = onTheWay();
-  const rows = p.items.map(current).map((c, i) => c && { c, i, o: p.out.get(c.uuid), going: going.has(c.uuid) }).filter(Boolean);
-  for (const r of rows) r.failed = r.o?.kind === 'file' && !r.going && notMoved(r.c, r.o);
+  const rows = p.items.map(current).map((c, i) => c && { c, i, o: p.out.get(c.uuid), going: going.get(c.uuid) }).filter(Boolean);
+  for (const r of rows) r.failed = r.o?.kind === 'file' && !r.going && r.o.job.left.length > 0;
   const count = kind => rows.filter(r => r.o?.kind === kind && !r.failed).length;
   const failed = rows.filter(r => r.failed).length;
   const passed = p.items.filter(c => S.passed.has(c.uuid)).length;
@@ -118,15 +117,10 @@ export function renderPass() {
 }
 
 function rowHtml({ c, i, o, going, failed }) {
-  const [sign, words] = !o ? ['', fmtDay(c.updated_at)] : failed ? ['alert', 'Not moved']
-    : { file: [going ? '' : 'check', going ? `→ ${o.name}` : o.name], archive: ['archived', 'To archive'], leave: ['', 'Left as it is'] }[o.kind];
+  const [sign, words] = !o ? ['', going || fmtDay(c.updated_at)] : failed ? ['alert', 'Not moved']
+    : { file: [going ? '' : 'check', going || o.name], archive: ['archived', 'To archive'], leave: ['', 'Left as it is'] }[o.kind];
   return `<div class="row${i === S.pass.i ? ' cur' : S.passed.has(c.uuid) ? ' was' : ''}${failed ? ' failed' : ''}" data-id="${esc(c.uuid)}" tabindex="-1"><span class="tick">${sign && icon(sign)}</span><span></span>`
     + `<span class="title"><span class="t" title="${esc(title(c))}">${esc(title(c))}</span></span><span class="cell cut" title="${esc(words)}">${esc(words)}</span></div>`;
-}
-
-// Whether an item that was sent somewhere is still where it was. Nothing may be on the way for it.
-function notMoved(c, { way, from }) {
-  return WAYS[way].at(c) === from;
 }
 
 // Goes to the item `by` places on, over any that are gone. After the last one it's over.
@@ -169,9 +163,10 @@ function draw() {
   const places = placesFor([item()]).filter(x => p.q || x.id !== null);
   const fresh = places.map(x => x.id).filter(id => id !== null && !p.slots.includes(id)); // made during the pass
   p.slots.push(...fresh.slice(0, SLOTS - p.slots.length));
-  p.shown = p.q ? found([item()], p.q) : p.slots.map(id => places.find(x => x.id === id)).filter(Boolean);
+  p.shown = (p.q ? found([item()], p.q) : p.slots.map(id => places.find(x => x.id === id)).filter(Boolean))
+    .map(x => ({ ...x, here: x.here && !onTheWay().has(item().uuid) })); // it may be leaving there
   const html = p.shown.map((x, n) => (p.q && x.make && n && !p.shown[n - 1].make ? '<hr>' : '')
-      + opHtml(p.undoing ? { ...x, here: false } : x, n, { on: n === p.at, tagged: true, key: p.q ? '' : p.slots.indexOf(x.id) + 1 })).join('')
+      + opHtml(x, n, { on: n === p.at, tagged: true, key: p.q ? '' : p.slots.indexOf(x.id) + 1 })).join('')
     + (p.q || p.noun !== 'chat' ? '' : '<button type="button" class="op" data-act="archive" tabindex="-1"><kbd>0</kbd><span class="cut">Mark to archive</span></button>');
   // Most of the time nothing differs, and then the places under the pointer stay as they are.
   const box = main.querySelector('.slots');
@@ -187,8 +182,10 @@ export function onPassInput() {
   const p = S.pass;
   p.q = field().value.trim();
   // Enter picks the first match, but never makes something new out of a typo.
-  const first = p.q && found([item()], p.q)[0];
-  p.at = first && !first.make && !first.here ? 0 : -1;
+  p.at = -1;
+  draw();
+  if (!p.q || !p.shown.length || p.shown[0].make || p.shown[0].here) return;
+  p.at = 0;
   draw();
 }
 
@@ -207,9 +204,9 @@ const ACTS = {
 };
 
 export function onPassClick(e) {
-  if (e.detail > 1) return; // the second half of a double click
   const op = e.target.closest('.op[data-n]');
   const act = e.target.closest('[data-act]')?.dataset.act;
+  if (e.detail > 1 && !['prev', 'leave', 'undo-step'].includes(act)) return; // the second half of a double click
   if (op) choose(S.pass.shown[Number(op.dataset.n)]);
   else if (act) ACTS[act]();
 }
@@ -272,21 +269,14 @@ function mark(by) {
 
 function choose(place, sure = false) {
   const p = S.pass;
-  if (p.undoing) { // the item isn't back where it was yet
-    const { i } = p;
-    const now = () => placesFor([item()]).find(x => x.way === place.way && x.id === place.id) || place;
-    return void whenIdle().then(() => { if (S.pass === p && p.i === i) choose(now(), sure); });
-  }
   if (place.here) return leave();
   if (place.shared && !sure) {
     p.ask = place;
     return draw();
   }
-  const c = item();
-  const from = WAYS[place.way].at(c);
-  const job = fileIn(place, [c]);
+  const job = fileIn(place, [item()]);
   later(job);
-  decide({ kind: 'file', way: place.way, from, name: place.name, job });
+  decide({ kind: 'file', name: place.name, job });
 }
 
 // Going on from one that has been decided on leaves that as it is.
@@ -318,14 +308,7 @@ function undoStep() {
     p.out.delete(id);
     S.passed.delete(id);
   }
-  if (job) {
-    undoLast(job);
-    p.undoing = true;
-    whenIdle().then(() => {
-      p.undoing = false;
-      if (S.pass === p) draw();
-    });
-  }
+  if (job) undoLast(job);
   p.i = step.i;
   go(0);
 }

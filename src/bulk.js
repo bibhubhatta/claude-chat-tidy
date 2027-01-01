@@ -80,6 +80,7 @@ function pinThreadsJob(threads, pin) {
   return {
     doing: `${pin ? 'Pinning' : 'Unpinning'} ${plural(threads.length, 'thread')}`,
     items: threads,
+    kind: 'Pinning',
     to: pin ? 'Pinning…' : 'Unpinning…',
     run: async () => {
       await changeSettings(PINS_ENTRY, state => {
@@ -172,6 +173,7 @@ export function changeJob(items, { doing, did, work, gone = false, holds = () =>
   return {
     doing: `${doing} ${plural(items.length, noun)}`,
     items,
+    kind: doing,
     to: `${doing}…`,
     keep,
     run: async progress => {

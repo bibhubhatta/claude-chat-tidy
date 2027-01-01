@@ -175,7 +175,8 @@ button.place { justify-content: space-between; width: 100%; padding: 0 9px; min-
 .row:is(:hover, :focus-within) button.place { background: var(--pop); box-shadow: inset 0 0 0 1px var(--edge); }
 .row:is(:hover, :focus-within) .place .i { opacity: 1; }
 .row:is(:hover, :focus-within) .pl:empty + .hint { display: inline; }
-.row.going > * { opacity: .45; }
+.row.going { color: var(--muted); }
+.row.going > :is(.tick, .mark, .acts) { opacity: .45; }
 .row.going button.place { background: none; box-shadow: none; }
 .row.going .place > * { display: none; }
 .row.going .place::before { content: attr(data-to); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -196,6 +197,7 @@ button.place { justify-content: space-between; width: 100%; padding: 0 9px; min-
 .empty { padding: 28px 44px; margin: 0; color: var(--muted); }
 
 /* The line under the list: what's running, what was done, what went wrong */
+.problems { max-height: 132px; overflow: auto; overscroll-behavior: contain; } /* three of them */
 .lrow { position: relative; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px 0 16px; border-top: 1px solid var(--line); background: var(--bg); }
 .lrow.bad { background: var(--warn-bg); color: var(--warn-ink); }
 .lrow .ok { color: var(--acc); stroke-width: 2; }
@@ -224,7 +226,7 @@ aside:has(> #preview[hidden]) { display: none; }
 .passbar > div:first-child { display: flex; align-items: center; gap: 10px; }
 .track { height: 4px; background: var(--cur); border-radius: 2px; overflow: hidden; }
 .track i { display: block; height: 4px; background: var(--acc); }
-.passing :is(.tools, .selbar, .opt, #org, #reload, .dots, .navhead button, .lrow:not(.bad), [data-act=move-preview], [data-act=close-preview]) { display: none; }
+.passing :is(.tools, .selbar, .opt, #org, #reload, .dots, .navhead button, .lrow:not(.bad), [data-act=move-preview], [data-act=close-preview], [data-act=select]) { display: none; }
 .passing aside { width: 540px; }
 .main[data-list=pass] { --cols: 210px; }
 [data-list=pass] .row.cur { background: var(--sel); }
@@ -323,26 +325,28 @@ aside:has(> #preview[hidden]) { display: none; }
 }
 @container (max-width: 700px) { [data-list=pass] > #list { --cols: 160px; } }
 /* No room for where things are: the title matters more, and a row's menu still moves it. */
-@container (max-width: 400px) {
+@container (max-width: 430px) {
   :is([data-list=chat], [data-list=thread], [data-list=artifact]) > :is(.selbar, #list) { --cols: 72px 36px; }
   .row .place, .all, .selbar [data-act=archive] { display: none; }
   .selbar button { padding: 0 6px; }
 }
 @media (max-width: 1100px) {
   .body { grid-template-columns: 208px minmax(0, 1fr); }
-  aside { position: absolute; top: 84px; right: 0; bottom: 0; width: min(420px, 94vw); z-index: 3; box-shadow: var(--shadow); }
+  aside { position: absolute; top: 84px; right: 0; bottom: var(--under, 0); width: min(420px, 94vw); z-index: 3; box-shadow: var(--shadow); }
   #status.done { display: none; }
 }
-@media (max-width: 768px) { aside { top: 120px; } }
+@media (max-width: 768px) {
+  aside { top: 120px; }
+  .app { grid-template-rows: auto auto minmax(0, 1fr); }
+  header { flex-wrap: wrap; min-height: 44px; }
+  .brand { display: none; }
+}
 @media (max-width: 1100px) {
   .passing .body { grid-template-columns: minmax(0, 1fr) auto; }
   .passing nav { display: none; }
   .passing aside { position: static; width: 480px; box-shadow: none; }
 }
 @media (max-width: 600px) {
-  .app { grid-template-rows: auto auto minmax(0, 1fr); }
-  header { flex-wrap: wrap; min-height: 44px; }
-  .brand { display: none; }
   .body { grid-template-columns: 150px minmax(0, 1fr); }
   .passing .body { grid-template-columns: minmax(0, 1fr); }
 }
@@ -350,5 +354,6 @@ aside:has(> #preview[hidden]) { display: none; }
   .passing .body { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
   .passing .main { display: block; container-type: normal; }
   .passing #list { display: none; }
+  .passing .problems { max-height: 88px; }
   .passing aside { width: auto; border-left: 0; }
 }

@@ -12,7 +12,7 @@ import {
   fetchProjects, fetchSettings, fetchThreads, readSidebar, request,
 } from './api.js';
 import { begin, guard } from './actions.js';
-import { checkChanges } from './line.js';
+import { checkChanges, renderLine } from './line.js';
 import { hideBanner, projectsText, renderAll, renderList, renderSide, setStatus } from './list.js';
 import { closePreview, factsHtml } from './preview.js';
 
@@ -206,6 +206,7 @@ export function openView(view) {
   const ch = viewChannel();
   if (ch) loadThreads(ch);
   renderAll();
+  renderLine(); // what it offers depends on the list
 }
 
 // Reads a Cowork project's threads. A failure shows in the list, and the

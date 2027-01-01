@@ -51,7 +51,7 @@ Moving, pinning, renaming, marking, resolving, archiving and deleting run in a l
 
 There's no undo for archiving, deleting, importing, converting, duplicating, or making something new. Undoing a move into a new project leaves the new project there.
 
-If something fails, the line says which ones and why, and **Try again** repeats it for those. They're ticked again too, unless you've started another selection.
+If something fails, the line says which ones and why. **Try again** repeats it for those, and **Select them** ticks them, to do something else with them. What a change is still on the way for can't be ticked, so **Select all** leaves it out.
 
 ### Find, group and select
 

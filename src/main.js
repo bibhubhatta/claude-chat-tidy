@@ -8,6 +8,7 @@ import { start } from './load.js';
 import { closeMenu } from './menu.js';
 import { finishPass } from './pass.js';
 import { closePicker } from './picker.js';
+import { refocus } from './preview.js';
 
 function main() {
   const host = document.createElement('div');
@@ -51,6 +52,12 @@ function main() {
     if (e.altKey && e.shiftKey && e.code === 'KeyO') {
       e.preventDefault();
       if (ui.app && !ui.app.hidden) close(); else open();
+    } else if (ui.app && !ui.app.hidden && (!document.activeElement || document.activeElement === document.body)) {
+      // The browser gives the keyboard to the page when the control that had
+      // it goes away. While the organizer is open, the keys are still for it.
+      e.stopPropagation();
+      refocus();
+      if (!ui.app.dispatchEvent(new KeyboardEvent('keydown', e))) e.preventDefault();
     }
   }, true);
 }

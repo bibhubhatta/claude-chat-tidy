@@ -6,11 +6,11 @@ import { CHECK_DELAY_MS } from './constants.js';
 import { icon } from './icons.js';
 import { S, ui } from './state.js';
 import { assert, esc, plural, sleep } from './util.js';
-import { chatById, nounFor, picksOf, title } from './lookup.js';
+import { chatById, current, nounFor, picksOf, title, viewKind } from './lookup.js';
 import { fetchChats } from './api.js';
 import { guard } from './actions.js';
 import { tell } from './dialogs.js';
-import { renderAll, renderSelection, showBanner } from './list.js';
+import { renderLater, renderSelection } from './list.js';
 import { useChats } from './load.js';
 import { refocus, refreshPreview } from './preview.js';
 
@@ -19,14 +19,17 @@ import { refocus, refreshPreview } from './preview.js';
 //   doing   what it does, as "Moving 4 chats to “Garden”"
 //   items   what it changes
 //   to      what their rows say meanwhile, as "→ Garden"
+//   kind    what it changes about them: a later job of the kind can solve this one's problem
 //   keep    whether they stay selected
 //   of      the job it tries again, if it does that
+//   left    once it's over, the items it or the last try didn't change
 //   run     does it, with the progress it's given, and answers a result
 // }
 // and a result is, all of it optional,
 // {
 //   text     what was done, or with `quiet` why nothing was
-//   left     the items that aren't changed; they're selected again
+//   left     the items that aren't changed
+//   stopped  whether the person stopped it; what's left is selected again
 //   ticks    other items to select again
 //   problem  { text, html, again }: what went wrong, more about it, and a function that makes the job to try again
 //   undo     { job }, a function that makes the job to put it back, or { cant }, why there's none
@@ -36,7 +39,7 @@ const queue = [];
 let running = null;
 let idle = Promise.resolve(); // settles once nothing is running or waiting
 // Changes claude.ai has accepted, which its next list of chats has to show:
-// '<what changed>:<chat id>' -> { c, holds, wrong }.
+// '<kind>:<chat id>' -> { kind, c, holds, wrong }.
 const unchecked = new Map();
 
 // Runs a job once the ones before it are done. What it was asked for leaves
@@ -67,25 +70,32 @@ export function undoLast(job = null) {
   if (!job && !S.undo.length && !S.busy) return;
   later({
     doing: 'Undoing the last change',
-    items: [],
+    items: job ? job.items : [], // otherwise it isn't known yet
+    to: 'Undoing…',
     run: async progress => {
       const i = job ? S.undo.findIndex(u => u.of === job) : S.undo.length - 1;
       const last = i < 0 ? null : S.undo.splice(i, 1)[0];
       const more = 'Undo one more';
       if (job) S.problems = S.problems.filter(p => p.of !== job);
       if (!last || last.cant) return { text: last?.cant || 'There’s nothing to undo.', quiet: true, more };
-      const result = await last.job().run(progress);
+      let result;
+      try {
+        result = await last.job().run(progress);
+      } catch (e) {
+        S.undo.splice(i, 0, last); // it can be undone yet
+        throw e;
+      }
       for (const c of last.of.items) S.passed.delete(c.uuid); // going through them one by one shows them again
       return { ...result, undo: null, more, left: [], ticks: last.ticked };
     },
-  });
+  }, []);
 }
 
 // Has claude.ai's next list of chats checked for a change it accepted.
 // `holds` tells whether a chat as listed has it, and `wrong` words what's
 // wrong with the ones that don't.
-export function expect(what, chats, holds, wrong) {
-  for (const c of chats) unchecked.set(`${what}:${c.uuid}`, { c, holds, wrong });
+export function expect(kind, chats, holds, wrong) {
+  for (const c of chats) unchecked.set(`${kind}:${c.uuid}`, { kind, c, holds, wrong });
 }
 
 // Compares a fresh list of chats with the changes made since the last one.
@@ -93,9 +103,9 @@ export function checkChanges() {
   const wrong = [...unchecked.values()].filter(({ c, holds }) => !holds(chatById(c.uuid)));
   unchecked.clear();
   for (const words of new Set(wrong.map(x => x.wrong))) {
-    const chats = wrong.filter(x => x.wrong === words).map(x => x.c);
-    addProblem({ text: `${plural(chats.length, 'chat')} ${words}.`, html: whyHtml(chats.map(item => ({ item }))) });
-    tickAgain(chats);
+    const group = wrong.filter(x => x.wrong === words);
+    const items = group.map(x => x.c);
+    addProblem({ text: `${plural(items.length, 'chat')} ${words}.`, html: whyHtml(items.map(item => ({ item }))), kind: group[0].kind, items });
   }
   return wrong.length;
 }
@@ -117,7 +127,7 @@ export async function checkSoon(wait = CHECK_DELAY_MS) {
     // Most of the time nothing differs, and then the rows under the pointer stay as they are.
     const same = JSON.stringify(chats) === JSON.stringify(S.chats);
     useChats(chats);
-    if (!same) renderAll();
+    if (!same) renderLater();
     renderSelection();
     renderLine();
     refreshPreview();
@@ -128,6 +138,9 @@ export async function checkSoon(wait = CHECK_DELAY_MS) {
   }
 }
 
+// Adds something that went wrong: { text, html, again } as in a result, with
+// the items it's about and what kind of change they still need. `retry` is
+// for one that isn't about a job.
 export function addProblem(problem) {
   S.problems.push(problem);
   renderLine();
@@ -159,6 +172,12 @@ export function onLineClick(e) {
     case 'stop': running?.progress.stop(); return refocus(); // it's disabled now
     case 'hide-result': S.result = null; break;
     case 'why': return void guard(() => tell(problem.text, problem.html));
+    case 'select':
+      S.before = picksOf(problem.items).size ? new Set(picksOf(problem.items)) : null;
+      picksOf(problem.items).clear();
+      tick(problem.items);
+      renderSelection();
+      break;
     case 'hide-problem': S.problems.splice(i, 1); break;
     case 'again':
       S.problems.splice(i, 1);
@@ -182,8 +201,8 @@ async function work() {
     try {
       result = await job.run(job.progress);
     } catch (e) {
-      showBanner(e.message);
-      result = { left: job.items };
+      const again = job.items.length ? () => ({ ...job }) : null;
+      result = { left: job.items, problem: { text: `${job.doing} didn’t work. ${e.message}`, again } };
     }
     while (S.drag) await sleep(100); // showing it can move rows
     running = null;
@@ -195,26 +214,35 @@ async function work() {
   checkSoon();
 }
 
-function settle(job, { text = '', quiet = false, left = [], ticks = [], problem = null, undo = null, more = '' }) {
+function settle(job, { text = '', quiet = false, left = [], stopped = false, ticks = [], problem = null, undo = null, more = '' }) {
   const out = new Set(left.map(c => c.uuid));
   const of = job.of || job;
+  of.left = left;
   if (undo) S.undo.push({ ...undo, of, ticked: job.ticked.filter(c => !out.has(c.uuid)) });
   S.result = text ? { text, quiet, undo: undo?.job ? 'Undo' : S.undo.length ? more : '' } : null;
-  if (problem) S.problems.push({ ...problem, of });
-  tickAgain([...job.ticked.filter(c => out.has(c.uuid)), ...ticks]);
-  renderAll();
+  dropSolved(job, out);
+  if (problem) S.problems.push({ ...problem, of, kind: job.kind, items: left.length ? left : null });
+  // Only after the person pressed Stop or Undo, and not once they've started on
+  // another selection: it could go along with that unnoticed.
+  const again = stopped ? job.ticked.filter(c => out.has(c.uuid)) : ticks;
+  if (again.length && !picksOf(again).size) tick(again);
+  renderLater(job);
   refreshPreview();
 }
 
-// Selects these again, unless the person has started on another selection.
-function tickAgain(items) {
-  if (!items.length) return;
-  const picks = picksOf(items);
-  if (picks.size) return;
-  const noun = nounFor(items);
-  const list = { chat: S.chats, thread: S.threads, artifact: S.artifacts }[noun];
+// A problem is over for the items that a later change of the kind worked for, and for the ones that are gone.
+function dropSolved(job, out) {
+  const done = new Set(job.items.map(c => c.uuid).filter(id => !out.has(id)));
+  for (const p of S.problems) if (p.items) p.items = p.items.filter(c => current(c) && !(p.kind === job.kind && done.has(c.uuid)));
+  S.problems = S.problems.filter(p => !p.items || p.items.length);
+}
+
+// Selects these, as far as they're still listed and nothing is on the way for them.
+function tick(items) {
+  const list = { chat: S.chats, thread: S.threads, artifact: S.artifacts }[nounFor(items)];
   const ids = new Set(items.map(c => c.uuid));
-  for (const c of list) if (ids.has(c.uuid)) picks.add(c.uuid);
+  const going = onTheWay();
+  for (const c of list) if (ids.has(c.uuid) && !going.has(c.uuid)) picksOf(items).add(c.uuid);
 }
 
 // Shows how far the running job is. Only what changes is written, so Stop keeps the keyboard.
@@ -253,12 +281,16 @@ export function renderLine() {
   const hide = (act, what) => `<button type="button" data-act="${act}" aria-label="Dismiss this ${what}" title="Dismiss">${icon('close')}</button>`;
   const problems = S.problems.map((p, i) => `<div class="lrow bad" role="alert" data-i="${i}">${icon('alert')}<span class="cut" title="${esc(p.text)}">${esc(p.text)}</span>`
     + (p.again || p.retry ? '<button type="button" class="soft" data-act="again">Try again</button>' : '')
-    + (p.html ? '<button type="button" class="soft" data-act="why">See why</button>' : '') + `<span class="grow"></span>${hide('hide-problem', 'problem')}</div>`);
+    + (p.html ? '<button type="button" class="soft" data-act="why">See why</button>' : '')
+    + (p.items && nounFor(p.items) === viewKind() ? `<button type="button" class="soft" data-act="select">Select ${p.items.length === 1 ? 'it' : 'them'}</button>` : '') + `<span class="grow"></span>${hide('hide-problem', 'problem')}</div>`);
   const next = queue.length ? `Next: ${queue[0].doing}${queue.length > 1 ? `, and ${queue.length - 1} more` : ''}` : '';
   const status = running ? `<div class="lrow"><i class="lbar"></i><span class="cut"><b>${esc(running.doing)}</b> <span class="lnum muted"></span> <span class="lnote muted"></span></span>`
       + `<span class="grow"></span><span class="muted cut">${esc(next)}</span><button type="button" class="soft" data-act="stop" hidden>Stop</button></div>`
     : S.result ? `<div class="lrow">${S.result.quiet ? '' : icon('check', '', 'ok')}<span class="cut" title="${esc(S.result.text)}">${esc(S.result.text)}</span>`
       + (S.result.undo ? `<button type="button" class="soft" data-act="undo">${S.result.undo} <kbd>${UNDO_KEYS}</kbd></button>` : '') + `<span class="grow"></span>${hide('hide-result', 'message')}</div>` : '';
-  ui.line.innerHTML = problems.join('') + status;
+  ui.line.innerHTML = (problems.length ? `<div class="problems">${problems.join('')}</div>` : '') + status;
+  const box = ui.line.querySelector('.problems');
+  if (box) box.scrollTop = box.scrollHeight; // the newest
+  ui.app.style.setProperty('--under', `${ui.line.offsetHeight}px`); // what a preview over the list leaves free
   running?.progress.draw();
 }

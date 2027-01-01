@@ -48,6 +48,7 @@ export function fileJob(way, changes, { name = '', make = null, doing = '', did 
   return {
     doing: doing ? `${doing} ${plural(items.length, noun)}` : goes ? `Moving ${plural(items.length, noun)} to “${name}”` : `Taking out ${plural(items.length, noun)}`,
     items,
+    kind: way,
     to: doing ? `${doing}…` : `→ ${goes ? name : `No ${way === 'sidebar' ? 'section' : way}`}`,
     run: async progress => {
       const made = make ? await make() : undefined;
@@ -162,7 +163,7 @@ async function putInSidebar(changes, progress, name) {
   }
   for (const { c, to } of sent) {
     c.is_starred = to !== null;
-    if (changes.length > 1) expect('star', [c], now => !now || !!now.is_starred === (to !== null), 'still show as before in claude.ai’s list');
+    if (changes.length > 1) expect('sidebar', [c], now => !now || !!now.is_starred === (to !== null), 'still show as before in claude.ai’s list');
   }
   const done = sent.filter(x => WAYS.sidebar.at(x.c) === x.to);
   return {

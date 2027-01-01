@@ -57,6 +57,12 @@ const pickPlace = async (page, name) => {
   await action(page, 'move').click();
   await page.locator('#picker .op', { hasText: name }).first().click();
 };
+// Ticks what a problem is about. That doesn't happen by itself, where it could go along with the next change.
+const selectFailed = async (page, count) => {
+  await expect(page.locator('#count')).toHaveText('');
+  await problem(page).getByRole('button', { name: count === 1 ? 'Select it' : 'Select them' }).click();
+  await expect(page.locator('#count')).toHaveText(`${count} selected`);
+};
 const dialog = page => page.locator('#modal .dialog');
 const confirm = page => page.locator('#modal [data-d=ok]');
 const deletes = () => mock.log.filter(e => e.method === 'DELETE');
@@ -1767,7 +1773,7 @@ test('77. a thread that could not be resolved is reported', async ({ page }) => 
   await expect(problem(page)).toContainText('1 thread wasn’t resolved. claude.ai answered 500');
   await seeWhy(page, 'Compare floor plans claude.ai answered 500');
   await expect(placeOf(page, plans.id)).toHaveText('Needs input');
-  await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
+  await selectFailed(page, 1);
 });
 
 // ---------------------------------------------------------------- pinning chats
@@ -1823,9 +1829,14 @@ test('80. a chat that could not be pinned is reported', async ({ page }) => {
   await check(page, ids[1]);
   await action(page, 'pin').click();
   await expect(line(page)).toContainText('1 chat pinned.');
-  await expect(problem(page)).toHaveCount(2); // the first stays until it's dismissed
-  await expect(problem(page).last()).toContainText('1 chat wasn’t pinned. claude.ai answered 500');
-  await expect(page.locator('#count')).toHaveText('1 selected'); // still ticked, to try again
+  await expect(problem(page)).toHaveCount(1); // about the first, until that's pinned or the problem dismissed
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(line(page)).not.toContainText('1 chat pinned.');
+  await expect(problem(page)).toContainText('1 chat wasn’t pinned. claude.ai answered 500');
+  await selectFailed(page, 1);
+  await action(page, 'pin').click();
+  await expect(line(page)).toContainText('1 chat pinned.');
+  await expect(problem(page)).toHaveCount(0);
 });
 
 // Kept in claude.ai's sidebar settings, unlike a chat's pin.
@@ -1928,7 +1939,7 @@ test('85. mark threads as unread', async ({ page }) => {
   await expect(problem(page)).toContainText("1 thread wasn’t marked as unread. claude.ai didn't mark this thread.");
   await seeWhy(page, "Draft the schedule claude.ai didn't mark this thread.");
   await expect(dot(page, old.id)).toBeVisible();
-  await expect(page.locator('#count')).toHaveText('1 selected');
+  await selectFailed(page, 1);
 });
 
 test('86. the More button opens the menu for the whole selection', async ({ page }) => {
@@ -1968,7 +1979,7 @@ test('87. archive chats', async ({ page }) => {
   expect(ids.every(id => mock.org(TEAM_ORG).chats.get(id).archived)).toBe(true); // archived, not deleted
 });
 
-test('88. a chat that could not be archived stays selected, and threads have no archive', async ({ page }) => {
+test('88. a chat that could not be archived can be selected again, and threads have no archive', async ({ page }) => {
   const ids = [12, 13].map(n => chatId(n));
   mock.fail({ method: 'PUT', path: ids[0], status: 500 });
   await selectChats(page, ids);
@@ -1977,7 +1988,7 @@ test('88. a chat that could not be archived stays selected, and threads have no 
   await confirm(page).click();
   await expect(line(page)).toContainText('1 chat archived.');
   await expect(problem(page)).toContainText('1 chat wasn’t archived. claude.ai answered 500');
-  await expect(page.locator('#count')).toHaveText('1 selected');
+  await selectFailed(page, 1);
   await openChannel(page, CHANNEL.research);
   await check(page, threadNamed(CHANNEL.research, 'Compare').id);
   await expect(action(page, 'delete')).toBeVisible();
@@ -2095,11 +2106,14 @@ test('93. when the sidebar cannot be saved, nothing changes', async ({ page }) =
   mock.fail({ method: 'PUT', path: 'user_settings', status: 500 });
   const before = mock.setting(SIDEBAR);
   await intoSection(page, [chatId(12), chatId(13)], 'Taxes');
-  await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
+  await expect(problem(page)).toContainText('Moving 2 chats to “Taxes” didn’t work. claude.ai answered 500');
   await expect(page.locator('#modal')).toBeHidden();
   expect(mock.setting(SIDEBAR)).toEqual(before);
   expect([12, 13].map(n => starredNow(chatId(n)))).toEqual([false, false]);
-  await expect(page.locator('#count')).toHaveText('2 selected');
+  await selectFailed(page, 2);
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(line(page)).toContainText('2 chats moved to “Taxes”.');
+  await expect(problem(page)).toHaveCount(0);
 });
 
 test('94. a chat that could not be starred stays out of the section', async ({ page }) => {
@@ -2155,9 +2169,9 @@ test('97. a thread that could not be pinned is reported', async ({ page }) => {
   mock.fail({ method: 'PUT', path: 'user_settings', status: 500 });
   await check(page, plans.id);
   await action(page, 'pin').click();
-  await expect(page.locator('#banner')).toContainText('claude.ai answered 500');
+  await expect(problem(page)).toContainText('Pinning 1 thread didn’t work. claude.ai answered 500');
   await expect(pinsShown(page)).toHaveCount(0);
-  await expect(page.locator('#count')).toHaveText('1 selected');
+  await selectFailed(page, 1);
 
   mock.fail({ method: 'GET', path: 'user_settings', status: 500 });
   await page.locator('#reload').click();
@@ -2335,7 +2349,7 @@ test('105. duplicate artifacts', async ({ page }) => {
   await seeWhy(page, 'Kitchen budget claude.ai refused: something_new.');
   await expect(page.locator('.row')).toHaveCount(8);
   await expect(page.locator('.row', { hasText: 'Site visit notes (Copy)' })).toBeVisible();
-  await expect(page.locator('#count')).toHaveText('1 selected');
+  await selectFailed(page, 1);
 });
 
 test('106. delete artifacts for good', async ({ page }) => {
@@ -2501,7 +2515,7 @@ test('112. move artifacts to a new folder', async ({ page }) => {
   await expect(problem(page)).toContainText('the move changes who can open it, so move it in claude.ai');
   const garden = [...folders().values()].find(f => f.name === 'Garden');
   await expect(nav(page, folderView(garden.id)).locator('.nc')).toHaveText('1');
-  await expect(page.locator('#count')).toHaveText('1 selected');
+  await selectFailed(page, 1);
 });
 
 test('113. drag artifacts onto a folder', async ({ page }) => {
@@ -3373,6 +3387,7 @@ test('145. the list is checked once things are quiet, not while changes go on', 
   await expect(problem(page)).toHaveText(/^2 chats didn’t move, according to claude\.ai’s list\./);
   expect(listGets()).toHaveLength(3);
   await expect(row(page, a).locator('.pl')).toHaveText('');
+  await selectFailed(page, 2);
   expect(await ticked(page)).toEqual([a, b].sort());
   await problem(page).getByRole('button', { name: 'Dismiss this problem' }).click();
   await expect(problem(page)).toHaveCount(0);
@@ -3693,4 +3708,142 @@ test('157. a chat deleted elsewhere during a pass is passed over', async ({ page
   await expect(page.locator('#preview')).toBeVisible();
   await page.keyboard.press('ArrowLeft');
   await expect.poll(() => showing(page)).toBe(ids[0]);
+});
+
+// ---------------------------------------------------------------- working on while changes run
+
+test('158. select all leaves out what a change is on the way for', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  mock.delay({ method: 'POST', path: 'move_many', ms: 500 });
+  await selectChats(page, ids.slice(0, 2));
+  await pickPlace(page, 'Field Management app');
+  await expect(row(page, ids[0]).locator('[data-pick]')).toBeDisabled();
+  await expect(page.locator('#allLabel')).toHaveText(`Select all ${ids.length - 2}`);
+  await page.locator('#all').click();
+  await expect(page.locator('#count')).toHaveText(`${ids.length - 2} selected`);
+  await expect(page.locator('#all')).toBeChecked();
+  await expect(line(page)).toContainText('2 chats moved to “Field Management app”.');
+  await expect(row(page, ids[0])).toHaveCount(0);
+  await expect(page.locator('#count')).toHaveText(`${ids.length - 2} selected`);
+});
+
+test('159. rows stay where they are while the pointer is busy in the list', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  mock.delay({ method: 'POST', path: 'move_many', ms: 300 });
+  await check(page, ids[0]);
+  await pickPlace(page, 'Field Management app');
+  const box = await row(page, ids[3]).locator('.tick').boundingBox();
+  for (let i = 0; !(await line(page).innerText()).includes('1 chat moved'); i++) {
+    await page.mouse.move(box.x + 10 + (i % 2), box.y + 10);
+    await page.waitForTimeout(30);
+  }
+  await expect(nav(page, 'none').locator('.nc')).toHaveText(String(ids.length - 1)); // everything else is up to date
+  await expect(row(page, ids[0])).toHaveClass(/\bgoing\b/);
+  await page.mouse.click(box.x + 10, box.y + 10);
+  expect(await ticked(page)).toEqual([ids[3]]);
+  await expect(row(page, ids[0])).toHaveCount(0); // once it rests
+  expect(await ticked(page)).toEqual([ids[3]]);
+});
+
+test('160. a pass says so when a chat on its way somewhere can’t go elsewhere', async ({ page }) => {
+  await nav(page, 'none').click();
+  const [id, next] = projectless().map(c => c.uuid);
+  mock.delay({ method: 'POST', path: 'move_many', ms: 700 });
+  await passLink(page).click();
+  const field = await keyOf(page, 'Field Management app');
+  await findPlace(page).fill('Garden');
+  await slot(page, 'New project “Garden”').click();
+  await expect.poll(() => moveCalls().length).toBe(1);
+  mock.fail({ method: 'POST', path: 'move_many', status: 500 });
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press(field); // the first move is still under way
+  await expect.poll(() => showing(page)).toBe(next);
+  expect(moveCalls()).toHaveLength(1);
+  await expect(outcome(page, id)).toHaveText('Not moved');
+  await expect(passHead(page)).toContainText('0 filed');
+  await problem(page).getByRole('button', { name: 'Try again' }).click();
+  await expect(outcome(page, id)).toHaveText('Field Management app');
+  expect(placed(id)).toBe(PROJECT.private);
+});
+
+test('161. a run that stops by itself counts everything it left', async ({ page }) => {
+  const ids = projectless().slice(0, 6).map(c => c.uuid);
+  mock.fail({ method: 'PUT', path: '/chat_conversations/', status: 403, times: 9 });
+  await selectChats(page, ids.slice(0, 5));
+  await action(page, 'archive').click();
+  await confirm(page).click();
+  await expect(problem(page)).toContainText('5 chats weren’t archived.');
+  expect(mock.writes()).toHaveLength(1);
+});
+
+test('162. the keys work again after the control that had the keyboard is gone', async ({ page }) => {
+  const ids = ordered(() => true).map(c => c.uuid);
+  const search = page.locator('#q');
+  await check(page, ids[0]);
+  await clearSelection(page);
+  await page.waitForTimeout(100); // until the browser has dropped the hidden button's focus
+  await page.keyboard.press('/');
+  await expect(search).toBeFocused();
+  await row(page, ids[1]).locator('[data-act=place]').click();
+  await page.locator('#list').hover();
+  await page.mouse.wheel(0, 40); // closes the picker
+  await expect(picker(page)).toBeHidden();
+  await page.waitForTimeout(100);
+  await page.keyboard.press('/');
+  await expect(search).toBeFocused();
+
+  // The preview gives the keyboard back to its row, and a row that leaves to the one after it.
+  await page.mouse.wheel(0, -400);
+  await nav(page, 'none').click();
+  const loose = projectless().map(c => c.uuid);
+  await page.keyboard.press('/');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#preview')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(row(page, loose[1])).toBeFocused();
+  await page.keyboard.press(' ');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press(' ');
+  await page.keyboard.press('m');
+  await page.keyboard.type('field');
+  await page.keyboard.press('Enter');
+  await expect(line(page)).toContainText('2 chats moved to “Field Management app”.');
+  await expect(row(page, loose[2])).toBeFocused();
+});
+
+test('163. a problem goes away once it’s solved another way', async ({ page }) => {
+  const ids = projectless().slice(0, 2).map(c => c.uuid);
+  mock.fail({ method: 'POST', path: 'move_many', status: 500 });
+  await selectChats(page, ids);
+  await pickPlace(page, 'Field Management app');
+  await expect(problem(page)).toContainText('2 chats weren’t moved');
+  await check(page, ids[0]);
+  await pickPlace(page, 'Field Management app');
+  await expect(line(page)).toContainText('1 chat moved to');
+  await expect(problem(page)).toHaveCount(1); // the other one still isn't
+  await selectFailed(page, 1);
+  await pickPlace(page, 'Field Management app');
+  await expect(problem(page)).toHaveCount(0);
+});
+
+test('164. every click on Leave it counts', async ({ page }) => {
+  await nav(page, 'none').click();
+  const ids = projectless().map(c => c.uuid);
+  await passLink(page).click();
+  await file(page).getByRole('button', { name: 'Leave it' }).click({ clickCount: 3, delay: 20 });
+  await expect.poll(() => showing(page)).toBe(ids[3]);
+});
+
+test('165. a preview over the list leaves the line under it free', async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 700 });
+  const [id] = projectless().map(c => c.uuid);
+  await row(page, id).locator('.t').click();
+  await page.locator('#preview').getByRole('button', { name: 'Move to…' }).click();
+  await option(page, 'Field Management app').click();
+  await undoButton(page).click(); // a click on what's covered would fail
+  await expect(line(page)).toContainText('1 chat moved back.');
 });

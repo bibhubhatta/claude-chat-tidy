@@ -3,13 +3,13 @@
 import { icon } from './icons.js';
 import { S, ui } from './state.js';
 import { assert } from './util.js';
-import { itemById, movable, picked, pickedItems, selectable } from './lookup.js';
+import { itemById, movable, picked, pickedItems } from './lookup.js';
 import { action, guard } from './actions.js';
 import { renameOne } from './bulk.js';
 import { drop, dropTarget, endDrag, markDrop, onDragStart } from './drag.js';
 import { importChats } from './import.js';
 import { onLineClick, resetLine, undoLast } from './line.js';
-import { renderList, renderSelection } from './list.js';
+import { renderList, renderSelection, tickable, touchList } from './list.js';
 import { openTab, openView, reload, setGrouping, setHideShared, toggleAllGroups, toggleGroup } from './load.js';
 import {
   closeMenu, itemMenu, onMenuKey, openMenu, openMenuAt, openPlaceMenu, openSelectionMenu, placeMenu, runMenuItem,
@@ -148,6 +148,7 @@ export function buildApp(root) {
     openView(nav.dataset.view);
   });
   refs.list.addEventListener('click', onListClick);
+  for (const type of ['pointermove', 'pointerdown', 'wheel']) refs.list.addEventListener(type, touchList, { passive: true });
   refs.list.addEventListener('dragstart', onDragStart);
   refs.list.addEventListener('dragend', endDrag);
   refs.side.addEventListener('dragover', e => {
@@ -313,9 +314,9 @@ function pickAll(ids, on) {
   renderSelection();
 }
 
-// Selects these items or takes them out of the selection. What others shared can't be selected.
+// Selects these items, as far as they can be, or takes them out of the selection.
 function pick(ids, on) {
-  for (const id of selectable(ids)) on ? picked().add(id) : picked().delete(id);
+  for (const id of on ? tickable(ids) : ids) on ? picked().add(id) : picked().delete(id);
 }
 
 // Where the last clicked row is now, or -1. The list may have changed since.
